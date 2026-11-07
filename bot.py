@@ -68,6 +68,8 @@ class Config:
         self.backup_dir = Path(str(backup.get("dir", "~/kb-backups"))).expanduser()
         self.backup_keep_days = int(backup.get("keep_days", 30))
         self.backup_hour = int(backup.get("hour", 3))
+        # 超过这个大小（MB）的文件不放进每天的压缩包，只在备份目录的「大文件」里存一份
+        self.backup_big_file_mb = int(backup.get("big_file_mb", 50))
         monitor = raw.get("monitor", {})
         self.report_hour = int(monitor.get("daily_report_hour", 8))
         self.min_free_gb = float(monitor.get("min_free_gb", 10))
@@ -76,6 +78,8 @@ class Config:
         self.vault = Path(str(vault.get("path", "~/知识库"))).expanduser()
         self.inbox_dir = vault.get("inbox_dir", "00-收件箱")
         self.attach_dir = vault.get("attachments_dir", "00-收件箱/附件")
+        # LiveSync「最大文件大小」，超过的附件只在 Mac mini 上，回复里会提醒
+        self.sync_limit_mb = int(vault.get("sync_limit_mb", 50))
         self.routes = []
         for r in raw.get("routes", []):
             self.routes.append({
@@ -226,7 +230,8 @@ class Vault:
         text = "\n\n".join(parts)
         return text if len(text) <= limit else text[:limit] + "\n…（内容较多，已截断）"
 
-    def save_attachment(self, data: bytes, filename: str, now: datetime) -> str:
+    def attachment_path(self, filename: str) -> Path:
+        """附件文件夹里一个还没被占用的文件路径（重名时加 -1、-2）。"""
         d = self.cfg.vault / self.cfg.attach_dir
         d.mkdir(parents=True, exist_ok=True)
         filename = re.sub(r'[\\/:*?"<>|\n\r]', "_", filename).strip() or "附件"
@@ -236,6 +241,10 @@ class Vault:
         while p.exists():
             p = d / f"{stem}-{i}{suf}"
             i += 1
+        return p
+
+    def save_attachment(self, data: bytes, filename: str, now: datetime) -> str:
+        p = self.attachment_path(filename)
         p.write_bytes(data)
         return str(p.relative_to(self.cfg.vault))
 

@@ -11,6 +11,7 @@ In the **"WeChat ClawBot"** chat (pin it to the top):
 - **Text / voice**: each message becomes its own note, e.g. `00-收件箱/2026-10-27 0915 attention is a weighted sum.md`. Voice is transcribed by WeChat; the bot's reply includes the transcript so you can check it
 - **Tags route notes**: `#工作` (work), `#英语` (English), `#AI`, `#踩坑` (pitfall), or messages starting with `工作：` / `踩坑：`. Full-width `＃`, any letter case, and a tag followed directly by Chinese all work. Tags, prefixes and folders are configurable
 - **Photos / files**: saved to `00-收件箱/附件/` (inbox/attachments) with a note linking to them, viewable in Obsidian
+- **Long videos / original quality**: videos sent from the photo picker are compressed by WeChat; send via **+ → File** to keep the original. Large files are streamed to disk with automatic retries, and the reply shows the size; files above LiveSync's Maximum file size stay on the Mac mini only, and the reply says so (set `[vault] sync_limit_mb` in `config.toml` to match LiveSync)
 - **Quotes**: long-press an earlier message → Quote → add a thought; the note keeps both
 - Only the WeChat account that scanned the QR code can write; messages from anyone else are ignored
 
@@ -74,7 +75,7 @@ Run `./install.sh` to restart.
 - **Alert email**: fill `email` and `auth_code` under `[alert]` (for QQ Mail, the SMTP authorization code — not your QQ password), then run `.venv/bin/python monitor.py --test-email`. Other providers work via `smtp_host` / `smtp_port`
 - **Health check** (every 30 min): bot, sync database, Tailscale (incl. key expiry), Obsidian, disk space, backups. Self-heals where possible, emails otherwise; the same issue isn't re-sent within 12 hours, and you get a "recovered" email when it clears
 - **Daily report** after 8:00. No report means the Mac mini may be down or offline
-- **Backups** after 3:00 to `~/kb-backups`, kept 30 days. Restore by extracting the archive for the day you need
+- **Backups** after 3:00 to `~/kb-backups`, kept 30 days. Restore by extracting the archive for the day you need. Files over 50 MB (long videos etc.) are kept once in `~/kb-backups/大文件/` instead of in every daily archive, so 30 days of backups don't fill the disk
 - **Expired WeChat session**: pauses 1 hour and retries (it often recovers on its own); if still expired, emails you a login QR code — scan it from a computer, or long-press it on the phone → "scan QR code in image". `bot.py --login` over Screen Sharing works too; the running bot picks up new credentials
 
 Times, retention and thresholds are configurable under `[backup]` and `[monitor]`.

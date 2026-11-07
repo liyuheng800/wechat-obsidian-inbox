@@ -94,9 +94,27 @@ def do_backup(cfg) -> Path:
     tmp = dest / f".{final.name}.part"
     vault = cfg.vault
 
+    big = cfg.backup_big_file_mb * 1048576
+    big_dir = dest / "大文件"
+    copied = []
+
     def skip(ti):
         name = Path(ti.name).name
-        return None if name.endswith(".tmp") or name == ".DS_Store" else ti
+        if name.endswith((".tmp", ".part")) or name == ".DS_Store":
+            return None
+        # 大文件（长视频等）不放进每天的压缩包，否则 30 份备份会占掉几十 GB；
+        # 改为在「大文件」文件夹里只存一份，已经存过的不再复制
+        if ti.isfile() and big and ti.size >= big:
+            src = vault.parent / ti.name
+            dst = big_dir / ti.name
+            if not (dst.exists() and dst.stat().st_size == ti.size):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                part = dst.with_name(f".{dst.name}.part")
+                shutil.copy2(src, part)
+                part.replace(dst)
+                copied.append(ti.name)
+            return None
+        return ti
 
     with tarfile.open(tmp, "w:gz") as tar:
         tar.add(vault, arcname=vault.name, filter=skip)
@@ -116,7 +134,8 @@ def do_backup(cfg) -> Path:
     for old in dest.glob("知识库-*.tar.gz"):
         if old.stat().st_mtime < cutoff:
             old.unlink()
-    log.info("备份完成：%s（%.1f MB）", final, final.stat().st_size / 1e6)
+    log.info("备份完成：%s（%.1f MB）%s", final, final.stat().st_size / 1e6,
+             f"；新增大文件 {len(copied)} 个，单独存在 {big_dir}" if copied else "")
     return final
 
 

@@ -31,6 +31,8 @@ PNG = b"\x89PNG\r\n\x1a\n" + os.urandom(200)
 PDF = b"%PDF-1.7 weekly report"
 SILK = b"#!SILK_V3" + os.urandom(50)
 IMG_KEY, FILE_KEY, SILK_KEY = os.urandom(16), os.urandom(16), os.urandom(16)
+VIDEO = b"\x00\x00\x00\x20ftypisom" + os.urandom(3 * 1024 * 1024 + 5)   # 3 MB，跨好几个下载块
+VID_KEY = os.urandom(16)
 
 
 def ecb(data, key):
@@ -39,7 +41,8 @@ def ecb(data, key):
     return enc.update(data + bytes([pad]) * pad) + enc.finalize()
 
 
-MEDIA = {"IMG1": ecb(PNG, IMG_KEY), "FILE1": ecb(PDF, FILE_KEY), "SILK1": ecb(SILK, SILK_KEY)}
+MEDIA = {"IMG1": ecb(PNG, IMG_KEY), "FILE1": ecb(PDF, FILE_KEY), "SILK1": ecb(SILK, SILK_KEY),
+         "VID1": ecb(VIDEO, VID_KEY)}
 
 
 def umsg(i, items, user=OWNER, mtype=1, **extra):
@@ -72,6 +75,12 @@ SCRIPT = [
     umsg(11, [text("这条马上撤销")]),
     umsg(12, [text("/撤销")]),
     umsg(13, [text("/今天")]),
+    # 大视频：流式下载，第一次传到一半断开，应自动重试
+    umsg(14, [{"type": 5, "video_item": {"video_size": len(VIDEO), "media": {
+        "encrypt_query_param": "VID1", "aes_key": base64.b64encode(VID_KEY).decode()}}}]),
+    # 声明的大小超过剩余硬盘空间，应直接拒绝并说明原因
+    umsg(15, [{"type": 5, "video_item": {"video_size": 10 ** 15, "media": {
+        "encrypt_query_param": "VID1", "aes_key": base64.b64encode(VID_KEY).decode()}}}]),
 ]
 
 
@@ -79,6 +88,7 @@ class Server(BaseHTTPRequestHandler):
     sent, polls, qr_polls, headers_seen = [], [0], [0], []
     queue = list(SCRIPT)
     errored = [False]
+    vid_cut = [False]
 
     def log_message(self, *a):
         pass
@@ -106,7 +116,16 @@ class Server(BaseHTTPRequestHandler):
             return self._json({"status": "confirmed", "bot_token": TOKEN, "ilink_bot_id": "bot@im",
                                "ilink_user_id": OWNER, "baseurl": BASE})
         if u.path == "/c2c/download":
-            data = MEDIA[q["encrypted_query_param"][0]]
+            key = q["encrypted_query_param"][0]
+            data = MEDIA[key]
+            if key == "VID1" and not self.vid_cut[0]:      # 第一次只发一半就断开
+                self.vid_cut[0] = True
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:len(data) // 2])
+                self.close_connection = True
+                return
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -183,11 +202,12 @@ async def main():
     print("✓ 扫码登录（含验证码）")
 
     # ── 2. 收发消息 ──
+    cfg.sync_limit_mb = 1          # 测试“超过同步上限”的提醒
     b = wx.WeixinBot(cfg)
     task = asyncio.create_task(b.run_forever())
-    for _ in range(200):
+    for _ in range(400):
         await asyncio.sleep(0.05)
-        if len(Server.sent) >= 11 and int(b.cursor or 0) >= len(SCRIPT):
+        if len(Server.sent) >= 13 and int(b.cursor or 0) >= len(SCRIPT):
             break
     await asyncio.sleep(0.5)
     task.cancel()
@@ -228,6 +248,12 @@ async def main():
     assert all(m["message_type"] == 2 and m["to_user_id"] == OWNER for m in Server.sent)
     assert (tmp / "weixin_cursor.txt").read_text() == str(len(SCRIPT)), "游标应持久化"
     assert Server.polls[0] >= 2, "出错后应重试"
+    vids = [p for p in att.iterdir() if p.suffix == ".mp4"]
+    assert len(vids) == 1 and vids[0].read_bytes() == VIDEO, "大视频应流式解密正确（含断线重试）"
+    assert not list(att.glob(".*.part")), "不应留下临时文件"
+    assert "3.0 MB" in replies["ctx14"] and "LiveSync" in replies["ctx14"], replies["ctx14"]
+    assert "硬盘空间不够" in replies["ctx15"] and "没有存上" in replies["ctx15"], replies["ctx15"]
+    print("✓ 大视频：边下边解密、断线重试、超过同步上限提醒、空间不足拒绝")
     print("\n✅ 普通微信通道测试全部通过")
     srv.shutdown()
 

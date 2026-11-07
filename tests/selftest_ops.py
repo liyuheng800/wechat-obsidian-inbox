@@ -150,10 +150,19 @@ async def main():
     print("✓ 邮件发送（纯文本 + 内嵌二维码图片）")
 
     # ── 2. 备份 ──
+    cfg.backup_big_file_mb = 1
+    att = cfg.vault / "00-收件箱/附件"
+    att.mkdir(parents=True, exist_ok=True)
+    bigv = os.urandom(1024 * 1024 + 10)
+    (att / "长视频.mp4").write_bytes(bigv)
     p = monitor.do_backup(cfg)
     with tarfile.open(p) as t:
         names = t.getnames()
     assert any(x.endswith("昨天的笔记.md") for x in names) and "机器人配置/config.toml" in names
+    assert not any(x.endswith("长视频.mp4") for x in names), "大文件不应进每天的压缩包"
+    kept = cfg.backup_dir / "大文件" / cfg.vault.name / "00-收件箱/附件/长视频.mp4"
+    assert kept.read_bytes() == bigv, "大文件应在「大文件」里单独存一份"
+    m0 = kept.stat().st_mtime_ns
     assert oct(p.stat().st_mode)[-3:] == "600" and oct(cfg.backup_dir.stat().st_mode)[-3:] == "700"
     old = cfg.backup_dir / "知识库-20200101-0300.tar.gz"
     old.write_bytes(b"x")
@@ -161,7 +170,8 @@ async def main():
     time.sleep(1.1)
     monitor.do_backup(cfg)
     assert not old.exists(), "超过保留天数的备份应被删除"
-    print("✓ 备份、校验、按天数清理")
+    assert kept.stat().st_mtime_ns == m0, "已经存过的大文件不应重复复制"
+    print("✓ 备份、校验、按天数清理；大文件只单独存一份")
 
     # ── 3. 巡检：机器人掉线 → 告警；恢复 → 恢复通知；不重复告警；日报只发一次 ──
     status = tmp / "status.json"

@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -119,7 +120,7 @@ def _decrypt_ecb(data: bytes, key: bytes) -> bytes:
     return plain
 
 
-def download_media(item_type: int, item: dict, cdn_base: str) -> bytes:
+def _media_url(item: dict, cdn_base: str) -> str:
     media = item.get("media") or {}
     url = media.get("full_url")
     if not url:
@@ -127,10 +128,78 @@ def download_media(item_type: int, item: dict, cdn_base: str) -> bytes:
         if not eqp:
             raise ValueError("消息里没有下载地址")
         url = f"{cdn_base}/download?encrypted_query_param={urllib.parse.quote(eqp, safe='')}"
+    return url
+
+
+def download_media(item_type: int, item: dict, cdn_base: str) -> bytes:
+    """小文件（图片、语音）：整个读进内存。"""
     key = _parse_key(item_type, item)
-    req = urllib.request.Request(url, headers={"User-Agent": "kb-inbox-bot/1.0"})
+    req = urllib.request.Request(_media_url(item, cdn_base), headers={"User-Agent": "kb-inbox-bot/1.0"})
     with _opener().open(req, timeout=60) as resp:
         return _decrypt_ecb(resp.read(), key)
+
+
+CHUNK = 1 << 20          # 边下边解密，每次 1 MB，几百 MB 的视频也不会占满内存
+READ_TIMEOUT = 120       # 单次读取超过 2 分钟没有数据才算超时（不是整个下载的总时长）
+DOWNLOAD_TRIES = 3
+
+
+def download_media_to_file(item_type: int, item: dict, cdn_base: str, part: Path,
+                           size_hint: int = 0) -> int:
+    """大文件（视频、文件）：流式下载并解密到 part 文件，返回明文字节数。
+    中途断开会整段重试（最多 3 次）；下载地址只有几分钟有效，所以不做断点续传。"""
+    key = _parse_key(item_type, item)
+    url = _media_url(item, cdn_base)
+    last = None
+    for attempt in range(1, DOWNLOAD_TRIES + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "kb-inbox-bot/1.0"})
+            dec = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+            total, tail, got = 0, b"", 0
+            with _opener().open(req, timeout=READ_TIMEOUT) as resp, open(part, "wb") as f:
+                expect = int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    chunk = resp.read(CHUNK)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    plain = tail + dec.update(chunk)
+                    # 留最后一个块不写：等确认是不是填充以后再处理
+                    keep = len(plain) - 16 if len(plain) >= 16 else 0
+                    f.write(plain[:keep])
+                    total += keep
+                    tail = plain[keep:]
+                # 连接中途断开时 read() 可能只是提前结束、不报错，必须自己核对长度
+                if (expect and got != expect) or got % 16:
+                    raise IOError(f"下载不完整（收到 {got} / {expect or '?'} 字节）")
+                tail += dec.finalize()
+                pad = tail[-1] if tail else 0
+                if 1 <= pad <= 16 and tail[-pad:] == bytes([pad]) * pad:
+                    tail = tail[:-pad]
+                f.write(tail)
+                total += len(tail)
+            if size_hint and abs(total - size_hint) > 16:
+                raise IOError(f"文件大小不对（收到 {total} 字节，应为 {size_hint}）")
+            return total
+        except Exception as e:
+            last = e
+            log.warning("下载第 %d 次失败：%s", attempt, e)
+            if attempt < DOWNLOAD_TRIES:
+                time.sleep(3)
+    part.unlink(missing_ok=True)
+    raise RuntimeError(f"下载失败（已重试 {DOWNLOAD_TRIES} 次）：{last}")
+
+
+def _size_hint(t: int, item: dict) -> int:
+    v = item.get("video_size") if t == VIDEO else item.get("len")
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1048576:.0f} MB" if n >= 10 * 1048576 else f"{n / 1048576:.1f} MB"
 
 
 # ───────────────────────────── 扫码登录 ─────────────────────────────
@@ -536,6 +605,36 @@ class WeixinBot(core.Bot):
             except Exception as e:
                 log.warning("回复失败（笔记已保存）：%s", e)
 
+    async def save_big(self, t: int, item: dict, now: datetime) -> str:
+        """视频、文件：先查硬盘空间，再流式下载到临时文件，最后改成正式文件名。
+        返回（写进笔记的那一行, 回复里附带的说明）。"""
+        hint = _size_hint(t, item)
+        d = self.cfg.vault / self.cfg.attach_dir
+        d.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(d).free
+        if hint and free - hint < self.cfg.min_free_gb * 1024 ** 3:
+            raise RuntimeError(f"硬盘空间不够（文件 {_mb(hint)}，剩余 {free / 1024 ** 3:.1f} GB）")
+        part = d / f".{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}.part"
+        t0 = time.monotonic()
+        size = await asyncio.to_thread(download_media_to_file, t, item, self.cdn, part, hint)
+        try:
+            if t == FILE and item.get("file_name"):
+                name = item["file_name"]
+            else:
+                with open(part, "rb") as f:
+                    name = f"{now:%Y%m%d-%H%M%S}{core.guess_ext(f.read(16))}"
+            final = self.vault.attachment_path(name)
+            os.replace(part, final)
+        finally:
+            part.unlink(missing_ok=True)
+        rel = str(final.relative_to(self.cfg.vault))
+        log.info("已保存 %s（%s，用时 %.0f 秒）", rel, _mb(size), time.monotonic() - t0)
+        info = f"大小 {_mb(size)}"
+        if size > self.cfg.sync_limit_mb * 1048576:
+            info += (f"\n⚠️ 超过 {self.cfg.sync_limit_mb} MB，LiveSync 不会把它同步到其他设备，"
+                     "需要在各设备 LiveSync 的「最大文件大小」里调大")
+        return f"📎 [[{rel}|{final.name}]]（{_mb(size)}）", info
+
     @staticmethod
     def _ref_text(items):
         for it in items:
@@ -549,7 +648,7 @@ class WeixinBot(core.Bot):
 
     async def handle_items(self, items, user, now):
         quote = self._ref_text(items)
-        texts, embeds, kinds = [], [], []
+        texts, embeds, kinds, notes = [], [], [], []
         for it in items:
             t = it.get("type")
             if t == TEXT:
@@ -567,21 +666,27 @@ class WeixinBot(core.Bot):
                     except Exception as e:
                         embeds.append(f"🎙 语音（未能转文字，也未能保存：{e}）")
                 kinds.append("voice")
-            elif t in (IMAGE, FILE, VIDEO):
-                key = {IMAGE: "image_item", FILE: "file_item", VIDEO: "video_item"}[t]
-                item = it.get(key) or {}
+            elif t == IMAGE:
+                item = it.get("image_item") or {}
                 try:
                     data = await asyncio.to_thread(download_media, t, item, self.cdn)
-                    if t == FILE and item.get("file_name"):
-                        name = item["file_name"]
-                    else:
-                        name = f"{now:%Y%m%d-%H%M%S}{core.guess_ext(data)}"
-                    p = self.vault.save_attachment(data, name, now)
-                    label = Path(p).name
-                    embeds.append(f"![[{p}]]" if t == IMAGE else f"📎 [[{p}|{label}]]")
+                    p = self.vault.save_attachment(data, f"{now:%Y%m%d-%H%M%S}{core.guess_ext(data)}", now)
+                    embeds.append(f"![[{p}]]")
                 except Exception as e:
-                    embeds.append(f"（{'图片' if t == IMAGE else '文件'}保存失败：{e}）")
-                kinds.append({IMAGE: "image", FILE: "file", VIDEO: "video"}[t])
+                    embeds.append(f"（图片保存失败：{e}）")
+                kinds.append("image")
+            elif t in (FILE, VIDEO):
+                item = it.get("file_item" if t == FILE else "video_item") or {}
+                what = "文件" if t == FILE else "视频"
+                try:
+                    line, info = await self.save_big(t, item, now)
+                    embeds.append(line)
+                    notes.append(info)
+                except Exception as e:
+                    log.exception("%s保存失败", what)
+                    embeds.append(f"（{what}保存失败：{e}）")
+                    notes.append(f"⚠️ {what}保存失败：{e}")
+                kinds.append("file" if t == FILE else "video")
 
         text = "\n".join(x for x in texts if x).strip()
         if not text and not embeds:
@@ -608,4 +713,7 @@ class WeixinBot(core.Bot):
         if mtype == "voice" and text:
             return f"✓ 已存入 {name}\n「{text}」"
         label = {"image": "🖼 图片", "file": "📎 文件", "video": "🎬 视频"}.get(mtype)
-        return f"{label}已存入 {name}" if label else f"✓ 已存入 {name}"
+        msg = f"{label}已存入 {name}" if label else f"✓ 已存入 {name}"
+        if mtype in ("file", "video") and notes and all(n.startswith("⚠️") and "保存失败" in n for n in notes):
+            msg = f"⚠️ {label[2:]}没有存上，只在 {name} 记了一条笔记"
+        return "\n".join([msg] + notes)
