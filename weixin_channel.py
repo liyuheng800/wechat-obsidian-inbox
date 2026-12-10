@@ -420,6 +420,7 @@ class WeixinBot(core.Bot):
 
     # ---------- 收消息 ----------
     async def run_forever(self):
+        self.kitchen_hub.start_background_services()
         log.info("正在连接微信（ClawBot）%s", self.base)
         try:
             await self.call("ilink/bot/msg/notifystart", {}, timeout=10)
@@ -648,7 +649,7 @@ class WeixinBot(core.Bot):
 
     async def handle_items(self, items, user, now):
         quote = self._ref_text(items)
-        texts, embeds, kinds, notes = [], [], [], []
+        texts, embeds, kinds, notes, image_files = [], [], [], [], []
         for it in items:
             t = it.get("type")
             if t == TEXT:
@@ -672,6 +673,7 @@ class WeixinBot(core.Bot):
                     data = await asyncio.to_thread(download_media, t, item, self.cdn)
                     p = self.vault.save_attachment(data, f"{now:%Y%m%d-%H%M%S}{core.guess_ext(data)}", now)
                     embeds.append(f"![[{p}]]")
+                    image_files.append(self.cfg.vault / p)
                 except Exception as e:
                     embeds.append(f"（图片保存失败：{e}）")
                 kinds.append("image")
@@ -692,7 +694,13 @@ class WeixinBot(core.Bot):
         if not text and not embeds:
             return "（空消息或暂不支持的消息类型，未保存）"
 
-        # 纯文字时先看是不是指令；纯语音时看是不是在等待追加/改写内容
+        # 拍冰箱或买菜截图识食材（当处于 /录入食材 等待态或配文以 食材/#食材 开头时触发）
+        if image_files:
+            k_img_reply = await self.kitchen_hub.handle_pending_or_media(user, text=text, image_paths=image_files)
+            if k_img_reply is not None:
+                return k_img_reply
+
+        # 纯文字时先看是不是指令；纯语音时看是不是在等待追加/改写或食材录入内容
         if text and not embeds and kinds in (["text"], ["voice"]):
             cmd = self.command(text, user, now, voice=(kinds == ["voice"]))
             if cmd is not None:

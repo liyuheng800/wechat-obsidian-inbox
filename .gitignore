@@ -6,6 +6,11 @@ weixin-login-qr.svg
 state.json
 status.json
 monitor_state.json
+tokens/
+.kb-data/
+*.db
+*.db-wal
+*.db-shm
 *.tmp
 
 # 运行环境

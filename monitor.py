@@ -121,6 +121,16 @@ def do_backup(cfg) -> Path:
         conf = BASE_DIR / "config.toml"
         if conf.exists():
             tar.add(conf, arcname="机器人配置/config.toml")
+        # 若已启用 SQLite 结构化状态库，先生成在线一致性热备快照并一并纳入压缩包
+        db_file = cfg.data_dir / "family_hub.db"
+        if db_file.exists():
+            from storage.db import Database
+            snap = dest / ".family_hub_snapshot.db"
+            try:
+                if Database(cfg.data_dir).backup_to(snap):
+                    tar.add(snap, arcname="机器人数据/family_hub.db")
+            finally:
+                snap.unlink(missing_ok=True)
     # 校验：能完整读一遍、且包含笔记
     with tarfile.open(tmp, "r:gz") as tar:
         names = tar.getnames()
@@ -383,11 +393,16 @@ def run(cfg, notifier, now=None):
     st = load_state()
     issues = st.setdefault("issues", {})
 
-    # 备份
+    # 备份与过期音视频缓存清理（保护 256GB 硬盘空间）
     today = now.strftime("%Y-%m-%d")
     if now.hour >= cfg.backup_hour and st.get("last_backup") != today:
         try:
             do_backup(cfg)
+            if (cfg.data_dir / "media_cache").exists():
+                from storage.db import Database
+                cleaned = Database(cfg.data_dir).cleanup_media_cache(keep_days=cfg.media_keep_days)
+                if cleaned:
+                    log.info("已自动清理超过 %d 天的过期菜单音视频缓存：%d 个文件", cfg.media_keep_days, cleaned)
             st["last_backup"] = today
             issues.pop("backup_failed", None)
         except Exception as e:
@@ -395,6 +410,27 @@ def run(cfg, notifier, now=None):
             if "backup_failed" not in issues:
                 notifier.send("⚠️ 知识库告警：备份失败", f"今天的自动备份失败了：\n{e!r}\n\n明天会再试一次。")
                 issues["backup_failed"] = {"since": time.time(), "last_sent": time.time()}
+
+    # 每日清晨自动向老人与家人微信推送今日三餐有声大字菜单卡片
+    morning_h = int((cfg.menu_push or {}).get("morning_push_hour", 7))
+    if now.hour >= morning_h and st.get("last_menu_push") != today and (cfg.data_dir / "family_hub.db").exists():
+        try:
+            from domains.kitchen_controller import KitchenHubController
+            kh = KitchenHubController(
+                data_dir=cfg.data_dir,
+                vault_root=cfg.vault,
+                household_cfg=cfg.household,
+                members_cfg=cfg.members,
+                ai_cfg=cfg.ai,
+                menu_push_cfg=cfg.menu_push,
+                ssl_ctx=core.SSL_CTX,
+                use_proxy=cfg.use_system_proxy,
+            )
+            if kh.broadcaster.wxpusher_configured or kh.broadcaster.pushplus_configured:
+                if kh.push_daily_meal_card(now.date()):
+                    st["last_menu_push"] = today
+        except Exception as e:
+            log.warning("清晨自动推送今日菜单失败：%s", e)
 
     checks = run_checks(cfg, fix=True)
 

@@ -81,3 +81,96 @@ dir = "01-学习/英语"
 name = "AI"
 tag = "#AI"
 dir = "01-学习/AI"
+
+# ══════════════════════════════════════════════════════════════════
+# 以下为 v2 家庭数字生活管家配置（智能厨房、三层排班、适老化推送与自适应 AI 路由）
+# ══════════════════════════════════════════════════════════════════
+
+[storage]
+# 结构化 SQLite 数据库与 14 天适老化音视频临时缓存目录（必须放在 Obsidian 知识库之外，防同步冲突与占满硬盘）
+data_dir = "~/.kb-data"
+media_keep_days = 14
+
+[household]
+id = "home_default"
+name = "幸福小家"
+
+# 三餐出席初始种子排班（首次启动导入数据库；日常可直接在微信发 /排班 动态修改默认模板，永久生效）
+[household.schedule_defaults]
+weekday_breakfast = { diners = ["me", "wife", "grandma", "kid"], spec = "营养易消化早餐（粥/软面/蛋奶包点）" }
+weekday_lunch     = { diners = ["grandma", "kid"],               spec = "1荤1素（老幼软烂清淡，或一锅烩营养餐）" }
+weekday_dinner    = { diners = ["me", "wife", "grandma", "kid"], spec = "2荤1素1汤（支持儿童免辣分盛）" }
+weekend_breakfast = { diners = ["me", "wife", "grandma", "kid"], spec = "丰富家庭早餐" }
+weekend_lunch     = { diners = ["me", "wife", "grandma", "kid"], spec = "2荤1素1汤（支持儿童免辣分盛）" }
+weekend_dinner    = { diners = ["me", "wife", "grandma", "kid"], spec = "2荤1素1汤（支持儿童免辣分盛）" }
+
+# 家庭固定成员档案（支持 adult 成年人 / elder 老人 / child 儿童；可在微信用 /成员 随时增改）
+[[members]]
+id = "me"
+name = "我"
+role = "admin"
+age_group = "adult"
+dietary_notes = "无特殊忌口，喜欢微辣"
+
+[[members]]
+id = "wife"
+name = "老婆"
+role = "member"
+age_group = "adult"
+dietary_notes = "均衡清淡"
+
+[[members]]
+id = "grandma"
+name = "奶奶"
+role = "profile_only"
+age_group = "elder"
+dietary_notes = "牙口偏弱需软烂，少油少盐，做法尽量简洁"
+wxpusher_uid = ""   # 可选：老人扫码关注 WxPusher 后的 UID（推荐直接用下方 wxpusher_topic_ids 全家频道广播）
+
+[[members]]
+id = "kid"
+name = "宝宝"
+role = "profile_only"
+age_group = "child"
+child_age_years = 3
+dietary_notes = "免辣、鱼肉必须无刺去骨、每周安排补钙补铁高蛋白食材"
+
+# ── 多因子自适应智能 AI 路由网关（优先消耗 0 成本本地小模型与包月 CLI，死保按量 API 现金余额） ──
+[ai.local_ollama]
+enabled = true
+endpoint = "http://127.0.0.1:11434/api/chat"
+model = "qwen3:4b"
+keep_alive = "5m"   # 空闲 5 分钟自动释放 Mac mini 统一内存
+
+[ai.gemini_cli]
+enabled = true
+command = "gemini"
+timeout_seconds = 180
+
+[ai.codex_cli]
+enabled = true
+command = "codex"
+timeout_seconds = 180
+
+[ai.deepseek_api]
+enabled = true
+base_url = "https://api.deepseek.com/v1"
+api_key = "填你的 DeepSeek 或 OpenAI 兼容 API Key（仅作高速兜底与双 CLI 限流备胎）"
+text_model = "deepseek-chat"
+vision_model = ""
+marginal_cost = 0.65
+
+# ── 适老化有声大字轮播网页、短视频合成与全家自动微信推送 ──
+[menu_push]
+web_enabled = true
+web_host = "127.0.0.1"
+web_port = 8765
+# 配合 `tailscale funnel --bg 8765` 获得的免备案 HTTPS 公网地址（例如 "https://macmini.tailxxxx.ts.net"）
+public_base_url = ""
+tts_voice = "zh-CN-XiaoxiaoNeural"
+tts_rate = "-10%"
+generate_mp4_video = true
+morning_push_hour = 7
+# WxPusher 免费微信服务号主动推送（全家扫码订阅同一个 Topic 即可 100% 全自动同时收到有声菜单卡片）
+wxpusher_app_token = "填你的 WxPusher AT_xxx（未填则仅在微信回复菜单链接与本地合成视频）"
+wxpusher_topic_ids = []

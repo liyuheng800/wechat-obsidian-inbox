@@ -36,7 +36,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 DEFAULT_WS_URL = "wss://openws.work.weixin.qq.com"
 HEARTBEAT_SECONDS = 30
 HEARTBEAT_TIMEOUT = 90
-BASE_DIR = Path(__file__).resolve().parent
+_CODE_ROOT = Path(__file__).resolve().parent
+BASE_DIR = _CODE_ROOT
 
 log = logging.getLogger("kb-bot")
 
@@ -88,6 +89,23 @@ class Config:
                 "prefixes": r.get("prefixes", []),
                 "dir": r["dir"],
             })
+        # ── v2 家庭管家配置（SQLite 状态目录、成员排班、自适应 AI 网关与适老化推送） ──
+        storage_cfg = raw.get("storage", {})
+        raw_data_dir = str(storage_cfg.get("data_dir", "~/.kb-data")).strip()
+        if BASE_DIR != _CODE_ROOT and raw_data_dir == "~/.kb-data":
+            # 离线自测将 BASE_DIR 指向临时沙箱目录时，自动隔离数据库与缓存，不污染宿主机
+            self.data_dir = BASE_DIR / ".kb-data"
+        else:
+            self.data_dir = Path(raw_data_dir).expanduser()
+        self.media_keep_days = int(storage_cfg.get("media_keep_days", 14))
+        self.household = dict(raw.get("household") or {})
+        self.members = list(raw.get("members") or [])
+        self.ai = dict(raw.get("ai") or {})
+        self.menu_push = dict(raw.get("menu_push") or {})
+        if BASE_DIR != _CODE_ROOT and "web_port" not in (raw.get("menu_push") or {}):
+            self.menu_push["web_port"] = 0
+        elif BASE_DIR != _CODE_ROOT and self.menu_push.get("web_port") == 8765:
+            self.menu_push["web_port"] = 0
 
     def validate(self):
         errors = []
@@ -343,6 +361,7 @@ HELP = """📒 知识库机器人 使用说明
 【其他指令】
 /今天  看今天记了什么
 /撤销  删掉刚存的那条（已改过的不会删）
+/厨房  家庭一周菜单、备货提醒、三餐排班与老人语音播报
 /帮助  显示本说明
 
 小技巧：一条消息只记一件事，以后整理更方便"""
@@ -357,6 +376,20 @@ class Bot:
         self.vault = Vault(cfg, self.state)
         from browse import Browser
         self.browser = Browser(cfg.vault)
+        from notify import Notifier
+        _notifier = Notifier(cfg.alert, SSL_CTX)
+        from domains.kitchen_controller import KitchenHubController
+        self.kitchen_hub = KitchenHubController(
+            data_dir=cfg.data_dir,
+            vault_root=cfg.vault,
+            household_cfg=cfg.household,
+            members_cfg=cfg.members,
+            ai_cfg=cfg.ai,
+            menu_push_cfg=cfg.menu_push,
+            ssl_ctx=SSL_CTX,
+            use_proxy=cfg.use_system_proxy,
+            alert_callback=_notifier.send if _notifier.configured else None,
+        )
         self.ws = None
         self.last_pong = time.monotonic()
 
@@ -384,6 +417,7 @@ class Bot:
 
     # ---------- 连接 ----------
     async def run_forever(self):
+        self.kitchen_hub.start_background_services()
         backoff = 1
         while True:
             try:
@@ -518,10 +552,9 @@ class Bot:
             text = re.sub(r"^@\S+\s*", "", text.strip()).strip()  # 群聊里去掉 @机器人
             if not text:
                 return "（空消息，未保存）"
-            if mtype == "text":
-                cmd = self.command(text, userid, now)
-                if cmd is not None:
-                    return await cmd if asyncio.iscoroutine(cmd) else cmd
+            cmd = self.command(text, userid, now, voice=(mtype == "voice"))
+            if cmd is not None:
+                return await cmd if asyncio.iscoroutine(cmd) else cmd
             rel, name, text = self.vault.route(text)
             f = await save(rel, text)
             extra = f"\n> {text}" if mtype == "voice" else ""
@@ -530,6 +563,10 @@ class Bot:
         if mtype == "image":
             data, _ = await fetch_media(body.get("image", {}), "image")
             path = self.vault.save_attachment(data, f"{now:%Y%m%d-%H%M%S}{guess_ext(data)}", now)
+            if self.kitchen_hub.has_pending(userid):
+                k_res = await self.kitchen_hub.handle_pending_or_media(userid, image_paths=[self.cfg.vault / path])
+                if k_res is not None:
+                    return k_res
             await save(self.cfg.inbox_dir, f"![[{path}]]", slug="图片")
             return "🖼 图片已存入 收件箱"
 
@@ -567,6 +604,9 @@ class Bot:
         reply = self.browser.handle(userid, text, voice=voice)
         if reply is not None:
             return reply
+        # 若处于智能厨房等待态（如 /录入食材 后发语音）或命中厨房快捷前缀/斜杠指令
+        if self.kitchen_hub.has_pending(userid) or re.match(r"^(食材|库存|加菜)[：:]", text.strip()):
+            return self.kitchen_hub.handle_text_command(userid, text, voice=voice)
         if voice:
             return None
         t = text.replace("／", "/").strip()
@@ -581,6 +621,17 @@ class Bot:
             return self.vault.undo()
         if c in ("我是谁", "whoami"):
             return f"你的 userid：`{userid}`"
+        head_cmd = c.split(None, 1)[0].lower()
+        if head_cmd in (
+            "厨房", "厨房帮助", "菜单帮助", "kitchen",
+            "成员", "members", "排班", "默认排班", "schedule", "临时排班", "请假",
+            "库存", "冰箱", "inventory", "录入食材", "盘点食材", "重置库存", "清库存", "扣库存",
+            "生成菜单", "排菜单", "排菜", "菜单", "本周菜单", "周菜单",
+            "今日菜单", "吃什么", "今天吃什么", "采购单", "备货", "备货单", "买菜",
+            "换菜", "替换菜", "定稿", "确认菜单", "发布菜单",
+            "ai状态", "路由状态", "ai", "ai重置", "路由重置",
+        ):
+            return self.kitchen_hub.handle_text_command(userid, text, voice=False)
         return None  # 不认识的 “/xxx” 当作普通笔记保存
 
     @staticmethod
@@ -630,12 +681,21 @@ def check(cfg: Config) -> int:
 
 
 def merge_config(cfg_path: Path, example: Path) -> int:
-    """把模板里新增的配置段（如 [alert]、[backup]）补到 config.toml 末尾，已有内容不动。"""
+    """把模板里新增的配置段（如 [alert]、[backup] 及 v2 家庭管家配置块）补到 config.toml 末尾，已有内容不动。"""
     if not cfg_path.exists() or not example.exists():
         return 0
-    have = {m.group(1) for m in re.finditer(r"(?m)^\[([A-Za-z_]+)\]\s*$", cfg_path.read_text("utf-8"))}
+    cur_text = cfg_path.read_text("utf-8")
+    ex_text = example.read_text("utf-8")
+    have = {m.group(1).split(".")[0] for m in re.finditer(r"(?m)^\[\[?([A-Za-z0-9_.]+)\]?\]\s*$", cur_text)}
+
+    added_names = []
+    append_chunks = []
+
+    # 1. 兼容旧版 v1 基础段补齐
+    v2_marker = "# 以下为 v2 家庭数字生活管家配置"
+    v1_part = ex_text.split(v2_marker)[0] if v2_marker in ex_text else ex_text
     blocks, cur, name = [], [], None
-    for line in example.read_text("utf-8").splitlines(keepends=True):
+    for line in v1_part.splitlines(keepends=True):
         m = re.match(r"^\[\[?([A-Za-z_]+)\]?\]\s*$", line)
         if m:
             if name:
@@ -645,18 +705,29 @@ def merge_config(cfg_path: Path, example: Path) -> int:
             cur.append(line)
     if name:
         blocks.append((name, cur))
-    add = [(n, b) for n, b in blocks if n and n not in have and n in ("alert", "backup", "monitor", "weixin")]
-    if not add:
+    for n, b in blocks:
+        if n and n not in have and n in ("alert", "backup", "monitor", "weixin"):
+            while b and (b[-1].lstrip().startswith("#") or not b[-1].strip()):
+                b = b[:-1]
+            append_chunks.append("".join(b).rstrip("\n"))
+            added_names.append(f"[{n}]")
+            have.add(n)
+
+    # 2. 完整追加 v2 家庭管家配置区（含 [[members]] 与 [ai.*] 子表及全部中文注释）
+    v2_top_keys = {"storage", "household", "members", "ai", "menu_push"}
+    if not (v2_top_keys & have) and v2_marker in ex_text:
+        idx = ex_text.rfind("# ══", 0, ex_text.find(v2_marker))
+        v2_block = ex_text[idx if idx != -1 else ex_text.find(v2_marker):].strip()
+        append_chunks.append(v2_block)
+        added_names.extend(["[storage]", "[household]", "[[members]]", "[ai.*]", "[menu_push]"])
+
+    if not append_chunks:
         return 0
-    # 每段只保留到下一个注释块之前的有效内容（去掉属于下一段的说明注释）
-    text = "\n# ── 以下由安装脚本从模板补充 ──\n"
-    for n, b in add:
-        while b and b[-1].lstrip().startswith("#") or (b and not b[-1].strip()):
-            b = b[:-1]
-        text += "\n" + "".join(b).rstrip("\n") + "\n"
+
+    text = "\n\n# ── 以下由安装脚本从模板补充 ──\n\n" + "\n\n".join(append_chunks) + "\n"
     with open(cfg_path, "a", encoding="utf-8") as f:
         f.write(text)
-    print("已在 config.toml 末尾补充新的配置段：" + "、".join(f"[{n}]" for n, _ in add))
+    print("已在 config.toml 末尾补充新的配置段：" + "、".join(added_names))
     return 0
 
 
