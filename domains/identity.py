@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from storage.db import Database
@@ -39,6 +39,30 @@ CN_TO_MEAL = {
     "中": "lunch", "午": "lunch", "午餐": "lunch", "午饭": "lunch", "中餐": "lunch", "中饭": "lunch", "lunch": "lunch",
     "晚": "dinner", "晚餐": "dinner", "晚饭": "dinner", "dinner": "dinner",
 }
+
+
+def extract_allergies_from_notes(notes: str) -> Tuple[Optional[List[str]], str]:
+    """
+    从饮食备注中识别显式过敏原设置：
+    - 包含 '无过敏' / '清空过敏' -> 返回 ([], 清理后备注)
+    - 包含 '过敏:花生,芒果' / '禁食:海鲜' -> 返回 (['花生', '芒果'], 保留完整备注)
+    - 未提及过敏 -> 返回 (None, 原备注)，调用方应保留数据库原有 allergies 不丢失！
+    """
+    s = (notes or "").strip()
+    if any(k in s for k in ("无过敏", "清空过敏", "取消过敏")):
+        return [], s
+    m = re.search(r"(?:过敏原?|禁食|忌食)[：:]\s*([^\s;；。]+)", s)
+    if m:
+        items = [x.strip() for x in re.split(r"[,，、/]+", m.group(1)) if x.strip()]
+        return items, s
+    m2 = re.findall(r"([\u4e00-\u9fa5]{1,6})过敏", s)
+    if m2:
+        items = [x for x in m2 if x not in ("无", "没有", "不", "食物", "海鲜类")]
+        if "海鲜类" in m2:
+            items.append("海鲜")
+        if items:
+            return list(dict.fromkeys(items)), s
+    return None, s
 
 
 @dataclass
@@ -129,7 +153,6 @@ class ResolvedMealSlot:
 
 
 def infer_meal_spec(meal_type: str, diners: Sequence[MemberProfile]) -> str:
-    """当用户仅调整用餐人员组成而未显式填写菜数规格时，根据人数与老幼组成智能推导规格。"""
     if not diners:
         return "不在家用餐（跳过排菜）"
     n = len(diners)
@@ -152,10 +175,14 @@ def infer_meal_spec(meal_type: str, diners: Sequence[MemberProfile]) -> str:
 
 
 class IdentityService:
-    """家庭租户、成员画像（成年人/老人/儿童）与三层可调三餐出席排班服务。"""
+    """家庭租户、成员画像（成年人/老人/儿童）、角色权限与三层可调三餐出席排班服务。"""
 
-    def __init__(self, db: Database, household_cfg: Optional[Dict[str, Any]] = None,
-                 members_cfg: Optional[List[Dict[str, Any]]] = None):
+    def __init__(
+        self,
+        db: Database,
+        household_cfg: Optional[Dict[str, Any]] = None,
+        members_cfg: Optional[List[Dict[str, Any]]] = None,
+    ):
         self.db = db
         self.household_cfg = household_cfg or {}
         self.members_cfg = members_cfg or []
@@ -167,32 +194,12 @@ class IdentityService:
         if self.members_cfg:
             return self.members_cfg
         return [
-            {
-                "id": "me",
-                "name": "我",
-                "role": "admin",
-                "age_group": "adult",
-                "dietary_notes": "无特殊忌口",
-            },
-            {
-                "id": "grandma",
-                "name": "老人",
-                "role": "profile_only",
-                "age_group": "elder",
-                "dietary_notes": "少油少盐，食材软烂易嚼，做法简洁",
-            },
-            {
-                "id": "kid",
-                "name": "孩子",
-                "role": "profile_only",
-                "age_group": "child",
-                "child_age_years": 3,
-                "dietary_notes": "免辣、无刺去骨、注重补钙补铁高蛋白",
-            },
+            {"id": "me", "name": "我", "role": "admin", "age_group": "adult", "dietary_notes": "无特殊忌口"},
+            {"id": "grandma", "name": "老人", "role": "profile_only", "age_group": "elder", "dietary_notes": "少油少盐，食材软烂易嚼，做法简洁"},
+            {"id": "kid", "name": "孩子", "role": "profile_only", "age_group": "child", "child_age_years": 3, "dietary_notes": "免辣、无刺去骨、注重补钙补铁高蛋白"},
         ]
 
     def _build_seed_schedule_tpl(self, members_map: Dict[str, MemberProfile]) -> Dict[str, Dict[str, Any]]:
-        """从 config.toml 的 [household] / [household.schedule_defaults] 构建完整 7×3 默认排班矩阵。"""
         all_ids = list(members_map.keys())
         elder_kid_ids = [mid for mid, m in members_map.items() if m.age_group in ("elder", "child")] or all_ids
         sd = self.household_cfg.get("schedule_defaults") or {}
@@ -214,7 +221,6 @@ class IdentityService:
                 "enabled": len(diners_objs) > 0,
             }
 
-        # 兼容扁平简写配置与 schedule_defaults 结构化配置
         wd_lunch_fallback = [
             str(x) for x in self.household_cfg.get("weekday_lunch_diners", elder_kid_ids)
             if str(x) in members_map
@@ -236,31 +242,40 @@ class IdentityService:
                     group_cfg = {"diners": fb, "spec": self.household_cfg["weekday_lunch_spec"]}
                 elif group_cfg is None and self.household_cfg.get("family_meal_spec") and mt != "breakfast":
                     group_cfg = {"diners": fb, "spec": self.household_cfg["family_meal_spec"]}
-                # 单餐位精确种子覆盖（如 "fri.dinner" 或 sd["fri"]["dinner"]）
                 exact_cfg = sd.get(f"{wk}.{mt}") or (sd.get(wk) or {}).get(mt)
                 tpl[wk][mt] = _slot(exact_cfg if exact_cfg is not None else group_cfg, fb, mt)
         return tpl
 
     def _ensure_seeded(self) -> None:
+        """
+        仅在家庭首次建库时播种默认成员列表（记录 seeded_key 标记），
+        确保管理员在微信中 `/成员 移除` 删除某默认成员后，重启或清晨巡检绝不会把已删成员复活。
+        """
         now = self.db.now_iso()
+        seeded_key = f"members_seeded:{self.household_id}"
         seed_members = self._default_members_seed()
+
         with self.db.tx() as conn:
             row = conn.execute("SELECT * FROM households WHERE id = ?", (self.household_id,)).fetchone()
             if not row:
                 conn.execute(
-                    "INSERT INTO households(id, name, meal_schedule_tpl, share_token, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (self.household_id, self.household_name, "{}", self.db.new_share_token(), now),
+                    """INSERT INTO households(id, name, meal_schedule_tpl, share_token, inventory_ver, schedule_ver, updated_at)
+                       VALUES (?, ?, '{}', ?, 0, 1, ?)""",
+                    (self.household_id, self.household_name, self.db.new_share_token(), now),
                 )
-            for m in seed_members:
-                mid = str(m.get("id") or m.get("name") or "member").strip()
-                existing = conn.execute(
-                    "SELECT id FROM members WHERE household_id = ? AND id = ?",
-                    (self.household_id, mid),
-                ).fetchone()
-                if not existing:
+
+            already_seeded = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?", (seeded_key,)
+            ).fetchone()
+
+            if not already_seeded:
+                for m in seed_members:
+                    mid = str(m.get("id") or m.get("name") or "member").strip()
                     age_group = str(m.get("age_group", "adult")).strip().lower()
                     notes = str(m.get("dietary_notes", "")).strip()
-                    allergies = [str(a) for a in (m.get("allergies") or [])]
+                    parsed_alg, _ = extract_allergies_from_notes(notes)
+                    cfg_alg = [str(a) for a in (m.get("allergies") or [])]
+                    allergies = list(dict.fromkeys(cfg_alg + (parsed_alg or [])))
                     prof = MemberProfile(
                         id=mid,
                         household_id=self.household_id,
@@ -276,7 +291,7 @@ class IdentityService:
                         prefer_soft=bool(m.get("prefer_soft", age_group in ("elder", "child") or "软烂" in notes)),
                     )
                     conn.execute(
-                        """INSERT INTO members(id, household_id, display_name, age_group, role, child_age_years,
+                        """INSERT OR IGNORE INTO members(id, household_id, display_name, age_group, role, child_age_years,
                            weixin_uid, wxpusher_uid, dietary_prefs, updated_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
@@ -292,12 +307,27 @@ class IdentityService:
                             now,
                         ),
                     )
-                else:
-                    # 同步配置中补充的推送 token 或微信绑定 ID（不覆盖用户在聊天中改过的忌口）
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, '1')",
+                    (seeded_key,),
+                )
+            else:
+                # 仅对当前仍存在于数据库的成员同步 config.toml 中非空的 wxpusher_uid / weixin_uid（不复活已删除成员）
+                for m in seed_members:
+                    mid = str(m.get("id") or "").strip()
+                    if not mid:
+                        continue
                     if m.get("wxpusher_uid"):
                         conn.execute(
-                            "UPDATE members SET wxpusher_uid = ? WHERE household_id = ? AND id = ?",
+                            """UPDATE members SET wxpusher_uid = ?
+                               WHERE household_id = ? AND id = ? AND (wxpusher_uid IS NULL OR wxpusher_uid = '')""",
                             (str(m["wxpusher_uid"]).strip(), self.household_id, mid),
+                        )
+                    if m.get("weixin_uid"):
+                        conn.execute(
+                            """UPDATE members SET weixin_uid = ?
+                               WHERE household_id = ? AND id = ? AND (weixin_uid IS NULL OR weixin_uid = '')""",
+                            (str(m["weixin_uid"]).strip(), self.household_id, mid),
                         )
 
             h_row = conn.execute(
@@ -319,12 +349,42 @@ class IdentityService:
                     (json.dumps(seeded_tpl, ensure_ascii=False), now, self.household_id),
                 )
 
+    def resolve_actor_role(self, userid: str, bot_owner_uid: str = "") -> str:
+        """
+        将微信/企业微信发送者 userid 映射为真实的家庭角色 ('admin' | 'member' | 'guest')：
+        1. 扫码绑定该机器人的主账号 (bot_owner_uid) 始终拥有 'admin' 权限；
+        2. 匹配 members 表中的 weixin_uid 或显式成员 id，返回对应成员的 role（profile_only 视为 guest 不可执行管理写操作）；
+        3. 其他未在家庭成员表中绑定的外部 allowed_users 一律为 'guest'，拒绝敏感管理指令。
+        """
+        uid = (userid or "").strip()
+        if not uid:
+            return "guest"
+        if bot_owner_uid and uid == bot_owner_uid:
+            return "admin"
+        for m in self.list_members():
+            if (m.weixin_uid and m.weixin_uid == uid) or m.id == uid:
+                return m.role if m.role in ("admin", "member") else "guest"
+        return "guest"
+
     def get_share_token(self) -> str:
         with self.db.read() as conn:
             row = conn.execute(
                 "SELECT share_token FROM households WHERE id = ?", (self.household_id,)
             ).fetchone()
             return row["share_token"] if row else ""
+
+    def get_schedule_version(self) -> int:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT schedule_ver FROM households WHERE id = ?", (self.household_id,)
+            ).fetchone()
+            return int(row["schedule_ver"] or 0) if row else 0
+
+    def _bump_schedule_version(self, conn: Any) -> None:
+        conn.execute(
+            "UPDATE households SET schedule_ver = schedule_ver + 1, updated_at = ? WHERE id = ?",
+            (self.db.now_iso(), self.household_id),
+        )
 
     def list_members(self) -> List[MemberProfile]:
         with self.db.read() as conn:
@@ -345,35 +405,65 @@ class IdentityService:
         dietary_notes: str = "",
         child_age_years: Optional[int] = None,
         role: str = "profile_only",
+        allergies: Optional[List[str]] = None,
     ) -> MemberProfile:
-        """新增或修改家庭固定成员（支持成年人 adult、老人 elder、儿童 child）。"""
+        """新增或修改家庭成员，保留未显式覆盖的原有过敏原、角色、绑定微信与推送 UID。"""
         age_map = {
             "成年": "adult", "成人": "adult", "成年人": "adult", "大人": "adult", "adult": "adult",
             "老人": "elder", "长辈": "elder", "老年": "elder", "elder": "elder",
             "小孩": "child", "儿童": "child", "孩子": "child", "宝宝": "child", "幼儿": "child", "child": "child",
         }
         norm_age = age_map.get(age_group.strip().lower(), "adult")
-        prof = MemberProfile(
-            id=member_id.strip(),
-            household_id=self.household_id,
-            display_name=display_name.strip(),
-            age_group=norm_age,
-            role=role,
-            child_age_years=child_age_years,
-            dietary_notes=dietary_notes.strip(),
-            avoid_spicy=(norm_age == "child" or "不吃辣" in dietary_notes or "免辣" in dietary_notes),
-            prefer_soft=(norm_age in ("elder", "child") or "软烂" in dietary_notes),
-        )
+        mid = member_id.strip()
+        parsed_alg, cleaned_notes = extract_allergies_from_notes(dietary_notes)
+
         now = self.db.now_iso()
         with self.db.tx() as conn:
-            old = conn.execute(
-                "SELECT weixin_uid, wxpusher_uid, role FROM members WHERE household_id = ? AND id = ?",
-                (self.household_id, prof.id),
+            old_row = conn.execute(
+                "SELECT * FROM members WHERE household_id = ? AND id = ?",
+                (self.household_id, mid),
             ).fetchone()
-            if old:
-                prof.weixin_uid = old["weixin_uid"] or ""
-                prof.wxpusher_uid = old["wxpusher_uid"] or ""
-                prof.role = old["role"] or role
+            old_prof = MemberProfile.from_row(old_row) if old_row else None
+
+            if allergies is not None:
+                final_allergies = list(allergies)
+            elif parsed_alg is not None:
+                final_allergies = parsed_alg
+            elif old_prof is not None:
+                final_allergies = list(old_prof.allergies)
+            else:
+                final_allergies = []
+
+            final_notes = cleaned_notes if cleaned_notes else (old_prof.dietary_notes if old_prof else "")
+            final_child_age = child_age_years if child_age_years is not None else (
+                old_prof.child_age_years if (old_prof and norm_age == "child") else None
+            )
+            avoid_spicy = bool(
+                norm_age == "child"
+                or "不吃辣" in final_notes
+                or "免辣" in final_notes
+                or (old_prof.avoid_spicy if (old_prof and not cleaned_notes) else False)
+            )
+            prefer_soft = bool(
+                norm_age in ("elder", "child")
+                or "软烂" in final_notes
+                or (old_prof.prefer_soft if (old_prof and not cleaned_notes) else False)
+            )
+
+            prof = MemberProfile(
+                id=mid,
+                household_id=self.household_id,
+                display_name=display_name.strip(),
+                age_group=norm_age,
+                role=old_prof.role if old_prof else role,
+                child_age_years=final_child_age,
+                weixin_uid=old_prof.weixin_uid if old_prof else "",
+                wxpusher_uid=old_prof.wxpusher_uid if old_prof else "",
+                dietary_notes=final_notes,
+                allergies=final_allergies,
+                avoid_spicy=avoid_spicy,
+                prefer_soft=prefer_soft,
+            )
             conn.execute(
                 """INSERT OR REPLACE INTO members(id, household_id, display_name, age_group, role,
                    child_age_years, weixin_uid, wxpusher_uid, dietary_prefs, updated_at)
@@ -391,6 +481,7 @@ class IdentityService:
                     now,
                 ),
             )
+            self._bump_schedule_version(conn)
         return prof
 
     def remove_member(self, identifier: str) -> Tuple[bool, str]:
@@ -404,7 +495,6 @@ class IdentityService:
                 "DELETE FROM members WHERE household_id = ? AND id = ?",
                 (self.household_id, target.id),
             )
-        # 同步清理默认排班模板里的已删除成员 ID
         tpl = self.get_default_schedule()
         m_map = self.members_map()
         for wk in WEEKDAYS:
@@ -426,7 +516,6 @@ class IdentityService:
         return None
 
     def parse_diners_expr(self, expr: str) -> Tuple[bool, List[MemberProfile], List[str]]:
-        """解析用餐人员表达式（支持 '奶奶,宝宝' / '全家' / '不做'），返回 (enabled, matched_members, unknown_tokens)。"""
         s = expr.strip()
         if s in ("不做", "无", "不排", "跳过", "外出", "关闭", "空", "0", "none", "off"):
             return False, [], []
@@ -449,12 +538,12 @@ class IdentityService:
 
     @staticmethod
     def parse_slot_selector(selector: str) -> Tuple[List[str], List[str]]:
-        """解析餐位选择器，如 '工作日午餐'、'周末晚餐'、'周五晚餐'、'每天早餐'、'周二到周四三餐'。"""
         s = selector.strip().lower().replace(" ", "")
+        for week_prefix in ("本周", "这周", "下周", "次周"):
+            s = s.replace(week_prefix, "")
         days: List[str] = []
         meals: List[str] = []
 
-        # 1. 解析星期范围
         if any(k in s for k in ("每天", "全周", "整周", "所有天", "全部")):
             days = list(WEEKDAYS)
         elif "工作日" in s or "平时" in s or "周一到周五" in s or "周一至周五" in s:
@@ -475,11 +564,9 @@ class IdentityService:
                     if cn_k in s and wk not in days:
                         days.append(wk)
 
-        # 2. 解析餐次范围
         if "三餐" in s or "全天" in s or "早中晚" in s:
             meals = list(MEAL_TYPES)
         else:
-            # 去掉已匹配的星期词避免“周天”等干扰
             rem = s
             for cn_k in sorted(CN_TO_WEEKDAY.keys(), key=len, reverse=True):
                 rem = rem.replace(cn_k, "")
@@ -501,18 +588,18 @@ class IdentityService:
     def _save_default_schedule(self, tpl: Dict[str, Dict[str, Any]]) -> None:
         with self.db.tx() as conn:
             conn.execute(
-                "UPDATE households SET meal_schedule_tpl = ?, updated_at = ? WHERE id = ?",
+                """UPDATE households
+                   SET meal_schedule_tpl = ?, schedule_ver = schedule_ver + 1, updated_at = ?
+                   WHERE id = ?""",
                 (json.dumps(tpl, ensure_ascii=False), self.db.now_iso(), self.household_id),
             )
 
     def reset_default_schedule(self) -> str:
-        """将 7×3 长期默认排班模板重置回 config.toml 种子配置。"""
         tpl = self._build_seed_schedule_tpl(self.members_map())
         self._save_default_schedule(tpl)
         return "✓ 已将三餐默认排班模板恢复为初始配置。\n\n" + self.format_default_schedule()
 
     def update_default_schedule(self, selector: str, diners_expr: str, custom_spec: str = "") -> Tuple[bool, str]:
-        """更新长期默认排班模板中的任意餐位人员组成与菜数规格（持久化到 SQLite）。"""
         days, meals = self.parse_slot_selector(selector)
         if not days or not meals:
             return (
@@ -559,7 +646,6 @@ class IdentityService:
         custom_spec: str = "",
         note: str = "",
     ) -> Tuple[bool, str]:
-        """设置单日单餐临时排班变动（第 3 层覆盖，不影响长期默认模板）。"""
         if meal_type not in MEAL_TYPES:
             return False, f"无效的餐次：{meal_type}"
         enabled, diners, unknown = self.parse_diners_expr(diners_expr)
@@ -585,12 +671,12 @@ class IdentityService:
                     self.db.now_iso(),
                 ),
             )
+            self._bump_schedule_version(conn)
         wk_cn = WEEKDAY_CN[WEEKDAYS[target_date.weekday()]]
         who = "、".join(m.display_name for m in diners) if enabled else "不在家用餐（跳过排菜）"
         return True, f"✓ 已记录【临时排班变动】（仅当次生效，不改默认模板）：\n· {d_str}（{wk_cn}）{MEAL_CN[meal_type]} → {who}（{spec}）"
 
     def resolve_week_schedule(self, week_start: date) -> List[ResolvedMealSlot]:
-        """合并长期默认模板（Layer 2）与当周具体日期临时覆盖（Layer 3），返回 21 餐完整出席排班。"""
         monday = week_start - timedelta(days=week_start.weekday())
         end_day = monday + timedelta(days=6)
         tpl = self.get_default_schedule()
@@ -658,9 +744,10 @@ class IdentityService:
             if m.age_group == "child" and m.child_age_years:
                 age_tag += f"（{m.child_age_years}岁）"
             notes = m.dietary_notes or "无特殊忌口"
+            alg_flag = f"｜⚠️过敏:{'、'.join(m.allergies)}" if m.allergies else ""
             push_flag = " · 已绑推送" if m.wxpusher_uid else ""
-            lines.append(f"- {m.display_name}（ID: {m.id}）：{age_tag}｜{notes}{push_flag}")
-        lines.append("\n修改/新增示例：/成员 设置 kid 宝宝 儿童 3岁 免辣无刺补钙")
+            lines.append(f"- {m.display_name}（ID: {m.id}）：{age_tag}｜{notes}{alg_flag}{push_flag}")
+        lines.append("\n修改/新增示例：/成员 设置 kid 宝宝 儿童 3岁 免辣无刺 过敏:花生")
         return "\n".join(lines)
 
     def format_default_schedule(self) -> str:
@@ -680,7 +767,6 @@ class IdentityService:
             return "\n".join(parts)
 
         lines = [f"📅 【{self.household_name}】三餐出席长期默认模板："]
-        # 如果周一~周五完全一致，合并展示以保持极佳可读性；不同则逐天清晰列出
         wd_reprs = [_fmt_day(w) for w in WEEKDAYS[:5]]
         if len(set(wd_reprs)) == 1:
             lines.append("【周一至周五（工作日）】\n" + wd_reprs[0])

@@ -420,7 +420,8 @@ class WeixinBot(core.Bot):
 
     # ---------- 收消息 ----------
     async def run_forever(self):
-        self.kitchen_hub.start_background_services()
+        if self.kitchen_hub:
+            self.kitchen_hub.start_background_services()
         log.info("正在连接微信（ClawBot）%s", self.base)
         try:
             await self.call("ilink/bot/msg/notifystart", {}, timeout=10)
@@ -650,6 +651,13 @@ class WeixinBot(core.Bot):
     async def handle_items(self, items, user, now):
         quote = self._ref_text(items)
         texts, embeds, kinds, notes, image_files = [], [], [], [], []
+        has_image_item = any(it.get("type") == IMAGE for it in items)
+        # 在异步从微信 CDN 下载图片前原子认领当时的食材录入等待态，杜绝并发消息抢占状态
+        claimed_pending = (
+            self.kitchen_hub.claim_pending(user)
+            if (has_image_item and self.kitchen_hub)
+            else None
+        )
         for it in items:
             t = it.get("type")
             if t == TEXT:
@@ -691,18 +699,27 @@ class WeixinBot(core.Bot):
                 kinds.append("file" if t == FILE else "video")
 
         text = "\n".join(x for x in texts if x).strip()
+        if has_image_item and not image_files and claimed_pending and self.kitchen_hub:
+            self.kitchen_hub.restore_pending(user, claimed_pending)
+
         if not text and not embeds:
             return "（空消息或暂不支持的消息类型，未保存）"
 
         # 拍冰箱或买菜截图识食材（当处于 /录入食材 等待态或配文以 食材/#食材 开头时触发）
-        if image_files:
-            k_img_reply = await self.kitchen_hub.handle_pending_or_media(user, text=text, image_paths=image_files)
+        if image_files and self.kitchen_hub:
+            k_img_reply = await self.kitchen_hub.handle_pending_or_media(
+                user,
+                text=text,
+                image_paths=image_files,
+                claimed_pending=claimed_pending,
+                bot_owner_uid=self.owner,
+            )
             if k_img_reply is not None:
                 return k_img_reply
 
         # 纯文字时先看是不是指令；纯语音时看是不是在等待追加/改写或食材录入内容
         if text and not embeds and kinds in (["text"], ["voice"]):
-            cmd = self.command(text, user, now, voice=(kinds == ["voice"]))
+            cmd = self.command(text, user, now, voice=(kinds == ["voice"]), bot_owner_uid=self.owner)
             if cmd is not None:
                 return await cmd if asyncio.iscoroutine(cmd) else cmd
 

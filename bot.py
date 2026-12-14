@@ -102,6 +102,7 @@ class Config:
         self.members = list(raw.get("members") or [])
         self.ai = dict(raw.get("ai") or {})
         self.menu_push = dict(raw.get("menu_push") or {})
+        self.kitchen_enabled = bool(raw.get("kitchen_enabled", True))
         if BASE_DIR != _CODE_ROOT and "web_port" not in (raw.get("menu_push") or {}):
             self.menu_push["web_port"] = 0
         elif BASE_DIR != _CODE_ROOT and self.menu_push.get("web_port") == 8765:
@@ -378,18 +379,25 @@ class Bot:
         self.browser = Browser(cfg.vault)
         from notify import Notifier
         _notifier = Notifier(cfg.alert, SSL_CTX)
-        from domains.kitchen_controller import KitchenHubController
-        self.kitchen_hub = KitchenHubController(
-            data_dir=cfg.data_dir,
-            vault_root=cfg.vault,
-            household_cfg=cfg.household,
-            members_cfg=cfg.members,
-            ai_cfg=cfg.ai,
-            menu_push_cfg=cfg.menu_push,
-            ssl_ctx=SSL_CTX,
-            use_proxy=cfg.use_system_proxy,
-            alert_callback=_notifier.send if _notifier.configured else None,
-        )
+        self.kitchen_hub = None
+        self.kitchen_init_error = ""
+        if cfg.kitchen_enabled:
+            try:
+                from domains.kitchen_controller import KitchenHubController
+                self.kitchen_hub = KitchenHubController(
+                    data_dir=cfg.data_dir,
+                    vault_root=cfg.vault,
+                    household_cfg=cfg.household,
+                    members_cfg=cfg.members,
+                    ai_cfg=cfg.ai,
+                    menu_push_cfg=cfg.menu_push,
+                    ssl_ctx=SSL_CTX,
+                    use_proxy=cfg.use_system_proxy,
+                    alert_callback=_notifier.send if _notifier.configured else None,
+                )
+            except Exception as e:
+                self.kitchen_init_error = str(e)
+                log.error("智能厨房扩展模块初始化失败，已降级保持 v1 核心收件箱运行：%s", e)
         self.ws = None
         self.last_pong = time.monotonic()
 
@@ -417,7 +425,8 @@ class Bot:
 
     # ---------- 连接 ----------
     async def run_forever(self):
-        self.kitchen_hub.start_background_services()
+        if self.kitchen_hub:
+            self.kitchen_hub.start_background_services()
         backoff = 1
         while True:
             try:
@@ -561,10 +570,21 @@ class Bot:
             return f"✓ 已存入 {name}{extra}"
 
         if mtype == "image":
-            data, _ = await fetch_media(body.get("image", {}), "image")
+            claimed = self.kitchen_hub.claim_pending(userid) if self.kitchen_hub else None
+            try:
+                data, _ = await fetch_media(body.get("image", {}), "image")
+            except Exception:
+                if self.kitchen_hub and claimed:
+                    self.kitchen_hub.restore_pending(userid, claimed)
+                raise
             path = self.vault.save_attachment(data, f"{now:%Y%m%d-%H%M%S}{guess_ext(data)}", now)
-            if self.kitchen_hub.has_pending(userid):
-                k_res = await self.kitchen_hub.handle_pending_or_media(userid, image_paths=[self.cfg.vault / path])
+            if self.kitchen_hub and claimed is not None:
+                k_res = await self.kitchen_hub.handle_pending_or_media(
+                    userid,
+                    image_paths=[self.cfg.vault / path],
+                    claimed_pending=claimed,
+                    bot_owner_uid=self.cfg.allowed_users[0] if self.cfg.allowed_users else "me",
+                )
                 if k_res is not None:
                     return k_res
             await save(self.cfg.inbox_dir, f"![[{path}]]", slug="图片")
@@ -599,20 +619,33 @@ class Bot:
 
         return f"暂不支持这种消息类型（{mtype}）"
 
-    def command(self, text, userid, now, voice=False):
-        # 先交给浏览/编辑模块：处理 /目录、回复数字、等待中的追加内容等
+    def command(self, text, userid, now, voice=False, bot_owner_uid=""):
+        owner_id = bot_owner_uid or (self.cfg.allowed_users[0] if self.cfg.allowed_users else "me")
+        # 若厨房模块存在食材录入等待态，且浏览模块无活跃 pending，优先让厨房处理（支持 /取消 与输入消费，其他斜杠命令自动逃逸）
+        b_sess = self.browser.sessions.get(userid)
+        browser_has_pending = bool(b_sess and b_sess.get("pending") and (time.time() - b_sess["pending"]["ts"] <= 600))
+        if self.kitchen_hub and self.kitchen_hub.has_pending(userid) and not browser_has_pending:
+            norm = text.replace("／", "/").strip()
+            if norm in ("/取消", "/cancel") or not norm.startswith("/"):
+                return self.kitchen_hub.handle_text_command(userid, text, voice=voice, bot_owner_uid=owner_id)
+            # 发送了其他明确斜杠指令：清除厨房过期等待态，继续向下正常分派
+            self.kitchen_hub.claim_pending(userid)
+
+        # 交给浏览/编辑模块：处理 /目录、回复数字、等待中的追加内容等
         reply = self.browser.handle(userid, text, voice=voice)
         if reply is not None:
             return reply
-        # 若处于智能厨房等待态（如 /录入食材 后发语音）或命中厨房快捷前缀/斜杠指令
-        if self.kitchen_hub.has_pending(userid) or re.match(r"^(食材|库存|加菜)[：:]", text.strip()):
-            return self.kitchen_hub.handle_text_command(userid, text, voice=voice)
+
+        if self.kitchen_hub and re.match(r"^(食材|库存|加菜)[：:]", text.strip()):
+            return self.kitchen_hub.handle_text_command(userid, text, voice=voice, bot_owner_uid=owner_id)
         if voice:
             return None
         t = text.replace("／", "/").strip()
         if not t.startswith("/"):
             return None
         c = t[1:].strip()
+        if not c:
+            return None  # 单个 "/" 或 "/   " 安全交还普通笔记归档，绝不抛 IndexError
         if c in ("帮助", "help", "h", "?"):
             return self.help_text()
         if c in ("今天", "today"):
@@ -621,17 +654,12 @@ class Bot:
             return self.vault.undo()
         if c in ("我是谁", "whoami"):
             return f"你的 userid：`{userid}`"
-        head_cmd = c.split(None, 1)[0].lower()
-        if head_cmd in (
-            "厨房", "厨房帮助", "菜单帮助", "kitchen",
-            "成员", "members", "排班", "默认排班", "schedule", "临时排班", "请假",
-            "库存", "冰箱", "inventory", "录入食材", "盘点食材", "重置库存", "清库存", "扣库存",
-            "生成菜单", "排菜单", "排菜", "菜单", "本周菜单", "周菜单",
-            "今日菜单", "吃什么", "今天吃什么", "采购单", "备货", "备货单", "买菜",
-            "换菜", "替换菜", "定稿", "确认菜单", "发布菜单",
-            "ai状态", "路由状态", "ai", "ai重置", "路由重置",
-        ):
-            return self.kitchen_hub.handle_text_command(userid, text, voice=False)
+        parts = c.split(None, 1)
+        head_cmd = parts[0].lower() if parts else ""
+        if self.kitchen_hub and self.kitchen_hub.is_kitchen_command(head_cmd):
+            return self.kitchen_hub.handle_text_command(userid, text, voice=False, bot_owner_uid=owner_id)
+        if not self.kitchen_hub and self.kitchen_init_error and head_cmd in ("厨房", "菜单", "生成菜单", "库存", "排班"):
+            return f"⚠️ 智能厨房模块未能启动（{self.kitchen_init_error}），普通笔记收发不受影响。"
         return None  # 不认识的 “/xxx” 当作普通笔记保存
 
     @staticmethod
@@ -677,57 +705,118 @@ def check(cfg: Config) -> int:
     print(f"  收件箱：{cfg.inbox_dir}    附件：{cfg.attach_dir}")
     for r in cfg.routes:
         print(f"  路由：{' '.join(r['tags'] + r['prefixes'])} → {r['dir']}")
+    if cfg.kitchen_enabled:
+        try:
+            from storage.db import Database
+            from elder_delivery.web_server import LOOPBACK_HOSTS
+            _ = Database(cfg.data_dir, vault_dir=cfg.vault)
+            wh = str((cfg.menu_push or {}).get("web_host", "127.0.0.1")).strip().lower()
+            if wh not in LOOPBACK_HOSTS:
+                raise ValueError(f"menu_push.web_host 只能设为回环地址，当前为 {wh!r}")
+            print(f"✓ 家庭管家数据库就绪（与知识库安全隔离）：{cfg.data_dir}")
+        except Exception as e:
+            print(f"✗ 家庭管家数据目录或配置异常：{e}")
+            ok = False
     return 0 if ok else 1
 
 
+def _has_toml_path(parsed: dict, dotted_key: str) -> bool:
+    cur = parsed
+    for part in dotted_key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False
+        cur = cur[part]
+    return True
+
+
 def merge_config(cfg_path: Path, example: Path) -> int:
-    """把模板里新增的配置段（如 [alert]、[backup] 及 v2 家庭管家配置块）补到 config.toml 末尾，已有内容不动。"""
+    """
+    基于 tomllib 真实解析的增量配置合并：
+    - 支持带行尾注释的合法表头（如 `[storage] # comment`）与仅配置了部分 v2 段的文件；
+    - 逐段补齐缺失表，并在落盘前通过 tomllib 语法校验后再原子替换，绝不产生重复表报错。
+    """
     if not cfg_path.exists() or not example.exists():
         return 0
     cur_text = cfg_path.read_text("utf-8")
+    try:
+        cur_parsed = tomllib.loads(cur_text)
+    except Exception as e:
+        log.warning("现有 config.toml 无法解析，跳过自动合并：%s", e)
+        return 1
+
     ex_text = example.read_text("utf-8")
-    have = {m.group(1).split(".")[0] for m in re.finditer(r"(?m)^\[\[?([A-Za-z0-9_.]+)\]?\]\s*$", cur_text)}
+    header_pat = re.compile(r"^\s*(\[\[[A-Za-z0-9_.]+\]\]|\[[A-Za-z0-9_.]+\])\s*(?:#.*)?$")
 
-    added_names = []
+    # 将模板切分为 (key_name, is_array_table, lines_with_leading_comments)
+    sections = []
+    pending_comments = []
+    cur_key = None
+    cur_is_arr = False
+    cur_lines = []
+
+    for line in ex_text.splitlines(keepends=True):
+        hm = header_pat.match(line)
+        if hm:
+            if cur_key is not None:
+                sections.append((cur_key, cur_is_arr, cur_lines))
+            raw_hdr = hm.group(1)
+            cur_is_arr = raw_hdr.startswith("[[")
+            cur_key = raw_hdr.strip("[]")
+            cur_lines = pending_comments + [line]
+            pending_comments = []
+        else:
+            if cur_key is None:
+                continue
+            if line.lstrip().startswith("#") or not line.strip():
+                pending_comments.append(line)
+            else:
+                if pending_comments:
+                    cur_lines.extend(pending_comments)
+                    pending_comments = []
+                cur_lines.append(line)
+    if cur_key is not None:
+        sections.append((cur_key, cur_is_arr, cur_lines))
+
+    mergeable_keys = {
+        "alert", "backup", "monitor", "weixin",
+        "storage", "household", "household.schedule_defaults",
+        "members",
+        "ai", "ai.local_ollama", "ai.gemini_cli", "ai.codex_cli", "ai.deepseek_api",
+        "menu_push",
+    }
+
     append_chunks = []
+    added_labels = []
+    seen_arr_keys = set()
 
-    # 1. 兼容旧版 v1 基础段补齐
-    v2_marker = "# 以下为 v2 家庭数字生活管家配置"
-    v1_part = ex_text.split(v2_marker)[0] if v2_marker in ex_text else ex_text
-    blocks, cur, name = [], [], None
-    for line in v1_part.splitlines(keepends=True):
-        m = re.match(r"^\[\[?([A-Za-z_]+)\]?\]\s*$", line)
-        if m:
-            if name:
-                blocks.append((name, cur))
-            name, cur = (m.group(1) if not line.startswith("[[") else None), [line]
-        elif name is not None or cur:
-            cur.append(line)
-    if name:
-        blocks.append((name, cur))
-    for n, b in blocks:
-        if n and n not in have and n in ("alert", "backup", "monitor", "weixin"):
-            while b and (b[-1].lstrip().startswith("#") or not b[-1].strip()):
-                b = b[:-1]
-            append_chunks.append("".join(b).rstrip("\n"))
-            added_names.append(f"[{n}]")
-            have.add(n)
-
-    # 2. 完整追加 v2 家庭管家配置区（含 [[members]] 与 [ai.*] 子表及全部中文注释）
-    v2_top_keys = {"storage", "household", "members", "ai", "menu_push"}
-    if not (v2_top_keys & have) and v2_marker in ex_text:
-        idx = ex_text.rfind("# ══", 0, ex_text.find(v2_marker))
-        v2_block = ex_text[idx if idx != -1 else ex_text.find(v2_marker):].strip()
-        append_chunks.append(v2_block)
-        added_names.extend(["[storage]", "[household]", "[[members]]", "[ai.*]", "[menu_push]"])
+    for key, is_arr, lines in sections:
+        if key not in mergeable_keys:
+            continue
+        if _has_toml_path(cur_parsed, key):
+            continue
+        # 若模板中有多个 [[members]]，在用户完全未配置 members 时全部一并补齐
+        chunk = "".join(lines).strip()
+        append_chunks.append(chunk)
+        label = f"[[{key}]]" if is_arr else f"[{key}]"
+        if label not in seen_arr_keys:
+            added_labels.append(label)
+            seen_arr_keys.add(label)
 
     if not append_chunks:
         return 0
 
-    text = "\n\n# ── 以下由安装脚本从模板补充 ──\n\n" + "\n\n".join(append_chunks) + "\n"
-    with open(cfg_path, "a", encoding="utf-8") as f:
-        f.write(text)
-    print("已在 config.toml 末尾补充新的配置段：" + "、".join(added_names))
+    merged_text = cur_text.rstrip() + "\n\n# ── 以下由安装脚本从模板补充 ──\n\n" + "\n\n".join(append_chunks) + "\n"
+    # 写盘前强制校验合并后的 TOML 语法 100% 合法
+    tomllib.loads(merged_text)
+    tmp = cfg_path.with_name(f".{cfg_path.name}.tmp")
+    tmp.write_text(merged_text, "utf-8")
+    try:
+        import os as _os
+        _os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(cfg_path)
+    print("已在 config.toml 末尾补充新的配置段：" + "、".join(added_labels))
     return 0
 
 

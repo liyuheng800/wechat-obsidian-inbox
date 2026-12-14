@@ -162,6 +162,6 @@ flowchart TD
 1. **两阶段混合排菜思想**：绝不让大模型做库存加减法算术——**Python 前置展开三层排班与保鲜期分级并判定低库存预警 → AI 负责营养创意排菜并通过儿童/老人忌口不变量门禁 → Python 后置同义词归一化精确计算净采购差额单**。
 2. **SQLite 管状态 + Markdown 管投影读写分离**：SQLite 与音视频媒体缓存严格存放在 Obsidian Vault 同步目录之外（`~/.kb-data/`），每日自动热备 SQLite 并清理 14 天过期音视频，死守 **256GB 硬盘**与 **LiveSync 50MB 同步红线**；Obsidian 内原稿只增不改，托管快照一律 `.*.tmp` + `os.replace` 原子刷新。
 3. **适老化单源三端同构与离线降级**：语音优先 `edge-tts` 慢速女声，断网或异常时自动降级为 macOS 原生 `/usr/bin/say` + `ffmpeg` 离线合成 MP3；网页同时内置服务端音频与浏览器 `speechSynthesis` 双保险；Pillow + FFmpeg 合成高兼容度 H.264 MP4 短视频。
-4. **Capability URL 最小权限暴露**：适老化 Web 服务仅绑定 `127.0.0.1` 只读路由，强制校验 128-bit 随机家庭 `share_token`，绝不暴露知识库笔记与任何写接口。
+4. **Capability URL 最小权限暴露**：适老化 Web 服务强制仅绑定 `127.0.0.1` 只读路由（通过 `tailscale funnel --bg --https=8443 8765` 映射至独立 8443 HTTPS 端口，与占用 443 的 LiveSync CouchDB 零冲突），强制校验 128-bit 随机家庭 `share_token` 与当前家庭已发布资产白名单，绝不暴露知识库笔记与任何写接口。
 5. **标准库优先与 100% 向后兼容**：兼容 macOS Python 3.9+，不引入重型 Web/ORM 框架；未触发厨房或流水指令的普通消息 100% 保持 v1.0 原样归档行为。
 6. **Mock-First 离线自测驱动**：每个核心子系统均配备无需真实微信账号与真实云端额度的本地模拟自测脚本（`tests/selftest_*.py`）。

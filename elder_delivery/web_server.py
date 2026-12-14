@@ -5,12 +5,12 @@ import html
 import json
 import logging
 import mimetypes
+import os
 import re
 import threading
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 from urllib.parse import unquote, urlparse
 
 from elder_delivery.media_pipeline import build_meal_spoken_script
@@ -19,19 +19,26 @@ mimetypes.add_type("audio/mp4", ".m4a")
 mimetypes.add_type("video/mp4", ".mp4")
 log = logging.getLogger("kb-bot")
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def safe_json_for_html_script(obj: Any) -> str:
+    """将 JSON 安全转义用于内联 <script>，彻底防御 </script> 闭合与存储型 XSS。"""
+    raw = json.dumps(obj, ensure_ascii=False)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
 
 def render_elder_menu_html(
     household_name: str,
     share_token: str,
     bundle: Optional[Dict[str, Any]],
 ) -> str:
-    """
-    渲染零外部 CDN 依赖的适老化有声大字轮播单页应用（支持一键添加到老人手机桌面 PWA）：
-    - 字号 >= 30px~44px，对比度 > 7:1 暖色护眼高对比度
-    - 打开自动根据当前时间定位到「今天下一顿要做的饭」
-    - 置顶巨型绿色按钮：服务端 MP3 慢速女声 + 手机离线 speechSynthesis 双保险朗读
-    - 支持单餐大卡片左右轮播、查看海报大图、以及直接全屏播放内嵌有声 MP4 短视频
-    """
     title = f"{household_name} · 今日做饭"
     if not bundle or not bundle.get("items"):
         return f"""<!DOCTYPE html>
@@ -43,7 +50,7 @@ body{{margin:0;padding:32px 20px;background:#FFFDF5;color:#111;font-family:-appl
 h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
 </style></head><body>
 <h1>🍲 {html.escape(title)}</h1>
-<p>本周菜单正在准备中，定稿后这里会自动显示超大字菜谱和语音播报。</p>
+<p>本周菜单尚未定稿发布，管理员定稿后这里会自动显示超大字菜谱和语音播报。</p>
 </body></html>"""
 
     meals_payload = []
@@ -67,15 +74,12 @@ h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
         )
 
     video_url = f"/m/{share_token}/media/{bundle['video_path']}" if bundle.get("video_path") else ""
-    data_json = json.dumps(
+    data_json = safe_json_for_html_script(
         {
-            "plan_id": bundle["id"],
-            "today": datetime.now().strftime("%Y-%m-%d"),
-            "hour": datetime.now().hour,
+            "plan_id": bundle.get("display_id") or bundle["id"],
             "video_url": video_url,
             "meals": meals_payload,
-        },
-        ensure_ascii=False,
+        }
     )
 
     return f"""<!DOCTYPE html>
@@ -105,6 +109,11 @@ h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
     padding: 10px 16px; font-size: 24px; font-weight: 700; cursor: pointer;
   }}
   .wrap {{ max-width: 720px; margin: 0 auto; padding: 16px; }}
+  .notice-banner {{
+    background: #FFF3CD; border: 3px solid #CC7A00; border-radius: 18px;
+    padding: 14px 18px; font-size: 28px; font-weight: 800; color: #783E00;
+    margin-bottom: 16px; display: none;
+  }}
   .speak-btn {{
     width: 100%; min-height: 92px; border: none; border-radius: 22px;
     background: #198754; color: #FFF; font-size: 34px; font-weight: 800;
@@ -113,6 +122,11 @@ h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
   }}
   .speak-btn:active {{ transform: translateY(3px); box-shadow: 0 3px 0 #0F5132; }}
   .speak-btn.playing {{ background: #D9480F; box-shadow: 0 6px 0 #9C360B; }}
+  .dl-btn {{
+    display: block; width: 100%; text-align: center; text-decoration: none;
+    background: #176B45; color: #FFF; padding: 18px 16px; border-radius: 18px;
+    font-size: 28px; font-weight: 800; margin-top: 14px;
+  }}
   .meal-header {{
     background: #EBF7EF; border: 3px solid #176B45; border-radius: 20px;
     padding: 16px 20px; margin-bottom: 16px;
@@ -133,9 +147,9 @@ h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
   }}
   .poster-img {{ width: 100%; border-radius: 18px; border: 2px solid #DDD; margin-top: 8px; }}
   .video-box {{
-    background: #000; border-radius: 20px; overflow: hidden; margin-bottom: 18px;
+    background: #000; border-radius: 20px; overflow: hidden; margin-bottom: 12px;
   }}
-  .video-box video {{ width: 100%; max-height: 76vh; display: block; }}
+  .video-box video {{ width: 100%; max-height: 74vh; display: block; }}
   .nav-bar {{
     position: fixed; left: 0; right: 0; bottom: 0;
     background: #FFFDF5; border-top: 3px solid #D5CFC0;
@@ -156,10 +170,13 @@ h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
 </div>
 
 <div class="wrap">
+  <div id="noticeBanner" class="notice-banner"></div>
+
   <div id="videoSection" style="display:none;">
     <div class="video-box">
       <video id="planVideo" controls playsinline preload="metadata"></video>
     </div>
+    <a id="downloadVideoLink" class="dl-btn" download>⬇️ 保存视频到手机（方便转发家庭群）</a>
   </div>
 
   <div id="cardSection">
@@ -179,25 +196,55 @@ h1{{font-size:40px;color:#176B45;}} p{{font-size:30px;line-height:1.6;}}
 
 <script>
 const DATA = {data_json};
+const MEAL_RANK = {{ breakfast: 0, lunch: 1, dinner: 2 }};
 let curIdx = 0;
 let isPlaying = false;
 let videoMode = false;
+let playSessionId = 0;
+
+function localTodayStr() {{
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${{y}}-${{m}}-${{d}}`;
+}}
 
 function pickInitialMealIndex() {{
   const meals = DATA.meals || [];
+  const banner = document.getElementById("noticeBanner");
+  banner.style.display = "none";
   if (!meals.length) return 0;
-  const h = DATA.hour;
-  const targetType = h < 10 ? "breakfast" : (h < 15 ? "lunch" : "dinner");
-  let idx = meals.findIndex(m => m.meal_date === DATA.today && m.meal_type === targetType);
-  if (idx >= 0) return idx;
-  idx = meals.findIndex(m => m.meal_date === DATA.today);
-  return idx >= 0 ? idx : 0;
+
+  const today = localTodayStr();
+  const h = new Date().getHours();
+  const wantRank = h < 10 ? 0 : (h < 15 ? 1 : 2);
+
+  // 1. 优先找今天当前或下一顿实际开启的餐次（如午餐设为不做，11点打开自动定位今日晚餐而非倒退回早餐）
+  const todayUpcomingIdx = meals.findIndex(
+    m => m.meal_date === today && (MEAL_RANK[m.meal_type] ?? 0) >= wantRank
+  );
+  if (todayUpcomingIdx >= 0) return todayUpcomingIdx;
+
+  // 2. 今天更晚的餐次已结束或关闭：若今天有早先餐次可回看今日最后一餐，若今天全天无餐则明确横幅提示并定位下一未来餐次
+  const todayAny = meals.map((m, i) => [m, i]).filter(([m]) => m.meal_date === today);
+  if (todayAny.length > 0) {{
+    return todayAny[todayAny.length - 1][1];
+  }}
+
+  banner.innerText = "ℹ️ 今天未安排在家做饭，以下为您展示下一顿有效菜单：";
+  banner.style.display = "block";
+  const futureIdx = meals.findIndex(m => m.meal_date > today);
+  return futureIdx >= 0 ? futureIdx : 0;
 }}
 
 function stopAudio() {{
+  playSessionId += 1;
   const aud = document.getElementById("ttsAudio");
+  aud.onended = null;
+  aud.onerror = null;
   aud.pause();
-  aud.currentTime = 0;
+  try {{ aud.currentTime = 0; }} catch (e) {{}}
   if (window.speechSynthesis) window.speechSynthesis.cancel();
   isPlaying = false;
   const btn = document.getElementById("speakBtn");
@@ -212,23 +259,36 @@ function toggleSpeak() {{
   }}
   const m = DATA.meals[curIdx];
   if (!m) return;
+  const mySession = ++playSessionId;
   const btn = document.getElementById("speakBtn");
   btn.classList.add("playing");
   btn.innerText = "⏹ 正在播报（再点一下停止）";
   isPlaying = true;
 
   const aud = document.getElementById("ttsAudio");
+  let fallbackTriggered = false;
+  const safeFallback = (err) => {{
+    if (mySession !== playSessionId || fallbackTriggered) return;
+    if (err && err.name === "AbortError") return;
+    fallbackTriggered = true;
+    fallbackBrowserSpeak(m.spoken_text, mySession);
+  }};
+
   if (m.audio_url) {{
+    aud.onended = () => {{ if (mySession === playSessionId) stopAudio(); }};
+    aud.onerror = () => safeFallback(null);
     aud.src = m.audio_url;
-    aud.onended = stopAudio;
-    aud.onerror = () => fallbackBrowserSpeak(m.spoken_text);
-    aud.play().catch(() => fallbackBrowserSpeak(m.spoken_text));
+    const p = aud.play();
+    if (p && typeof p.catch === "function") {{
+      p.catch(err => safeFallback(err));
+    }}
   }} else {{
-    fallbackBrowserSpeak(m.spoken_text);
+    fallbackBrowserSpeak(m.spoken_text, mySession);
   }}
 }}
 
-function fallbackBrowserSpeak(text) {{
+function fallbackBrowserSpeak(text, sessionTok) {{
+  if (sessionTok !== playSessionId) return;
   if (!window.speechSynthesis) {{
     stopAudio();
     alert(text);
@@ -238,8 +298,8 @@ function fallbackBrowserSpeak(text) {{
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "zh-CN";
   u.rate = 0.88;
-  u.onend = stopAudio;
-  u.onerror = stopAudio;
+  u.onend = () => {{ if (sessionTok === playSessionId) stopAudio(); }};
+  u.onerror = () => {{ if (sessionTok === playSessionId) stopAudio(); }};
   window.speechSynthesis.speak(u);
 }}
 
@@ -251,7 +311,8 @@ function renderCurrentMeal() {{
   stopAudio();
   const m = DATA.meals[curIdx];
   if (!m) return;
-  const isToday = m.meal_date === DATA.today ? "（今天）" : `（${{m.meal_date.slice(5)}}）`;
+  const today = localTodayStr();
+  const isToday = m.meal_date === today ? "（今天）" : `（${{m.meal_date.slice(5)}}）`;
   let htmlStr = `
     <div class="meal-header">
       <p class="meal-time">${{escapeHtml(m.weekday_cn)}} · ${{escapeHtml(m.meal_cn)}}${{escapeHtml(isToday)}}</p>
@@ -288,7 +349,7 @@ function stepMeal(delta) {{
 
 function toggleVideoMode() {{
   if (!DATA.video_url) {{
-    alert("当前菜单未开启短视频，可直接点击绿色大按钮收听语音播报。");
+    alert("当前菜单暂无短视频，可直接点击绿色大按钮收听语音播报。");
     return;
   }}
   stopAudio();
@@ -298,12 +359,14 @@ function toggleVideoMode() {{
   const nav = document.getElementById("navBar");
   const btn = document.getElementById("modeBtn");
   const vid = document.getElementById("planVideo");
+  const dl = document.getElementById("downloadVideoLink");
   if (videoMode) {{
     vSec.style.display = "block";
     cSec.style.display = "none";
     nav.style.display = "none";
     btn.innerText = "📖 返回大字卡片";
     vid.src = DATA.video_url;
+    dl.href = DATA.video_url;
     vid.play().catch(() => {{}});
   }} else {{
     vid.pause();
@@ -317,6 +380,15 @@ function toggleVideoMode() {{
 if (!DATA.video_url) {{
   document.getElementById("modeBtn").style.display = "none";
 }}
+let lastOpenedDay = localTodayStr();
+document.addEventListener("visibilitychange", () => {{
+  if (!document.hidden && localTodayStr() !== lastOpenedDay) {{
+    lastOpenedDay = localTodayStr();
+    curIdx = pickInitialMealIndex();
+    renderCurrentMeal();
+  }}
+}});
+
 curIdx = pickInitialMealIndex();
 renderCurrentMeal();
 </script>
@@ -326,9 +398,10 @@ renderCurrentMeal();
 
 class ElderMenuWebServer:
     """
-    轻量只读适老化菜单 HTTP 服务（仅监听 127.0.0.1，通过 Tailscale Funnel 安全对外暴露）：
-    - 强制校验 128-bit 随机 share_token，无有效 Token 一律返回 404
-    - 完整支持 HTTP 206 Partial Content (Range)，确保 iPhone/安卓微信内流畅播放 MP3 语音与 MP4 视频
+    轻量只读适老化菜单 HTTP 服务：
+    - 强制仅允许绑定本地回环地址（127.0.0.1 / localhost / ::1），防止局域网明文暴露家庭令牌；
+    - 强制校验 128-bit 随机 share_token，且 /media/ 严格限制在当前家庭已发布菜单登记资产白名单内；
+    - 完整符合 RFC 7233 单区间 HTTP Range（含后缀 bytes=-N 与越界 416 响应），静默处理客户端断连。
     """
 
     def __init__(
@@ -339,26 +412,74 @@ class ElderMenuWebServer:
         token_getter: Callable[[], str],
         bundle_getter: Callable[[], Optional[Dict[str, Any]]],
         household_name_getter: Callable[[], str],
+        allowed_media_getter: Optional[Callable[[], Set[str]]] = None,
         public_base_url: str = "",
     ):
-        self.host = host
+        clean_host = (host or "127.0.0.1").strip().lower()
+        if clean_host not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"安全限制：适老化菜单本地服务只能绑定回环地址 {sorted(LOOPBACK_HOSTS)}，拒绝绑定 {host!r}（公网访问请通过 Tailscale Funnel 转发）"
+            )
+        self.host = clean_host
         self.port = port
         self.media_cache_root = Path(media_cache_root).expanduser().resolve()
         self.token_getter = token_getter
         self.bundle_getter = bundle_getter
         self.household_name_getter = household_name_getter
+        self.allowed_media_getter = allowed_media_getter
         self.public_base_url = public_base_url.rstrip("/")
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
     @property
+    def is_running(self) -> bool:
+        return self._httpd is not None
+
+    @property
     def bound_port(self) -> int:
         return self._httpd.server_port if self._httpd else self.port
 
-    def elder_menu_url(self) -> str:
+    @property
+    def has_public_url(self) -> bool:
+        if not self.public_base_url:
+            return False
+        p = urlparse(self.public_base_url)
+        return bool(p.scheme in ("http", "https") and p.hostname and p.hostname not in LOOPBACK_HOSTS)
+
+    def local_elder_menu_url(self) -> str:
         tok = self.token_getter()
-        base = self.public_base_url or f"http://{self.host}:{self.bound_port}"
-        return f"{base}/m/{tok}"
+        return f"http://{self.host}:{self.bound_port}/m/{tok}"
+
+    def public_elder_menu_url(self) -> str:
+        """仅当配置了真实非本机回环的公网/Tailscale 地址时返回手机可打开的 URL，否则返回空串防止向家人推送 127.0.0.1 死链。"""
+        if not self.has_public_url:
+            return ""
+        tok = self.token_getter()
+        return f"{self.public_base_url}/m/{tok}"
+
+    def elder_menu_url(self) -> str:
+        return self.public_elder_menu_url() or self.local_elder_menu_url()
+
+    def public_or_local_video_url(self, video_rel: str) -> str:
+        if not video_rel:
+            return ""
+        base_m = self.elder_menu_url()
+        return f"{base_m}/media/{video_rel}"
+
+    def _collect_allowed_rel_paths(self) -> Set[str]:
+        if self.allowed_media_getter is not None:
+            return self.allowed_media_getter()
+        b = self.bundle_getter()
+        allowed: Set[str] = set()
+        if b:
+            if b.get("video_path"):
+                allowed.add(str(b["video_path"]))
+            for it in b.get("items") or []:
+                if it.get("image_path"):
+                    allowed.add(str(it["image_path"]))
+                if it.get("audio_path"):
+                    allowed.add(str(it["audio_path"]))
+        return allowed
 
     def start(self) -> None:
         if self._httpd is not None:
@@ -369,11 +490,22 @@ class ElderMenuWebServer:
             def log_message(self, *args: Any) -> None:
                 pass
 
+            def _safe_write(self, payload: bytes) -> bool:
+                try:
+                    self.wfile.write(payload)
+                    return True
+                except (BrokenPipeError, ConnectionResetError):
+                    return False
+
             def _send_404(self) -> None:
-                self.send_response(404)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"Not Found")
+                try:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self._safe_write(b"Not Found")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
@@ -381,8 +513,9 @@ class ElderMenuWebServer:
                 if path == "/healthz":
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "11")
                     self.end_headers()
-                    self.wfile.write(b'{"ok":true}')
+                    self._safe_write(b'{"ok":true}')
                     return
 
                 m = re.match(r"^/m/([A-Za-z0-9_\-]+)(/.*)?$", path)
@@ -406,7 +539,7 @@ class ElderMenuWebServer:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Content-Length", str(len(html_doc)))
                     self.end_headers()
-                    self.wfile.write(html_doc)
+                    self._safe_write(html_doc)
                     return
 
                 if subpath == "manifest.json":
@@ -425,55 +558,88 @@ class ElderMenuWebServer:
                     self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
                     self.send_header("Content-Length", str(len(manifest)))
                     self.end_headers()
-                    self.wfile.write(manifest)
+                    self._safe_write(manifest)
                     return
 
                 if subpath.startswith("media/"):
-                    rel_media = subpath[len("media/"):]
+                    rel_media = subpath[len("media/"):].strip("/")
+                    allowed = outer._collect_allowed_rel_paths()
+                    if rel_media not in allowed:
+                        return self._send_404()
                     target = (outer.media_cache_root / rel_media).resolve()
-                    if outer.media_cache_root not in target.parents or not target.is_file():
+                    if outer.media_cache_root not in target.parents:
                         return self._send_404()
                     return self._serve_file_with_range(target)
 
                 return self._send_404()
 
             def _serve_file_with_range(self, file_path: Path) -> None:
-                size = file_path.stat().st_size
-                ctype, _ = mimetypes.guess_type(str(file_path))
-                ctype = ctype or "application/octet-stream"
-                range_hdr = self.headers.get("Range")
+                try:
+                    f = open(file_path, "rb")
+                except OSError:
+                    return self._send_404()
 
-                start, end = 0, size - 1
-                status = 200
-                if range_hdr and range_hdr.startswith("bytes="):
-                    rm = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
-                    if rm:
+                with f:
+                    size = os.fstat(f.fileno()).st_size
+                    ctype, _ = mimetypes.guess_type(str(file_path))
+                    ctype = ctype or "application/octet-stream"
+                    range_hdr = (self.headers.get("Range") or "").strip()
+
+                    start, end = 0, max(0, size - 1)
+                    status = 200
+
+                    if range_hdr:
+                        if size == 0:
+                            return self._send_416(0)
+                        rm = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr)
+                        if not rm or (not rm.group(1) and not rm.group(2)):
+                            return self._send_416(size)
                         s_str, e_str = rm.group(1), rm.group(2)
-                        if s_str:
+                        if not s_str:
+                            # 后缀区间 bytes=-N：取末尾 N 字节
+                            suffix_len = int(e_str)
+                            if suffix_len <= 0:
+                                return self._send_416(size)
+                            start = max(0, size - suffix_len)
+                            end = size - 1
+                        else:
                             start = int(s_str)
-                        if e_str:
-                            end = min(size - 1, int(e_str))
-                        if 0 <= start <= end < size:
-                            status = 206
+                            end = min(size - 1, int(e_str)) if e_str else (size - 1)
+                            if start >= size or start > end:
+                                return self._send_416(size)
+                        status = 206
 
-                length = max(0, end - start + 1)
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Accept-Ranges", "bytes")
-                if status == 206:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                self.send_header("Content-Length", str(length))
-                self.end_headers()
+                    length = (end - start + 1) if size > 0 else 0
+                    try:
+                        self.send_response(status)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        if status == 206:
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(length))
+                        self.end_headers()
 
-                with open(file_path, "rb") as f:
-                    f.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = f.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
+                        if length > 0:
+                            f.seek(start)
+                            remaining = length
+                            while remaining > 0:
+                                chunk = f.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                if not self._safe_write(chunk):
+                                    break
+                                remaining -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+
+            def _send_416(self, total_size: int) -> None:
+                try:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         self._httpd = ThreadingHTTPServer((self.host, self.port), Handler)
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="elder-menu-web", daemon=True)

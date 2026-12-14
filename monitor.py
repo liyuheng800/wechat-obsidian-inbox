@@ -116,29 +116,35 @@ def do_backup(cfg) -> Path:
             return None
         return ti
 
-    with tarfile.open(tmp, "w:gz") as tar:
-        tar.add(vault, arcname=vault.name, filter=skip)
-        conf = BASE_DIR / "config.toml"
-        if conf.exists():
-            tar.add(conf, arcname="机器人配置/config.toml")
-        # 若已启用 SQLite 结构化状态库，先生成在线一致性热备快照并一并纳入压缩包
-        db_file = cfg.data_dir / "family_hub.db"
-        if db_file.exists():
-            from storage.db import Database
-            snap = dest / ".family_hub_snapshot.db"
-            try:
-                if Database(cfg.data_dir).backup_to(snap):
-                    tar.add(snap, arcname="机器人数据/family_hub.db")
-            finally:
-                snap.unlink(missing_ok=True)
-    # 校验：能完整读一遍、且包含笔记
-    with tarfile.open(tmp, "r:gz") as tar:
-        names = tar.getnames()
-    if not any(n.endswith(".md") for n in names):
+    try:
+        with tarfile.open(tmp, "w:gz") as tar:
+            tar.add(vault, arcname=vault.name, filter=skip)
+            conf = BASE_DIR / "config.toml"
+            if conf.exists():
+                tar.add(conf, arcname="机器人配置/config.toml")
+            # 隔离只读热备家庭数据库：即使家庭数据库损坏或繁忙，也绝不中断原有知识库 Markdown 备份
+            db_file = cfg.data_dir / "family_hub.db"
+            if db_file.is_file():
+                snap = dest / ".family_hub_snapshot.db"
+                try:
+                    from storage.db import Database
+                    if Database.readonly_backup(db_file, snap):
+                        tar.add(snap, arcname="机器人数据/family_hub.db")
+                except Exception as db_err:
+                    log.error("家庭数据库快照备份失败（已保留知识库笔记备份）：%s", db_err)
+                finally:
+                    snap.unlink(missing_ok=True)
+        # 校验：能完整读一遍、且包含笔记
+        with tarfile.open(tmp, "r:gz") as tar:
+            names = tar.getnames()
+        if not any(n.endswith(".md") for n in names):
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("备份里没有任何笔记，可能知识库路径不对")
+        tmp.replace(final)
+        os.chmod(final, 0o600)
+    except Exception:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError("备份里没有任何笔记，可能知识库路径不对")
-    tmp.replace(final)
-    os.chmod(final, 0o600)
+        raise
 
     cutoff = time.time() - cfg.backup_keep_days * 86400
     for old in dest.glob("知识库-*.tar.gz"):
@@ -366,6 +372,15 @@ def build_report(cfg, checks):
     lines += [f"  · {d}：{k} 篇" for d, k in sorted(by_dir.items())]
     lines += [f"知识库共 {total} 篇笔记", "", "系统状态："]
     lines += [f"{'✅' if c.ok else '❌'} {c.name}：{c.detail}" for c in checks]
+    if (cfg.data_dir / "family_hub.db").is_file():
+        try:
+            from storage.db import Database
+            from ai_gateway.router import AdaptiveAIRouter
+            ai_alerts = AdaptiveAIRouter(Database(cfg.data_dir, vault_dir=cfg.vault), ai_cfg=cfg.ai).get_abnormal_alerts_for_report()
+            if ai_alerts:
+                lines += ["", "AI 路由状态提醒："] + ai_alerts
+        except Exception as e:
+            log.debug("读取 AI 路由日报摘要跳过：%s", e)
     subject = f"📒 知识库日报 {datetime.now():%m-%d} " + ("✅ 一切正常" if not bad else f"⚠️ {len(bad)} 项异常")
     lines += ["", "没收到某天的日报，说明 Mac mini 可能整机宕机或断网了。"]
     return subject, "\n".join(lines)
@@ -393,16 +408,24 @@ def run(cfg, notifier, now=None):
     st = load_state()
     issues = st.setdefault("issues", {})
 
-    # 备份与过期音视频缓存清理（保护 256GB 硬盘空间）
     today = now.strftime("%Y-%m-%d")
+
+    # 1. 独立执行过期音视频缓存清理（即使磁盘紧张导致后续备份失败，也优先释放 256GB 硬盘空间）
+    if now.hour >= cfg.backup_hour and st.get("last_media_cleanup") != today:
+        try:
+            if (cfg.data_dir / "media_cache").exists():
+                from storage.db import Database
+                cleaned = Database(cfg.data_dir, vault_dir=cfg.vault).cleanup_media_cache(keep_days=cfg.media_keep_days)
+                if cleaned:
+                    log.info("已自动清理超过 %d 天的过期菜单音视频缓存：%d 个文件", cfg.media_keep_days, cleaned)
+            st["last_media_cleanup"] = today
+        except Exception as clean_err:
+            log.warning("清理过期菜单音视频缓存出错：%s", clean_err)
+
+    # 2. 每日知识库与状态库备份（独立状态标记）
     if now.hour >= cfg.backup_hour and st.get("last_backup") != today:
         try:
             do_backup(cfg)
-            if (cfg.data_dir / "media_cache").exists():
-                from storage.db import Database
-                cleaned = Database(cfg.data_dir).cleanup_media_cache(keep_days=cfg.media_keep_days)
-                if cleaned:
-                    log.info("已自动清理超过 %d 天的过期菜单音视频缓存：%d 个文件", cfg.media_keep_days, cleaned)
             st["last_backup"] = today
             issues.pop("backup_failed", None)
         except Exception as e:

@@ -165,7 +165,8 @@ marginal_cost = 0.65
 web_enabled = true
 web_host = "127.0.0.1"
 web_port = 8765
-# 配合 `tailscale funnel --bg 8765` 获得的免备案 HTTPS 公网地址（例如 "https://macmini.tailxxxx.ts.net"）
+# 配合 `tailscale funnel --bg --https=8443 8765` 获得的免备案 HTTPS 公网地址（使用 8443 端口避免与 LiveSync 的 443 同步端口冲突）
+# 示例："https://macmini.tailxxxx.ts.net:8443"
 public_base_url = ""
 tts_voice = "zh-CN-XiaoxiaoNeural"
 tts_rate = "-10%"

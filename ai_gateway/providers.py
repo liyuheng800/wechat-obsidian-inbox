@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
+import re
 import shutil
+import signal
 import ssl
 import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .types import (
     ProviderAuthError,
@@ -18,6 +21,7 @@ from .types import (
     ProviderRateLimitError,
     ProviderTemporaryError,
     extract_json_object,
+    to_openai_strict_schema,
 )
 
 
@@ -44,15 +48,32 @@ def _build_cli_env() -> Dict[str, str]:
             merged.append(d)
     env["PATH"] = os.pathsep.join(merged)
     return env
+
+
+_RE_CLI_RATE_LIMIT = re.compile(
+    r"(\b429\b|rate[-_ ]?limit|quota[-_ ]?exceeded|too many requests|usage[-_ ]?limit|resource[-_ ]?exhausted)",
+    re.I,
+)
+_RE_CLI_QUOTA_EMPTY = re.compile(
+    r"(\b402\b|insufficient[-_ ]?balance|payment required|billing hard limit)",
+    re.I,
+)
+_RE_CLI_AUTH_ERR = re.compile(
+    r"(\b401\b|\b403\b|\bunauthorized\b|\bunauthenticated\b|not logged in|login required|"
+    r"invalid api[-_ ]?key|authentication failed|auth[-_ ]?error|token expired|please run .*login)",
+    re.I,
+)
+
+
 def _classify_cli_error(exit_code: int, stderr_text: str) -> Exception:
-    low = (stderr_text or "").lower()
-    if any(k in low for k in ("429", "rate limit", "rate_limit", "quota", "too many requests", "usage limit")):
-        return ProviderRateLimitError(f"CLI 触发速率或配额限制 (code={exit_code}): {stderr_text[:200]}")
-    if any(k in low for k in ("402", "insufficient balance", "billing", "payment required")):
-        return ProviderQuotaExhaustedError(f"CLI 账户余额耗尽 (code={exit_code}): {stderr_text[:200]}")
-    if any(k in low for k in ("401", "403", "unauthorized", "not logged in", "auth", "login required", "api key")):
-        return ProviderAuthError(f"CLI 登录态或鉴权失效 (code={exit_code}): {stderr_text[:200]}")
-    return ProviderTemporaryError(f"CLI 执行失败 (code={exit_code}): {stderr_text[:240]}")
+    text = stderr_text or ""
+    if _RE_CLI_RATE_LIMIT.search(text):
+        return ProviderRateLimitError(f"CLI 触发速率或配额限制 (code={exit_code}): {text[:200]}")
+    if _RE_CLI_QUOTA_EMPTY.search(text):
+        return ProviderQuotaExhaustedError(f"CLI 账户余额耗尽 (code={exit_code}): {text[:200]}")
+    if _RE_CLI_AUTH_ERR.search(text):
+        return ProviderAuthError(f"CLI 登录态或鉴权失效 (code={exit_code}): {text[:200]}")
+    return ProviderTemporaryError(f"CLI 执行失败 (code={exit_code}): {text[:240]}")
 
 
 def _classify_http_error(code: int, body_text: str) -> Exception:
@@ -66,6 +87,99 @@ def _classify_http_error(code: int, body_text: str) -> Exception:
     return ProviderTemporaryError(f"API 请求异常 (HTTP {code}): {body_text[:200]}")
 
 
+async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+    """终止并彻底回收整个子进程组（包含 Node 启动器派生的孙进程），防止后台残留孤儿进程。"""
+    if proc.returncode is not None:
+        return
+    pgid: Optional[int] = None
+    if hasattr(os, "getpgid"):
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = None
+
+    try:
+        if pgid is not None and hasattr(os, "killpg"):
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=0.6)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    try:
+        if pgid is not None and hasattr(os, "killpg"):
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        pass
+
+
+async def _run_cli_subprocess(
+    args: Sequence[str],
+    stdin_bytes: bytes,
+    timeout: float,
+    cwd: Optional[Path] = None,
+) -> Tuple[int, str, str]:
+    """在独立进程会话中运行 CLI，支持超时与协程取消时的进程组完整清理回收。"""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(cwd) if cwd else None,
+        env=_build_cli_env(),
+        start_new_session=True,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(
+            proc.communicate(stdin_bytes),
+            timeout=max(1.0, timeout),
+        )
+    except asyncio.TimeoutError:
+        await _terminate_process_group(proc)
+        raise ProviderTemporaryError(f"CLI 执行超时 (>{timeout:.0f}s)")
+    except BaseException:
+        await _terminate_process_group(proc)
+        raise
+
+    return (
+        proc.returncode if proc.returncode is not None else 1,
+        stdout_b.decode("utf-8", errors="replace"),
+        stderr_b.decode("utf-8", errors="replace"),
+    )
+
+
+class _LoopBoundSemaphoreMixin:
+    """兼容 Python 3.9：延迟在当前正在运行的事件循环内实例化 Semaphore，防止跨 loop 抛错。"""
+
+    def _init_concurrency(self, raw_val: Any) -> None:
+        val = int(raw_val if raw_val is not None else 2)
+        if val < 1:
+            raise ValueError(f"max_concurrency 必须 >= 1（当前配置为 {val}）")
+        self._max_concurrency = val
+        self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sem: Optional[asyncio.Semaphore] = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._bound_loop is not loop:
+            self._bound_loop = loop
+            self._sem = asyncio.Semaphore(self._max_concurrency)
+        return self._sem
+
+
 class BaseAIProvider:
     provider_id: str = "base"
     display_name: str = "Base"
@@ -75,8 +189,11 @@ class BaseAIProvider:
     def is_configured(self) -> bool:
         return True
 
+    def config_fingerprint(self) -> str:
+        """生成不含明文密钥的 16 位配置指纹，用于配置变更/充值后自动解除旧熔断。"""
+        return hashlib.sha256(self.provider_id.encode("utf-8")).hexdigest()[:16]
+
     def capability_fit(self, modality: str, complexity: str) -> float:
-        """返回 [0.0, 1.0] 之间的专长匹配分。"""
         if modality == "vision" and "vision" not in self.capabilities:
             return 0.0
         return 0.8
@@ -87,6 +204,7 @@ class BaseAIProvider:
         user_prompt: str,
         schema: Optional[Dict[str, Any]] = None,
         image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -109,17 +227,20 @@ class LocalOllamaProvider(BaseAIProvider):
     def is_configured(self) -> bool:
         return self.enabled and bool(self.endpoint and self.model)
 
+    def config_fingerprint(self) -> str:
+        raw = f"ollama|{self.enabled}|{self.endpoint}|{self.model}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision":
             return 0.0
-        # 小模型最擅长低复杂度高频任务；高复杂度（如排 21 顿菜单）主动降权让位给包月 CLI
         if complexity == "low":
             return 1.00
         if complexity == "medium":
             return 0.58
         return 0.12
 
-    def _sync_call(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _sync_call(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self.endpoint,
@@ -129,7 +250,7 @@ class LocalOllamaProvider(BaseAIProvider):
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
@@ -147,9 +268,11 @@ class LocalOllamaProvider(BaseAIProvider):
         user_prompt: str,
         schema: Optional[Dict[str, Any]] = None,
         image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if image_paths:
             raise ProviderTemporaryError("本地文本小模型不支持图片输入")
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         schema_hint = ""
         if schema:
             schema_hint = f"\n请严格按以下 JSON Schema 输出 JSON 对象，并附带 0~1 的 confidence 字段：\n{json.dumps(schema, ensure_ascii=False)}"
@@ -164,11 +287,11 @@ class LocalOllamaProvider(BaseAIProvider):
             ],
             "options": {"temperature": 0.2},
         }
-        return await asyncio.to_thread(self._sync_call, payload)
+        return await asyncio.to_thread(self._sync_call, payload, max(1.0, eff_timeout))
 
 
-class CodexCLIProvider(BaseAIProvider):
-    """包月订阅节点：Codex CLI（原生支持 stdin 输入、-i 多模态图片、--output-schema JSON 强约束）。"""
+class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
+    """包月订阅节点：Codex CLI（原生支持 stdin 输入、-i 多模态图片、--output-schema Strict JSON 约束）。"""
 
     provider_id = "codex_cli"
     display_name = "Codex订阅(CLI)"
@@ -181,7 +304,7 @@ class CodexCLIProvider(BaseAIProvider):
         self.command = self._resolve_bin(raw_cmd)
         self.model = str(cfg.get("model", "")).strip()
         self.timeout = float(cfg.get("timeout_seconds", 180))
-        self._sem = asyncio.Semaphore(int(cfg.get("max_concurrency", 2)))
+        self._init_concurrency(cfg.get("max_concurrency", 2))
 
     @staticmethod
     def _resolve_bin(cmd: str) -> str:
@@ -189,12 +312,14 @@ class CodexCLIProvider(BaseAIProvider):
             return cmd
         cli_env = _build_cli_env()
         found = shutil.which(cmd, path=cli_env.get("PATH"))
-        if found:
-            return found
-        return ""
+        return found or ""
 
     def is_configured(self) -> bool:
         return self.enabled and bool(self.command)
+
+    def config_fingerprint(self) -> str:
+        raw = f"codex|{self.enabled}|{self.command}|{self.model}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision":
@@ -211,11 +336,13 @@ class CodexCLIProvider(BaseAIProvider):
         user_prompt: str,
         schema: Optional[Dict[str, Any]] = None,
         image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if not self.is_configured():
             raise ProviderTemporaryError("未检测到可用的 codex CLI")
 
-        async with self._sem:
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        async with self._get_semaphore():
             with tempfile.TemporaryDirectory(prefix="kb_codex_") as tmpdir:
                 tmp_p = Path(tmpdir)
                 out_file = tmp_p / "last_msg.json"
@@ -235,41 +362,29 @@ class CodexCLIProvider(BaseAIProvider):
                 if self.model:
                     args.extend(["-m", self.model])
                 if schema:
-                    # Codex --output-schema 要求顶层 additionalProperties: false
-                    strict_schema = dict(schema)
-                    if strict_schema.get("type") == "object" and "additionalProperties" not in strict_schema:
-                        strict_schema["additionalProperties"] = False
+                    strict_schema = to_openai_strict_schema(schema)
                     schema_file = tmp_p / "schema.json"
                     schema_file.write_text(json.dumps(strict_schema, ensure_ascii=False), "utf-8")
                     args.extend(["--output-schema", str(schema_file)])
-                for img in image_paths or []:
-                    args.extend(["-i", str(img)])
+                for idx, img in enumerate(image_paths or []):
+                    ext = img.suffix.lower() or ".png"
+                    staged_img = tmp_p / f"input_{idx}{ext}"
+                    shutil.copy2(img, staged_img)
+                    args.extend(["-i", str(staged_img)])
 
                 full_prompt = (
                     f"【系统指令】\n{system_prompt}\n\n"
                     f"【任务输入】\n{user_prompt}\n\n"
                     "请只输出合法的 JSON 对象，不要包含任何多余解释文字。"
                 )
-                proc = await asyncio.create_subprocess_exec(
-                    *args,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=_build_cli_env(),
+                rc, stdout_txt, stderr_txt = await _run_cli_subprocess(
+                    args=args,
+                    stdin_bytes=full_prompt.encode("utf-8"),
+                    timeout=eff_timeout,
+                    cwd=tmp_p,
                 )
-                try:
-                    stdout_b, stderr_b = await asyncio.wait_for(
-                        proc.communicate(full_prompt.encode("utf-8")),
-                        timeout=self.timeout,
-                    )
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    raise ProviderTemporaryError(f"Codex CLI 执行超时 (>{self.timeout}s)")
-
-                stderr_txt = stderr_b.decode("utf-8", errors="replace")
-                stdout_txt = stdout_b.decode("utf-8", errors="replace")
-                if proc.returncode != 0:
-                    raise _classify_cli_error(proc.returncode or 1, stderr_txt or stdout_txt)
+                if rc != 0:
+                    raise _classify_cli_error(rc, stderr_txt or stdout_txt)
 
                 raw_out = out_file.read_text("utf-8") if out_file.exists() else stdout_txt
                 try:
@@ -278,8 +393,8 @@ class CodexCLIProvider(BaseAIProvider):
                     raise ProviderTemporaryError(str(e))
 
 
-class GeminiCLIProvider(BaseAIProvider):
-    """包月订阅节点：Gemini CLI（擅长多模态识图、小票/冰箱解析与常规复杂中文推理）。"""
+class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
+    """包月订阅节点：Gemini CLI（隔离无空格图片沙箱工作目录，擅长多模态识图与常规复杂推理）。"""
 
     provider_id = "gemini_cli"
     display_name = "Gemini订阅(CLI)"
@@ -293,10 +408,14 @@ class GeminiCLIProvider(BaseAIProvider):
         self.model = str(cfg.get("model", "")).strip()
         self.extra_args = [str(a) for a in (cfg.get("args") or [])]
         self.timeout = float(cfg.get("timeout_seconds", 180))
-        self._sem = asyncio.Semaphore(int(cfg.get("max_concurrency", 2)))
+        self._init_concurrency(cfg.get("max_concurrency", 2))
 
     def is_configured(self) -> bool:
         return self.enabled and bool(self.command)
+
+    def config_fingerprint(self) -> str:
+        raw = f"gemini|{self.enabled}|{self.command}|{self.model}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision":
@@ -313,56 +432,53 @@ class GeminiCLIProvider(BaseAIProvider):
         user_prompt: str,
         schema: Optional[Dict[str, Any]] = None,
         image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if not self.is_configured():
             raise ProviderTemporaryError("未检测到可用的 gemini CLI")
 
-        async with self._sem:
-            args = [self.command]
-            if self.model:
-                args.extend(["-m", self.model])
-            if self.extra_args:
-                args.extend(self.extra_args)
-            else:
-                args.extend(["-p", "请根据标准输入中的指令与 JSON Schema 输出纯 JSON 对象。"])
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        async with self._get_semaphore():
+            with tempfile.TemporaryDirectory(prefix="kb_gemini_") as tmpdir:
+                tmp_p = Path(tmpdir)
+                args = [self.command]
+                if self.model:
+                    args.extend(["-m", self.model])
+                if self.extra_args:
+                    args.extend(self.extra_args)
+                else:
+                    args.extend(["-p", "请根据标准输入中的指令与 JSON Schema 输出纯 JSON 对象。"])
 
-            img_refs = ""
-            if image_paths:
-                img_refs = "\n待识别的本地图片文件：" + " ".join(f"@{p}" for p in image_paths)
-            schema_txt = f"\nJSON Schema 约束：\n{json.dumps(schema, ensure_ascii=False)}" if schema else ""
-            full_prompt = (
-                f"{system_prompt}{schema_txt}{img_refs}\n\n"
-                f"{user_prompt}\n\n"
-                "请只输出严格合法的 JSON 对象（不要带 Markdown 解释）。"
-            )
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=_build_cli_env(),
-            )
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(full_prompt.encode("utf-8")),
-                    timeout=self.timeout,
+                staged_refs: List[str] = []
+                for idx, img in enumerate(image_paths or []):
+                    ext = img.suffix.lower() or ".png"
+                    safe_name = f"img_{idx}{ext}"
+                    shutil.copy2(img, tmp_p / safe_name)
+                    staged_refs.append(f"@{safe_name}")
+
+                img_refs = ("\n待识别的图片附件：" + " ".join(staged_refs)) if staged_refs else ""
+                schema_txt = f"\nJSON Schema 约束：\n{json.dumps(schema, ensure_ascii=False)}" if schema else ""
+                full_prompt = (
+                    f"{system_prompt}{schema_txt}{img_refs}\n\n"
+                    f"{user_prompt}\n\n"
+                    "请只输出严格合法的 JSON 对象（不要带 Markdown 解释）。"
                 )
-            except asyncio.TimeoutError:
-                proc.kill()
-                raise ProviderTemporaryError(f"Gemini CLI 执行超时 (>{self.timeout}s)")
-
-            stdout_txt = stdout_b.decode("utf-8", errors="replace")
-            stderr_txt = stderr_b.decode("utf-8", errors="replace")
-            if proc.returncode != 0:
-                raise _classify_cli_error(proc.returncode or 1, stderr_txt or stdout_txt)
-            try:
-                return extract_json_object(stdout_txt)
-            except ValueError as e:
-                raise ProviderTemporaryError(str(e))
+                rc, stdout_txt, stderr_txt = await _run_cli_subprocess(
+                    args=args,
+                    stdin_bytes=full_prompt.encode("utf-8"),
+                    timeout=eff_timeout,
+                    cwd=tmp_p,
+                )
+                if rc != 0:
+                    raise _classify_cli_error(rc, stderr_txt or stdout_txt)
+                try:
+                    return extract_json_object(stdout_txt)
+                except ValueError as e:
+                    raise ProviderTemporaryError(str(e))
 
 
 class OpenAICompatibleAPIProvider(BaseAIProvider):
-    """按量余额 API 节点（如 DeepSeek API ¥7 现金池：高成本权重保护，仅作高速救急与双 CLI 限流备胎）。"""
+    """按量余额 API 节点（如 DeepSeek API ¥7 现金池：严格置于现金兜底层级，仅在免费/包月层全部不可用时激活）。"""
 
     provider_id = "deepseek_api"
     display_name = "DeepSeek/API(余额兜底)"
@@ -376,7 +492,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         self.text_model = str(cfg.get("text_model", "deepseek-chat")).strip()
         self.vision_model = str(cfg.get("vision_model", "")).strip()
         self.marginal_cost = float(cfg.get("marginal_cost", 0.65))
-        self.timeout = float(cfg.get("timeout_seconds", 35))
+        self.timeout = float(cfg.get("timeout_seconds", 40))
         self.ssl_ctx = ssl_ctx or ssl.create_default_context()
         self.use_proxy = use_proxy
         caps = {"text", "low_latency"}
@@ -391,6 +507,10 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             and "填" not in self.api_key
         )
 
+    def config_fingerprint(self) -> str:
+        raw = f"api|{self.enabled}|{self.base_url}|{self.text_model}|{self.vision_model}|{self.api_key}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision":
             return 0.88 if self.vision_model else 0.0
@@ -400,7 +520,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             return 0.90
         return 0.85
 
-    def _sync_call(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _sync_call(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
@@ -419,7 +539,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             else urllib.request.build_opener(urllib.request.ProxyHandler({}), https)
         )
         try:
-            with opener.open(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
@@ -440,10 +560,12 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         user_prompt: str,
         schema: Optional[Dict[str, Any]] = None,
         image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if image_paths and not self.vision_model:
             raise ProviderTemporaryError("当前 API 节点未配置视觉模型")
 
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         model = self.vision_model if image_paths else self.text_model
         schema_txt = f"\n请严格遵循此 JSON Schema 输出 JSON 对象：\n{json.dumps(schema, ensure_ascii=False)}" if schema else ""
 
@@ -465,4 +587,4 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
         }
-        return await asyncio.to_thread(self._sync_call, payload)
+        return await asyncio.to_thread(self._sync_call, payload, max(1.0, eff_timeout))

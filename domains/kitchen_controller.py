@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
 import time
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from ai_gateway.router import AdaptiveAIRouter
-from domains.identity import CN_TO_WEEKDAY, MEAL_CN, WEEKDAY_CN, WEEKDAYS, IdentityService
+from domains.identity import WEEKDAYS, IdentityService
 from domains.kitchen import KitchenService
 from domains.projector import VaultProjector
 from elder_delivery.media_pipeline import ElderMediaPipeline
@@ -20,34 +22,53 @@ log = logging.getLogger("kb-bot")
 
 PENDING_TTL = 10 * 60
 
+# 单一权威厨房命令注册表（供 bot.py 与控制器共用，杜绝双重维护分叉）
+KITCHEN_COMMANDS: Set[str] = {
+    "厨房", "厨房帮助", "菜单帮助", "kitchen",
+    "成员", "members",
+    "排班", "默认排班", "schedule",
+    "临时排班", "请假",
+    "库存", "冰箱", "inventory",
+    "录入食材", "盘点食材",
+    "重置库存", "清库存", "扣库存", "核销库存", "核销今日",
+    "生成菜单", "排菜单", "排菜",
+    "菜单", "本周菜单", "周菜单",
+    "今日菜单", "吃什么", "今天吃什么",
+    "采购单", "备货", "备货单", "买菜",
+    "换菜", "替换菜",
+    "定稿", "确认菜单", "发布菜单",
+    "ai状态", "路由状态", "ai", "ai重置", "路由重置",
+}
+
 KITCHEN_HELP = """🍲 家庭智能厨房与适老化有声菜单指南
 
-【1. 家庭成员与三餐默认排班】
-/成员　查看固定成员（成年人/老人/儿童及忌口）
-/成员 设置 kid 宝宝 儿童 3岁 免辣无刺补钙
+【1. 家庭成员与三餐默认排班（管理员）】
+/成员　查看固定成员（成年人/老人/儿童及过敏原忌口）
+/成员 设置 kid 宝宝 儿童 3岁 免辣无刺 过敏:花生
 /排班　查看 7天×早中晚 长期默认排班模板
 /排班 工作日午餐 奶奶,宝宝 1荤1素
 /排班 周五晚餐 全家 2荤1素1汤
 /排班 周日晚餐 不做　｜　/排班 重置
 /临时排班 周三晚餐 奶奶,宝宝（仅当周单次生效）
 
-【2. 冰箱现有食材盘点】
-食材：牛腩500克，西红柿4个，菠菜1把，虾仁1盒
+【2. 冰箱现有食材盘点与核销】
+食材：牛腩500克，西红柿4个，菠菜一把，虾仁1盒
 /录入食材　发送后直接说一段语音，或发冰箱/买菜小票照片
 /库存　查看按保鲜期分级的库存与备货预警
-/清库存 [食材名]　移除吃完的某项或清空全部库存
+/扣库存 今日　按今日已定稿菜单幂等核销已用食材（或 `/扣库存 鸡蛋2个`）
+/清库存 菠菜　移除单项（清空全库需发 `/清库存 确认`）
 
 【3. 一周菜单、换菜、备货与老人有声推送】
-/生成菜单 [特殊嘱咐]　生成整周三餐草案 + 差额采购单
+/生成菜单 [本周/下周 特殊嘱咐]　生成草稿 + 精确差额采购单
 /换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜
-/采购单　查看按超市分区聚合的差额备货单
-/定稿　正式发布：写入 Obsidian + 生成老人超大字语音轮播页与短视频 + 全家自动推送
-/今日菜单（或 /吃什么）查看今日三餐与语音播报链接
+/采购单 [页码]　查看按超市分区聚合的差额备货单
+/定稿　正式发布：归档 Obsidian + 生成老人大字有声轮播页与短视频 + 全家自动推送
+/今日菜单（或 /吃什么）查看今日实际三餐与语音播报链接
 /AI状态　查看自适应 AI 路由器各节点健康与成本保护状态"""
 
 
 class KitchenHubController:
-    """将数据库、三层排班、智能厨房、自适应 AI 网关、Obsidian 投影与适老化交付无缝衔接的门面控制器。"""
+    """将数据库、三层排班、角色鉴权、智能厨房、自适应 AI 网关、Obsidian 投影与适老化交付无缝衔接的门面控制器。"""
 
     def __init__(
         self,
@@ -59,9 +80,10 @@ class KitchenHubController:
         menu_push_cfg: Dict[str, Any],
         ssl_ctx: Any = None,
         use_proxy: bool = False,
-        alert_callback: Optional[Callable[[str, str], None]] = None,
+        alert_callback: Optional[Callable[[str, str], Any]] = None,
     ):
-        self.db = Database(data_dir)
+        self.vault_root = Path(vault_root).expanduser()
+        self.db = Database(data_dir, vault_dir=self.vault_root)
         self.identity = IdentityService(self.db, household_cfg, members_cfg)
         self.ai = AdaptiveAIRouter(
             self.db,
@@ -70,8 +92,8 @@ class KitchenHubController:
             use_proxy=use_proxy,
             alert_callback=alert_callback,
         )
-        self.kitchen = KitchenService(self.db, self.identity, self.ai, vault_root)
-        self.projector = VaultProjector(vault_root)
+        self.kitchen = KitchenService(self.db, self.identity, self.ai, self.vault_root)
+        self.projector = VaultProjector(self.vault_root, household_id=self.identity.household_id)
         self.media = ElderMediaPipeline(self.db.media_cache_dir, cfg=menu_push_cfg)
         self.broadcaster = FamilyBroadcaster(menu_push_cfg, ssl_ctx=ssl_ctx, use_proxy=use_proxy)
 
@@ -87,12 +109,48 @@ class KitchenHubController:
             port=web_port,
             media_cache_root=self.db.media_cache_dir,
             token_getter=self.identity.get_share_token,
-            bundle_getter=lambda: self.kitchen.get_plan_bundle(prefer_published=True) or self.kitchen.get_plan_bundle(),
+            bundle_getter=self.kitchen.get_elder_web_bundle,
             household_name_getter=lambda: self.identity.household_name,
+            allowed_media_getter=self.get_allowed_published_media,
             public_base_url=pub_url,
         )
-        # 用户级等待态：user_id -> {"mode": "ingest_inv", "replace": bool, "ts": float}
         self._pending: Dict[str, Dict[str, Any]] = {}
+        self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._write_lock: Optional[asyncio.Lock] = None
+
+    @staticmethod
+    def is_kitchen_command(cmd_word: str) -> bool:
+        return (cmd_word or "").strip().lower() in KITCHEN_COMMANDS
+
+    def _get_write_lock(self) -> asyncio.Lock:
+        """兼容 Python 3.9：在运行中的事件循环内惰性绑定家庭级互斥写锁，防止并发换菜与定稿交错覆盖。"""
+        loop = asyncio.get_running_loop()
+        if self._write_lock is None or self._bound_loop is not loop:
+            self._bound_loop = loop
+            self._write_lock = asyncio.Lock()
+        return self._write_lock
+
+    def get_allowed_published_media(self) -> Set[str]:
+        """仅暴露本家庭当前已定稿发布（published）菜单登记在案的媒体相对路径白名单。"""
+        allowed: Set[str] = set()
+        with self.db.read() as conn:
+            p_rows = conn.execute(
+                "SELECT id, video_path FROM meal_plans WHERE household_id = ? AND status = 'published'",
+                (self.identity.household_id,),
+            ).fetchall()
+            for pr in p_rows:
+                if pr["video_path"]:
+                    allowed.add(str(pr["video_path"]))
+                i_rows = conn.execute(
+                    "SELECT image_path, audio_path FROM meal_plan_items WHERE plan_id = ?",
+                    (pr["id"],),
+                ).fetchall()
+                for ir in i_rows:
+                    if ir["image_path"]:
+                        allowed.add(str(ir["image_path"]))
+                    if ir["audio_path"]:
+                        allowed.add(str(ir["audio_path"]))
+        return allowed
 
     def start_background_services(self) -> None:
         if self.web_enabled:
@@ -107,6 +165,12 @@ class KitchenHubController:
     def elder_url(self) -> str:
         return self.web_server.elder_menu_url()
 
+    def mobile_reachable_elder_url(self) -> str:
+        """仅在服务已启用且配置了外部可达公网/Tailscale URL 时返回非空地址，防止向家人推送 127.0.0.1 死链。"""
+        if not self.web_enabled:
+            return ""
+        return self.web_server.public_elder_menu_url()
+
     def has_pending(self, userid: str) -> bool:
         st = self._pending.get(userid)
         if not st:
@@ -116,74 +180,122 @@ class KitchenHubController:
             return False
         return True
 
+    def claim_pending(self, userid: str) -> Optional[Dict[str, Any]]:
+        """在收到图片开始异步下载前原子认领并消费当前用户的食材录入等待态，杜绝后续并发文字消息抢占覆盖状态。"""
+        if not self.has_pending(userid):
+            return None
+        return self._pending.pop(userid, None)
+
+    def restore_pending(self, userid: str, state: Optional[Dict[str, Any]]) -> None:
+        if state and userid not in self._pending:
+            self._pending[userid] = state
+
+    def _require_role(self, userid: str, bot_owner_uid: str, min_role: str) -> Optional[str]:
+        role = self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
+        if min_role == "admin" and role != "admin":
+            return "⛔ 权限不足：该操作仅限家庭管理员执行。"
+        if min_role == "member" and role not in ("admin", "member"):
+            return "⛔ 权限不足：您尚未绑定为本家庭成员，无法修改厨房数据。"
+        return None
+
     async def handle_pending_or_media(
         self,
         userid: str,
         text: str = "",
         image_paths: Optional[List[Path]] = None,
+        claimed_pending: Optional[Dict[str, Any]] = None,
+        bot_owner_uid: str = "",
     ) -> Optional[str]:
-        """处理处于 /录入食材 等待态下的语音/图片消息，或显式带 '食材'/'#食材' 说明的图文消息。"""
         t_clean = (text or "").strip()
-        if t_clean.replace("／", "/") in ("/取消", "/cancel"):
-            if userid in self._pending:
+        norm_slash = t_clean.replace("／", "/")
+        if norm_slash in ("/取消", "/cancel"):
+            if claimed_pending is not None or userid in self._pending:
                 self._pending.pop(userid, None)
-                return "已取消食材录入。"
+                return "✓ 已取消食材录入。"
             return None
 
-        pending = self._pending.get(userid) if self.has_pending(userid) else None
+        # 等待态下如果用户发送了其他明确的斜杠指令（如 /帮助、/今天），自动退出等待态并交还原指令处理
+        if not image_paths and norm_slash.startswith("/"):
+            self._pending.pop(userid, None)
+            return None
+
+        pending = claimed_pending if claimed_pending is not None else (
+            self._pending.pop(userid, None) if self.has_pending(userid) else None
+        )
         explicit_img_inv = bool(
             image_paths and re.match(r"^(#|＃)?(食材|库存|买菜|冰箱)\b", t_clean)
         )
         if not pending and not explicit_img_inv:
             return None
 
+        deny = self._require_role(userid, bot_owner_uid, min_role="member")
+        if deny:
+            return deny
+
         replace_flag = bool(pending and pending.get("replace"))
-        self._pending.pop(userid, None)
-        reply = await self.kitchen.ingest_inventory(text=t_clean, image_paths=image_paths, replace_all=replace_flag)
-        self.projector.project_inventory_snapshot(self.kitchen)
+        async with self._get_write_lock():
+            reply = await self.kitchen.ingest_inventory(text=t_clean, image_paths=image_paths, replace_all=replace_flag)
+            self.projector.project_inventory_snapshot(self.kitchen)
         return reply
 
-    async def handle_text_command(self, userid: str, text: str, voice: bool = False) -> Optional[str]:
-        """
-        尝试匹配并处理厨房与自适应 AI 路由指令。
-        若不属于厨房指令，返回 None，100% 交还给原有知识库收件箱归档逻辑。
-        """
+    async def handle_text_command(
+        self,
+        userid: str,
+        text: str,
+        voice: bool = False,
+        bot_owner_uid: str = "",
+    ) -> Optional[str]:
         raw = (text or "").strip()
         if not raw:
             return None
 
-        # 1. 如果处于 /录入食材 等待态，支持语音或文字直接作为食材清单
-        if self.has_pending(userid) and not raw.replace("／", "/").startswith("/"):
-            return await self.handle_pending_or_media(userid, text=raw)
+        norm_slash = raw.replace("／", "/").strip()
+        if self.has_pending(userid):
+            if norm_slash in ("/取消", "/cancel"):
+                self._pending.pop(userid, None)
+                return "✓ 已取消食材录入。"
+            if not norm_slash.startswith("/"):
+                return await self.handle_pending_or_media(userid, text=raw, bot_owner_uid=bot_owner_uid)
+            # 发送了其他斜杠指令：清除过期的录入等待态，继续向下走正常指令解析
+            self._pending.pop(userid, None)
 
-        # 2. 自然语言快捷前缀（免斜杠，与原有的 工作：/ 踩坑： 体验保持一致）
         m_inv = re.match(r"^(食材|库存|加菜)[：:]\s*(.+)$", raw, flags=re.S)
         if m_inv:
-            reply = await self.kitchen.ingest_inventory(text=m_inv.group(2).strip(), replace_all=False)
-            self.projector.project_inventory_snapshot(self.kitchen)
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            async with self._get_write_lock():
+                reply = await self.kitchen.ingest_inventory(text=m_inv.group(2).strip(), replace_all=False)
+                self.projector.project_inventory_snapshot(self.kitchen)
             return reply
 
-        if voice:
+        if voice or not norm_slash.startswith("/"):
             return None
 
-        t = raw.replace("／", "/").strip()
-        if not t.startswith("/"):
+        cmdline = norm_slash[1:].strip()
+        if not cmdline:
             return None
-
-        cmdline = t[1:].strip()
         parts = cmdline.split(None, 1)
+        if not parts:
+            return None
         cmd = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if not self.is_kitchen_command(cmd):
+            return None
 
         if cmd in ("厨房", "厨房帮助", "菜单帮助", "kitchen"):
             return KITCHEN_HELP
 
-        # ── 家庭固定成员管理 ──
+        # ── 家庭固定成员管理（查看：全员可读；增删改：仅限 admin） ──
         if cmd in ("成员", "members"):
             if not rest:
                 return self.identity.format_members_summary()
+            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            if deny:
+                return deny
             sub_parts = rest.split()
-            action = sub_parts[0]
+            action = sub_parts[0].lower()
             if action in ("设置", "添加", "修改", "set", "add") and len(sub_parts) >= 4:
                 mid, mname, mage = sub_parts[1], sub_parts[2], sub_parts[3]
                 child_age: Optional[int] = None
@@ -194,29 +306,35 @@ class KitchenHubController:
                         child_age = int(am.group(1))
                     else:
                         notes_tokens.append(tok)
-                prof = self.identity.upsert_member(
-                    member_id=mid,
-                    display_name=mname,
-                    age_group=mage,
-                    dietary_notes=" ".join(notes_tokens),
-                    child_age_years=child_age,
-                )
-                self.projector.project_schedule_snapshot(self.identity)
+                async with self._get_write_lock():
+                    prof = self.identity.upsert_member(
+                        member_id=mid,
+                        display_name=mname,
+                        age_group=mage,
+                        dietary_notes=" ".join(notes_tokens),
+                        child_age_years=child_age,
+                    )
+                    self.projector.project_schedule_snapshot(self.identity)
                 return f"✓ 已保存家庭成员：{prof.display_name}（{prof.id}，{prof.age_group}）\n\n" + self.identity.format_members_summary()
             if action in ("移除", "删除", "rm", "del") and len(sub_parts) >= 2:
-                ok, msg = self.identity.remove_member(sub_parts[1])
-                if ok:
-                    self.projector.project_schedule_snapshot(self.identity)
+                async with self._get_write_lock():
+                    ok, msg = self.identity.remove_member(sub_parts[1])
+                    if ok:
+                        self.projector.project_schedule_snapshot(self.identity)
                 return msg
-            return "用法示例：\n· `/成员` 查看列表\n· `/成员 设置 kid 宝宝 儿童 3岁 免辣无刺补钙`\n· `/成员 设置 grandma 奶奶 老人 少油软烂`"
+            return "用法示例：\n· `/成员` 查看列表\n· `/成员 设置 kid 宝宝 儿童 3岁 免辣无刺 过敏:花生`\n· `/成员 设置 grandma 奶奶 老人 少油软烂`"
 
-        # ── 三层可调三餐出席默认模板 ──
+        # ── 三层可调三餐出席长期默认模板（查看：全员可读；修改/重置：仅限 admin） ──
         if cmd in ("排班", "默认排班", "schedule"):
             if not rest:
                 return self.identity.format_default_schedule()
+            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            if deny:
+                return deny
             if rest in ("重置", "恢复默认", "reset"):
-                msg = self.identity.reset_default_schedule()
-                self.projector.project_schedule_snapshot(self.identity)
+                async with self._get_write_lock():
+                    msg = self.identity.reset_default_schedule()
+                    self.projector.project_schedule_snapshot(self.identity)
                 return msg
             sp = rest.split(None, 2)
             if len(sp) < 2:
@@ -230,90 +348,159 @@ class KitchenHubController:
                 )
             selector, diners_expr = sp[0], sp[1]
             spec = sp[2] if len(sp) > 2 else ""
-            ok, msg = self.identity.update_default_schedule(selector, diners_expr, spec)
-            if ok:
-                self.projector.project_schedule_snapshot(self.identity)
+            async with self._get_write_lock():
+                ok, msg = self.identity.update_default_schedule(selector, diners_expr, spec)
+                if ok:
+                    self.projector.project_schedule_snapshot(self.identity)
             return msg
 
         if cmd in ("临时排班", "请假"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             sp = rest.split(None, 2)
             if len(sp) < 2:
-                return "用法：`/临时排班 <星期+餐次 或 YYYY-MM-DD餐次> <成员列表|不做>`\n例：`/临时排班 周三晚餐 老婆,奶奶,宝宝`"
+                return "用法：`/临时排班 <[本周|下周]星期+餐次 或 YYYY-MM-DD餐次> <成员列表|不做>`\n例：`/临时排班 周三晚餐 老婆,奶奶,宝宝`"
             sel, diners_expr = sp[0], sp[1]
             spec = sp[2] if len(sp) > 2 else ""
             target_d, mt = self._resolve_override_date_and_meal(sel)
             if not target_d or not mt:
                 return "未能识别日期与餐次，示例：`/临时排班 周三晚餐 奶奶,宝宝` 或 `/临时排班 2026-12-16晚餐 不做`"
-            ok, msg = self.identity.set_date_override(target_d, mt, diners_expr, spec)
+            async with self._get_write_lock():
+                ok, msg = self.identity.set_date_override(target_d, mt, diners_expr, spec)
             return msg
 
         # ── 食材库存管理 ──
         if cmd in ("库存", "冰箱", "inventory"):
             if not rest:
                 return self.kitchen.format_inventory_summary()
-            reply = await self.kitchen.ingest_inventory(text=rest, replace_all=False)
-            self.projector.project_inventory_snapshot(self.kitchen)
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            # 支持 `/库存 录入 牛腩500克`、`/库存 录入牛腩500克` 及 `/库存 牛腩500克`
+            cleaned_rest = re.sub(r"^(录入|添加|新增|补充)[：:\s]*", "", rest).strip()
+            if not cleaned_rest:
+                return "用法：`/库存 录入 牛腩500克，西红柿4个，菠菜一把`"
+            async with self._get_write_lock():
+                reply = await self.kitchen.ingest_inventory(text=cleaned_rest, replace_all=False)
+                self.projector.project_inventory_snapshot(self.kitchen)
             return reply
 
         if cmd in ("录入食材", "盘点食材"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             replace_flag = rest in ("重置", "覆盖", "replace")
+            if replace_flag:
+                deny_admin = self._require_role(userid, bot_owner_uid, min_role="admin")
+                if deny_admin:
+                    return deny_admin
             self._pending[userid] = {"mode": "ingest_inv", "replace": replace_flag, "ts": time.time()}
             tip = "（本次将覆盖旧库存）" if replace_flag else "（将在现有库存上累加）"
             return f"🎙 请直接发送一段**语音**、**文字**或**冰箱/买菜订单照片**{tip}。\n发 `/取消` 可放弃。"
 
         if cmd in ("重置库存",):
+            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            if deny:
+                return deny
             if not rest:
                 return "用法：`/重置库存 牛腩500克，西红柿4个，鸡蛋8个`"
-            reply = await self.kitchen.ingest_inventory(text=rest, replace_all=True)
-            self.projector.project_inventory_snapshot(self.kitchen)
+            async with self._get_write_lock():
+                reply = await self.kitchen.ingest_inventory(text=rest, replace_all=True)
+                self.projector.project_inventory_snapshot(self.kitchen)
             return reply
 
-        if cmd in ("清库存", "扣库存"):
-            msg = self.kitchen.clear_inventory(rest)
-            self.projector.project_inventory_snapshot(self.kitchen)
+        if cmd in ("扣库存", "核销库存", "核销今日"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            arg = "今日" if cmd == "核销今日" and not rest else rest
+            async with self._get_write_lock():
+                msg = self.kitchen.deduct_inventory(arg)
+                self.projector.project_inventory_snapshot(self.kitchen)
+            return msg
+
+        if cmd in ("清库存",):
+            if rest.strip().lower() in ("确认", "全部", "confirm", "all"):
+                deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            else:
+                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            async with self._get_write_lock():
+                msg = self.kitchen.clear_inventory(rest)
+                self.projector.project_inventory_snapshot(self.kitchen)
             return msg
 
         # ── 一周菜单生成、换菜、采购单与定稿推送 ──
         if cmd in ("生成菜单", "排菜单", "排菜"):
-            self.projector.ensure_favorite_recipes_seed()
-            return await self.kitchen.generate_weekly_menu(extra_note=rest)
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            async with self._get_write_lock():
+                self.projector.ensure_favorite_recipes_seed()
+                return await self.kitchen.generate_weekly_menu(extra_note=rest)
 
         if cmd in ("菜单", "本周菜单", "周菜单"):
             if rest.startswith("生成"):
+                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+                if deny:
+                    return deny
                 note = rest[2:].strip()
-                self.projector.ensure_favorite_recipes_seed()
-                return await self.kitchen.generate_weekly_menu(extra_note=note)
-            return self.kitchen.format_plan_overview()
+                async with self._get_write_lock():
+                    self.projector.ensure_favorite_recipes_seed()
+                    return await self.kitchen.generate_weekly_menu(extra_note=note)
+            return self.kitchen.format_plan_overview(week_hint=rest)
 
         if cmd in ("今日菜单", "吃什么", "今天吃什么"):
             return self.kitchen.format_today_menu(elder_url=self.elder_url() if self.web_enabled else "")
 
         if cmd in ("采购单", "备货", "备货单", "买菜"):
-            bundle = self.kitchen.get_plan_bundle()
+            page_num = 1
+            week_hint = ""
+            if rest:
+                for tok in rest.split():
+                    if tok.isdigit():
+                        page_num = max(1, int(tok))
+                    else:
+                        week_hint = tok
+            bundle = self.kitchen.get_plan_bundle(week_hint=week_hint)
             if not bundle:
-                return "还没有菜单草案，请先发 `/生成菜单`。"
-            return self.kitchen.format_shopping_list(bundle["shopping"])
+                return "还没有菜单草稿，请先发 `/生成菜单`。"
+            return self.kitchen.format_shopping_list(bundle["shopping"], page=page_num)
 
         if cmd in ("换菜", "替换菜"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             sp = rest.split(None, 1)
             if len(sp) < 2:
-                return "用法：`/换菜 <星期+餐次> <新菜要求>`\n例：`/换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜`"
-            return await self.kitchen.swap_single_meal(sp[0], sp[1])
+                return "用法：`/换菜 <[本周|下周]星期+餐次> <新菜要求>`\n例：`/换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜`"
+            async with self._get_write_lock():
+                return await self.kitchen.swap_single_meal(sp[0], sp[1])
 
         if cmd in ("定稿", "确认菜单", "发布菜单"):
-            return await self.publish_and_deliver_latest_plan()
+            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            if deny:
+                return deny
+            async with self._get_write_lock():
+                return await self._publish_and_deliver_locked(week_hint=rest)
 
         # ── 自适应 AI 路由器状态与熔断复位 ──
         if cmd in ("ai状态", "路由状态", "ai"):
             return self.ai.format_status_report()
 
         if cmd in ("ai重置", "路由重置"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            if deny:
+                return deny
             self.ai.reset_provider_health(rest or None)
             return "✓ 已重置 AI 路由节点熔断计数。\n\n" + self.ai.format_status_report()
 
         return None
 
     def _resolve_override_date_and_meal(self, expr: str):
+        """解析临时排班的目标日期：优先对齐当前正在编辑的活跃草稿周（若有），支持显式 '本周'/'下周' 或具体日期。"""
         s = expr.strip()
         dm = re.match(r"^(\d{4}-\d{2}-\d{2})\s*(.+)$", s)
         if dm:
@@ -324,7 +511,6 @@ class KitchenHubController:
             _, meals = self.identity.parse_slot_selector("周一" + dm.group(2))
             return (d, meals[0]) if len(meals) == 1 else (None, None)
 
-        monday = self.kitchen.target_monday()
         if "今天" in s:
             _, meals = self.identity.parse_slot_selector("周一" + s.replace("今天", ""))
             return (date.today(), meals[0]) if len(meals) == 1 else (None, None)
@@ -332,89 +518,188 @@ class KitchenHubController:
             _, meals = self.identity.parse_slot_selector("周一" + s.replace("明天", ""))
             return (date.today() + timedelta(days=1), meals[0]) if len(meals) == 1 else (None, None)
 
+        if any(k in s for k in ("本周", "这周", "下周", "次周")):
+            monday = self.kitchen.target_monday(week_hint=s)
+        else:
+            active_bundle = self.kitchen.get_plan_bundle()
+            if active_bundle and active_bundle["status"] == "draft":
+                monday = date.fromisoformat(active_bundle["week_start"])
+            else:
+                monday = self.kitchen.target_monday()
+
         days, meals = self.identity.parse_slot_selector(s)
         if len(days) == 1 and len(meals) == 1:
             offset = WEEKDAYS.index(days[0])
             return monday + timedelta(days=offset), meals[0]
         return None, None
 
-    async def publish_and_deliver_latest_plan(self) -> str:
+    async def publish_and_deliver_latest_plan(self, week_hint: str = "") -> str:
+        async with self._get_write_lock():
+            return await self._publish_and_deliver_locked(week_hint=week_hint)
+
+    async def _publish_and_deliver_locked(self, week_hint: str = "") -> str:
         """
-        定稿全闭环动作：
-        1. 状态置为 published；
-        2. 合成每餐 1080×1920 超大字海报 PNG + 适老化慢速语音 MP3 + FFmpeg 竖屏有声轮播 MP4 视频；
-        3. 归档投影至 Obsidian `每周菜单/YYYY-Www 一周菜单与备货清单.md`；
-        4. 通过 WxPusher Topic / PushPlus 全自动向奶奶及全家人微信广播大字有声菜单卡片！
+        在家庭写锁保护下执行定稿全闭环：
+        1. 先与最新排班和最新库存做一次一致性对齐（防止排班中新增了未排菜餐次或库存已变更）；
+        2. 在独立的版本缓存目录生成每餐海报 PNG、语音与有声 MP4 短视频；
+        3. 原子将草稿切换为该周正式 `:pub` 已发布版本（并清理草稿副本），旧发布版本在此之前始终可读；
+        4. 保护用户备注投影至 Obsidian，并在后台线程异步向 WxPusher 广播（不向手机发送 127.0.0.1 死链）。
         """
-        bundle = self.kitchen.get_plan_bundle()
+        bundle = self.kitchen.get_plan_bundle(week_hint=week_hint)
         if not bundle:
             return "当前没有待定稿的菜单，请先发 `/生成菜单`。"
 
-        plan_id = bundle["id"]
+        week_key = bundle["week_key"]
+        source_uid = bundle["id"]
+
+        # 若定稿源是草稿，先同步最新排班与最新库存差额
+        if bundle["status"] == "draft":
+            with self.db.tx() as conn:
+                missing_slots = self.kitchen.sync_draft_with_latest_schedule(conn, source_uid)
+                if missing_slots:
+                    return (
+                        f"⚠️ 排班变更检测：以下新开启的餐次在当前草稿中尚未排菜：{'、'.join(missing_slots)}。\n"
+                        "请先用 `/换菜 <餐次> <菜名>` 补齐或重新执行 `/生成菜单` 后再定稿。"
+                    )
+            bundle = self.kitchen.get_plan_bundle(source_uid) or bundle
+
+        if not bundle["items"]:
+            return "当前菜单没有任何有效餐次，请检查排班后重新 `/生成菜单`。"
+
+        assets = await self.media.build_plan_media_assets(
+            bundle,
+            household_id=self.identity.household_id,
+        )
+
+        pub_uid = self.kitchen.make_plan_uid(week_key, "published")
         now_iso = self.db.now_iso()
 
-        # 1. 合成适老化图片、语音与短视频（位于 Vault 外的 media_cache，不污染 LiveSync）
-        assets = await self.media.build_plan_media_assets(bundle)
         with self.db.tx() as conn:
-            for item_id, (rel_img, rel_mp3) in assets["item_assets"].items():
-                conn.execute(
-                    "UPDATE meal_plan_items SET image_path = ?, audio_path = ? WHERE id = ?",
-                    (rel_img, rel_mp3, item_id),
-                )
             conn.execute(
-                """UPDATE meal_plans
-                   SET status = 'published', video_path = ?, published_at = ?
-                   WHERE id = ?""",
-                (assets["video_rel"], now_iso, plan_id),
+                """INSERT OR REPLACE INTO meal_plans(
+                   id, household_id, week_key, week_start, week_end, status, revision,
+                   low_stock_alert, low_stock_reason, plan_json, obsidian_path, video_path, created_at, published_at)
+                   VALUES (?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    pub_uid,
+                    self.identity.household_id,
+                    week_key,
+                    bundle["week_start"],
+                    bundle["week_end"],
+                    int(bundle.get("revision") or 1),
+                    bundle["low_stock_alert"],
+                    bundle["low_stock_reason"],
+                    bundle["plan_json"],
+                    bundle.get("obsidian_path") or "",
+                    assets["video_rel"],
+                    bundle["created_at"],
+                    now_iso,
+                ),
             )
+            conn.execute("DELETE FROM meal_plan_items WHERE plan_id = ?", (pub_uid,))
+            for it in bundle["items"]:
+                rel_img, rel_aud = assets["item_assets"].get(int(it["id"]), ("", ""))
+                conn.execute(
+                    """INSERT INTO meal_plan_items(
+                       plan_id, meal_date, weekday_key, meal_type, diners_json, spec,
+                       dishes_json, elder_kid_tip, audio_path, image_path)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        pub_uid,
+                        it["meal_date"],
+                        it["weekday_key"],
+                        it["meal_type"],
+                        it["diners_json"],
+                        it["spec"],
+                        it["dishes_json"],
+                        it["elder_kid_tip"],
+                        rel_aud,
+                        rel_img,
+                    ),
+                )
+            self.kitchen._recompute_shopping_list(conn, pub_uid)
+            # 草稿已正式升级为 published，移除同周草稿记录
+            if source_uid != pub_uid:
+                conn.execute("DELETE FROM meal_plans WHERE id = ?", (source_uid,))
 
-        # 重新读取包含音视频路径的最新 bundle
-        pub_bundle = self.kitchen.get_plan_bundle(plan_id) or bundle
-        url = self.elder_url()
-        md_path = self.projector.project_weekly_menu(pub_bundle, elder_url=url)
+        pub_bundle = self.kitchen.get_plan_bundle(pub_uid) or bundle
+        mobile_url = self.mobile_reachable_elder_url()
+        display_url = mobile_url or (self.web_server.local_elder_menu_url() if self.web_enabled else "")
+        video_http_url = (
+            self.web_server.public_or_local_video_url(assets["video_rel"])
+            if (self.web_enabled and assets.get("video_rel"))
+            else ""
+        )
+        mobile_video_url = video_http_url if mobile_url else ""
+
+        md_path = self.projector.project_weekly_menu(
+            pub_bundle,
+            elder_url=display_url,
+            video_url=mobile_video_url or video_http_url,
+        )
         self.projector.project_inventory_snapshot(self.kitchen)
         self.projector.project_schedule_snapshot(self.identity)
 
         with self.db.tx() as conn:
             conn.execute(
                 "UPDATE meal_plans SET obsidian_path = ? WHERE id = ?",
-                (str(md_path.relative_to(self.projector.vault_root)), plan_id),
+                (md_path.relative_to(self.projector.vault_root).as_posix(), pub_uid),
             )
 
-        # 2. 向 WxPusher Topic 及绑定了 UID 的老人/家人全自动广播微信卡片
-        summary_lines = [f"📅 {plan_id} 本周家庭菜单已定稿！"]
+        summary_lines = [f"📅 {week_key} 本周家庭菜单已定稿！"]
         for it in pub_bundle["items"][:6]:
             d_str = " + ".join(d["name"] for d in it["dishes"])
             summary_lines.append(f"{it['weekday_cn']}{it['meal_cn']}：{d_str}")
         member_uids = [m.wxpusher_uid for m in self.identity.list_members() if m.wxpusher_uid]
-        push_res = self.broadcaster.broadcast_menu_card(
-            title=f"🍲 {self.identity.household_name} {plan_id} 一周菜单（点此听语音看大图）",
+
+        push_res = await self.broadcaster.broadcast_menu_card_async(
+            title=f"🍲 {self.identity.household_name} {week_key} 一周菜单",
             summary_lines=summary_lines,
-            elder_url=url,
+            elder_url=mobile_url,
+            video_url=mobile_video_url,
             member_wxpusher_uids=member_uids,
         )
 
         rel_md = md_path.relative_to(self.projector.vault_root).as_posix()
         lines = [
-            f"🎉 【{plan_id} 一周菜单已定稿发布】",
+            f"🎉 【{week_key} 一周菜单已定稿发布（第 {pub_bundle.get('revision', 1)} 版）】",
             f"📒 已归档至 Obsidian：`{rel_md}`",
-            f"🔊 老人超大字有声轮播页：\n{url}",
         ]
-        if assets.get("video_abs"):
+        if mobile_url:
+            lines.append(f"🔊 老人超大字有声轮播页（手机可直接打开）：\n{mobile_url}")
+        elif display_url:
+            lines.append(
+                f"🔊 本机预览地址：{display_url}\n"
+                "💡 提示：配置 `tailscale funnel --bg --https=8443 8765` 并将 `https://<设备名>.<tailnet>.ts.net:8443` 填入 `public_base_url`，老人手机即可在外网直接点开。"
+            )
+
+        if assets.get("tts_degraded_count", 0) > 0:
+            lines.append(
+                f"ℹ️ 语音提示：{assets['tts_degraded_count']} 顿餐次离线/在线 TTS 均不可用，网页已自动启用手机浏览器原生真人朗读。"
+            )
+
+        if assets.get("video_rel") and assets.get("video_abs"):
             vid_mb = Path(assets["video_abs"]).stat().st_size / 1048576.0
-            lines.append(f"🎬 已合成有声大字菜单短视频（{vid_mb:.1f} MB，已在上方网页内嵌，也可按需转发家庭群）：\n`{assets['video_abs']}`")
+            if mobile_video_url:
+                lines.append(f"🎬 有声大字菜单短视频（{vid_mb:.1f} MB，点开可保存转发家庭微信群）：\n{mobile_video_url}")
+            else:
+                lines.append(f"🎬 已在本机合成有声大字菜单短视频（{vid_mb:.1f} MB，已在网页内嵌提供保存按钮）：`{assets['video_abs']}`")
+        elif assets.get("video_failed"):
+            lines.append("⚠️ 短视频合成未完成（请检查 FFmpeg 或语音环境），大字轮播网页与文字卡片不受影响。")
+
         if push_res.get("sent"):
             lines.append("📲 已通过微信推送通道全自动广播至家人手机！")
         else:
-            lines.append("💡 提示：在 `config.toml` 配置 `[menu_push] wxpusher_app_token` 与 `wxpusher_topic_ids` 后，即可向奶奶与家人微信全自动定时弹窗。")
+            lines.append("💡 提示：配置 `[menu_push] wxpusher_app_token` 与 `wxpusher_topic_ids` 后即可向家人微信全自动定时弹窗。")
         return "\n".join(lines)
 
     def push_daily_meal_card(self, target_date: Optional[date] = None) -> bool:
-        """供 monitor.py 每天早上定时调用：主动向老人与全家人微信推送今日三餐有声大字卡片。"""
-        bundle = self.kitchen.get_plan_bundle(prefer_published=True)
+        """供 monitor.py 每天早上定时调用：严格按实际自然日查找已定稿（published）菜单推送今日三餐。"""
+        t_date = target_date or date.today()
+        d_str = t_date.isoformat()
+        bundle = self.kitchen.get_published_bundle_for_date(t_date)
         if not bundle:
             return False
-        d_str = (target_date or date.today()).isoformat()
         todays = [it for it in bundle["items"] if it["meal_date"] == d_str]
         if not todays:
             return False
@@ -423,16 +708,23 @@ class KitchenHubController:
         summary_lines = [f"☀️ 今天是 {d_str}（{wk_cn}），今日三餐安排："]
         for m in todays:
             who = "、".join(m["diners"])
-            d_names = " + ".join(d["name"] for d in m["dishes"])
+            d_names = " + ".join(x["name"] for x in m["dishes"])
             summary_lines.append(f"【{m['meal_cn']} · {who}】{d_names}")
             if m.get("elder_kid_tip"):
                 summary_lines.append(f"  ↳ 提醒：{m['elder_kid_tip']}")
 
+        mobile_url = self.mobile_reachable_elder_url()
+        mobile_vid = (
+            self.web_server.public_or_local_video_url(bundle["video_path"])
+            if (mobile_url and bundle.get("video_path"))
+            else ""
+        )
         member_uids = [m.wxpusher_uid for m in self.identity.list_members() if m.wxpusher_uid]
         res = self.broadcaster.broadcast_menu_card(
             title=f"🍲 今日菜单（{wk_cn}）：点开直接听语音播报",
             summary_lines=summary_lines,
-            elder_url=self.elder_url(),
+            elder_url=mobile_url,
+            video_url=mobile_vid,
             member_wxpusher_uids=member_uids,
         )
         return bool(res.get("sent"))

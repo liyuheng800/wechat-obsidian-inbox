@@ -123,9 +123,11 @@ dir = "01-学习/读书"
 
 ### 4. 老人端免翻找配置 SOP（一次性 3 分钟配好，长期全自动）
 
-1. **开启免备案 HTTPS 公网只读菜单页（Tailscale Funnel）**：
+1. **开启免备案 HTTPS 公网只读菜单页（Tailscale Funnel 独立 8443 端口）**：
    - 登录 [Tailscale 控制台](https://login.tailscale.com/admin/dns) 确保开启 MagicDNS 与 HTTPS Certificates，并在 Access Controls 允许 Funnel；
-   - 在 Mac mini 终端运行：`tailscale funnel --bg 8765`，记下输出的 `https://<你的设备名>.<tailnet>.ts.net` 地址，填入 `config.toml` 的 `[menu_push] public_base_url`；
+   - **重要避坑**：现有 LiveSync 数据库同步已占用默认 `443` 端口，因此菜单服务必须绑定 Funnel 支持的独立 **`8443`** 端口！在 Mac mini 终端运行：
+     `tailscale funnel --bg --https=8443 8765`
+   - 记下带 `:8443` 端口的地址 `https://<你的设备名>.<tailnet>.ts.net:8443`，填入 `config.toml` 的 `[menu_push] public_base_url`；
    - 在老人手机浏览器或微信打开一次机器人 `/定稿` 回复的 `/m/<随机令牌>` 链接 → 点「添加到主屏幕（取名：**今日做饭**）」。此后老人点桌面大图标即可直接点顶部绿色大按钮听当餐语音、左右滑大字卡片或看内嵌有声短视频。
 2. **开启全家微信 100% 全自动广播弹窗（WxPusher Topic 免费服务号）**：
    - 打开 [WxPusher 后台](https://wxpusher.zjiecode.com/admin/) 注册应用，复制 `AT_xxx` 填入 `config.toml` 的 `[menu_push] wxpusher_app_token`；

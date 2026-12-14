@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import json
+import math
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ai_gateway.router import AdaptiveAIRouter
 from ai_gateway.types import TaskProfile
 from domains.identity import (
-    CN_TO_MEAL,
-    CN_TO_WEEKDAY,
     MEAL_CN,
     MEAL_TYPES,
     WEEKDAY_CN,
@@ -20,7 +19,6 @@ from domains.identity import (
 )
 from storage.db import Database
 
-# 同义词标准归一化字典，确保库存扣减与菜谱需求算术 100% 对齐
 INGREDIENT_SYNONYMS: Dict[str, str] = {
     "番茄": "西红柿",
     "洋柿子": "西红柿",
@@ -39,22 +37,24 @@ INGREDIENT_SYNONYMS: Dict[str, str] = {
     "鸡子": "鸡蛋",
     "土鸡蛋": "鸡蛋",
     "蒜头": "大蒜",
+    "蒜瓣": "大蒜",
+    "蒜末": "大蒜",
     "老姜": "生姜",
     "姜": "生姜",
+    "姜片": "生姜",
     "葱": "小葱",
     "香葱": "小葱",
+    "葱花": "小葱",
 }
 
-# 常备辅料与基础调味品（不计入主菜缺口刷屏，单独列在采购单底部「常备辅料核对区」）
 STAPLE_SEASONINGS = {
     "小葱", "大葱", "生姜", "大蒜", "香菜", "小米辣", "干辣椒",
     "盐", "食盐", "生抽", "老抽", "酱油", "蚝油", "料酒", "醋", "香醋", "陈醋",
     "白糖", "冰糖", "淀粉", "玉米淀粉", "食用油", "香油", "芝麻油", "番茄酱", "黑胡椒",
 }
 
-# 保鲜期与超市分区知识库：(category, aisle_category, freshness_tier, default_storage, approx_grams_per_unit)
+# (category, aisle_category, freshness_tier, default_storage, approx_grams_per_whole_unit)
 INGREDIENT_CATALOG: Dict[str, Tuple[str, str, int, str, float]] = {
-    # Tier 1: 1~2 天优先消耗的鲜叶菜与鲜活水产、嫩豆制品
     "菠菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
     "生菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
     "油麦菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
@@ -69,7 +69,6 @@ INGREDIENT_CATALOG: Dict[str, Tuple[str, str, int, str, float]] = {
     "鲫鱼": ("肉禽水产", "🥩 肉禽水产区", 1, "冷藏", 450.0),
     "豆腐": ("蛋奶豆制", "🥚 蛋奶豆制品区", 1, "冷藏", 350.0),
     "嫩豆腐": ("蛋奶豆制", "🥚 蛋奶豆制品区", 1, "冷藏", 350.0),
-    # Tier 2: 3~4 天瓜茄菌菇与冷鲜肉
     "西红柿": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 180.0),
     "黄瓜": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 200.0),
     "西兰花": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 350.0),
@@ -86,7 +85,6 @@ INGREDIENT_CATALOG: Dict[str, Tuple[str, str, int, str, float]] = {
     "排骨": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 500.0),
     "鸡胸肉": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 300.0),
     "鸡腿": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 220.0),
-    # Tier 3: 5~7 天耐放根茎菜、冷冻肉禽水产与蛋奶主食
     "土豆": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "常温/冷藏", 200.0),
     "胡萝卜": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "冷藏", 150.0),
     "山药": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "常温/冷藏", 350.0),
@@ -106,8 +104,12 @@ INGREDIENT_CATALOG: Dict[str, Tuple[str, str, int, str, float]] = {
     "牛奶": ("蛋奶豆制", "🥚 蛋奶豆制品区", 3, "冷藏", 250.0),
 }
 
-SPICY_KEYWORDS = ("麻辣", "水煮", "剁椒", "辣子", "香辣", "酸辣", "小米辣", "尖椒", "虎皮青椒")
-SAFE_SPLIT_KEYWORDS = ("先盛", "分盛", "不放辣", "免辣", "盛出", "单独", "清淡份", "宝宝份")
+# 精准辛辣词表（避免裸 "水煮" 误伤清淡的《水煮蛋》《水煮虾》）
+SPICY_KEYWORDS = (
+    "麻辣", "水煮鱼", "水煮肉", "水煮牛", "剁椒", "辣子", "香辣", "酸辣",
+    "小米辣", "干辣椒", "辣椒", "朝天椒", "二荆条", "尖椒", "虎皮青椒", "泡椒", "藤椒",
+)
+SAFE_SPLIT_KEYWORDS = ("先盛", "分盛", "不放辣", "免辣", "盛出", "单独", "清淡份", "宝宝份", "仅大人")
 
 INVENTORY_EXTRACT_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -115,9 +117,10 @@ INVENTORY_EXTRACT_SCHEMA: Dict[str, Any] = {
     "properties": {
         "items": {
             "type": "array",
+            "minItems": 1,
             "items": {
                 "type": "object",
-                "required": ["name", "quantity", "unit"],
+                "required": ["name", "quantity", "unit", "storage_zone"],
                 "properties": {
                     "name": {"type": "string"},
                     "quantity": {"type": "number"},
@@ -132,20 +135,23 @@ INVENTORY_EXTRACT_SCHEMA: Dict[str, Any] = {
 
 MENU_PLAN_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "required": ["meals", "nutrition_note"],
+    "required": ["meals", "nutrition_note", "confidence"],
     "properties": {
         "nutrition_note": {"type": "string"},
+        "confidence": {"type": "number"},
         "meals": {
             "type": "array",
+            "minItems": 1,
             "items": {
                 "type": "object",
-                "required": ["meal_date", "meal_type", "dishes"],
+                "required": ["meal_date", "meal_type", "elder_kid_tip", "dishes"],
                 "properties": {
                     "meal_date": {"type": "string"},
                     "meal_type": {"type": "string"},
                     "elder_kid_tip": {"type": "string"},
                     "dishes": {
                         "type": "array",
+                        "minItems": 1,
                         "items": {
                             "type": "object",
                             "required": ["name", "steps", "ingredients"],
@@ -153,10 +159,12 @@ MENU_PLAN_SCHEMA: Dict[str, Any] = {
                                 "name": {"type": "string"},
                                 "steps": {
                                     "type": "array",
+                                    "minItems": 1,
                                     "items": {"type": "string"},
                                 },
                                 "ingredients": {
                                     "type": "array",
+                                    "minItems": 1,
                                     "items": {
                                         "type": "object",
                                         "required": ["name", "quantity", "unit"],
@@ -178,9 +186,10 @@ MENU_PLAN_SCHEMA: Dict[str, Any] = {
 
 SINGLE_MEAL_SWAP_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "required": ["dishes", "elder_kid_tip"],
+    "required": ["dishes", "elder_kid_tip", "confidence"],
     "properties": {
         "elder_kid_tip": {"type": "string"},
+        "confidence": {"type": "number"},
         "dishes": MENU_PLAN_SCHEMA["properties"]["meals"]["items"]["properties"]["dishes"],
     },
 }
@@ -198,8 +207,7 @@ def classify_ingredient(std_name: str) -> Tuple[str, str, int, str, float]:
     if std_name in INGREDIENT_CATALOG:
         return INGREDIENT_CATALOG[std_name]
     if std_name in STAPLE_SEASONINGS:
-        return ("常备调料", "🧂 常备辅料核对区", 3, "常温", 20.0)
-    # 启发式兜底分类
+        return ("常备调料", "🧂 常备辅料核对区", 3, "常温", 15.0)
     if any(k in std_name for k in ("菜", "苗", "叶", "笋", "芹")):
         return ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0)
     if any(k in std_name for k in ("鱼", "虾", "蟹", "贝", "蛤")):
@@ -213,10 +221,16 @@ def classify_ingredient(std_name: str) -> Tuple[str, str, int, str, float]:
     return ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 250.0)
 
 
-def to_grams(std_name: str, qty: float, unit: str) -> Tuple[float, str]:
-    """将常见厨房单位统一折算为可做加减法的基准量，返回 (基准数值, 基准单位 '克' 或 '个')。"""
+def to_base_amount(std_name: str, qty: float, unit: str) -> Tuple[float, str]:
+    """
+    严密量纲归一化函数：
+    - 常见质量、液体容量、鸡蛋枚数（1个=55g）及标准整件厨房量词统一折算为 ('克')，彻底消除鸡蛋 '个' 与 '克' 混加或牛奶 '250毫升' 被盲乘 250g 的算术 Bug；
+    - 小辅料量词（瓣/片/勺）按实际小克重（8~15g）折算；
+    - 无法识别的自定义单位保留原单位独立核算，绝不盲目乘以整份重量。
+    """
     u = (unit or "份").strip().lower()
     _, _, _, _, approx_g = classify_ingredient(std_name)
+
     if u in ("g", "克"):
         return float(qty), "克"
     if u in ("kg", "千克", "公斤"):
@@ -225,36 +239,72 @@ def to_grams(std_name: str, qty: float, unit: str) -> Tuple[float, str]:
         return float(qty) * 500.0, "克"
     if u in ("两",):
         return float(qty) * 50.0, "克"
+    if u in ("ml", "毫升"):
+        return float(qty) * 1.0, "克"
+    if u in ("l", "升"):
+        return float(qty) * 1000.0, "克"
+    # 小量词（姜片、蒜瓣、调料勺）
+    if u in ("瓣", "片", "小勺", "茶匙"):
+        return float(qty) * 8.0, "克"
+    if u in ("勺", "汤匙", "大勺"):
+        return float(qty) * 15.0, "克"
+    # 鸡蛋统一按每枚 55 克折入基准克重，展示阶段再换算回整数枚
     if std_name == "鸡蛋" and u in ("个", "颗", "只", "枚"):
-        return float(qty), "个"
-    if u in ("个", "颗", "根", "把", "盒", "块", "条", "袋", "包", "份", "碗", "只", "片"):
+        return float(qty) * 55.0, "克"
+    # 明确受支持的整件自然量词
+    if u in ("个", "颗", "根", "把", "盒", "块", "条", "袋", "包", "份", "碗", "只", "枚", "棵"):
         return float(qty) * approx_g, "克"
-    return float(qty) * approx_g, "克"
+
+    # 未知单位：保持原始单位维度，不猜算放大
+    return float(qty), u
 
 
-def format_human_qty(std_name: str, base_val: float, base_unit: str) -> Tuple[float, str]:
-    """将差额克数友好展示为买菜直观单位（例如 鸡蛋 6 个，鲈鱼 1 条/500克）。"""
-    if base_unit == "个":
-        import math
-        return float(max(1, math.ceil(base_val - 1e-6))), "个"
-    # 四舍五入到 50 克精度，至少 100 克
-    rounded = max(100.0, round(base_val / 50.0) * 50.0)
-    return rounded, "克"
+def format_purchase_suggestion(std_name: str, exact_val: float, base_unit: str) -> Tuple[float, str]:
+    """
+    在展示阶段将精确差额克重转换为方便买菜的建议采购规格（一律向上取整防少买！）：
+    - 鸡蛋自动折回整数 '个'（55g/个）；
+    - 克重食材按 50g 档位向上取整（如缺 124g 建议买 150g，绝不向下舍入成 100g 造成不够做）。
+    """
+    if base_unit == "克" and std_name == "鸡蛋":
+        eggs = max(1, int(math.ceil(exact_val / 55.0 - 1e-6)))
+        return float(eggs), "个"
+    if base_unit == "克":
+        up_50 = max(50.0, float(math.ceil(exact_val / 50.0 - 1e-6) * 50.0))
+        return up_50, "克"
+    return round(max(0.1, exact_val), 2), base_unit
 
 
-CN_NUM_MAP = {
+CN_NUM_MAP: Dict[str, float] = {
     "半": 0.5, "一": 1.0, "二": 2.0, "两": 2.0, "三": 3.0, "四": 4.0,
     "五": 5.0, "六": 6.0, "七": 7.0, "八": 8.0, "九": 9.0, "十": 10.0,
 }
 
 
+def _parse_cn_number_expr(num_str: str) -> Optional[float]:
+    s = num_str.strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    if s in CN_NUM_MAP:
+        return CN_NUM_MAP[s]
+    if s.startswith("十") and len(s) == 2 and s[1] in CN_NUM_MAP:
+        return 10.0 + CN_NUM_MAP[s[1]]
+    return None
+
+
 def try_fast_parse_inventory_text(text: str) -> Optional[List[Dict[str, Any]]]:
     """
     Tier 0 零模型快速食材文本解析器：
-    支持如 '牛腩500克，西红柿4个，一把菠菜，两块鸡胸肉，冷冻虾仁1盒'。
-    若句子结构过于口语复杂无法把握，返回 None 交由自适应 AI 网关解析。
+    完整支持：
+    - 名称+数字+单位：'牛腩500克'、'牛奶250毫升'
+    - 数字/中文数词+单位+名称：'两块牛腩'、'一把菠菜'、'半颗大白菜'、'一斤半排骨'
+    - 名称+中文数词+单位（口语后置）：'菠菜一把'、'鸡蛋两个'、'番茄半斤'、'排骨一斤半'
+    - 纯食材名（严禁含数词或量词字，含未匹配数词时返回 None 转交 AI）
     """
-    cleaned = re.sub(r"^(食材|库存|加菜|买菜|冰箱里还有|冰箱还有|家里还有)[：:\s]*", "", text.strip())
+    cleaned = re.sub(r"^(食材|库存|加菜|买菜|录入|添加|冰箱里还有|冰箱还有|家里还有)[：:\s]*", "", text.strip())
     if not cleaned:
         return None
     parts = [p.strip() for p in re.split(r"[,，、;；\n]+", cleaned) if p.strip()]
@@ -262,38 +312,60 @@ def try_fast_parse_inventory_text(text: str) -> Optional[List[Dict[str, Any]]]:
         return None
 
     parsed: List[Dict[str, Any]] = []
-    unit_pat = r"(千克|公斤|kg|克|g|斤|两|个|颗|根|把|盒|块|条|袋|包|份|只|枚)"
+    unit_pat = r"(千克|公斤|毫升|ml|kg|克|g|升|l|斤|两|个|颗|根|把|盒|块|条|袋|包|份|只|枚|棵|瓣|片)"
+    cn_num_pat = r"(?:\d+(?:\.\d+)?|十[一二三四五六七八九]|[半一二两三四五六七八九十])"
+
     for seg in parts:
         zone = "冷冻" if ("冷冻" in seg or "冻" in seg) else "冷藏"
         s = re.sub(r"^(冷冻室有|冷藏室有|还有|有)", "", seg).strip()
 
-        # 模式 A: 食材名 + 数字 + 单位（如 牛腩500克 / 西红柿 4个）
-        m1 = re.fullmatch(rf"([\u4e00-\u9fa5A-Za-z]+?)\s*(\d+(?:\.\d+)?)\s*{unit_pat}", s, re.I)
-        if m1:
-            parsed.append({"name": m1.group(1), "quantity": float(m1.group(2)), "unit": m1.group(3), "storage_zone": zone})
-            continue
+        # 特殊口语复合量词：X斤半（如 一斤半排骨 / 排骨一斤半 / 1斤半牛肉）
+        m_half_before = re.fullmatch(rf"({cn_num_pat})\s*斤半(?:的)?\s*([\u4e00-\u9fa5A-Za-z]+)", s)
+        if m_half_before:
+            qv = _parse_cn_number_expr(m_half_before.group(1))
+            if qv is not None:
+                parsed.append({"name": m_half_before.group(2), "quantity": qv + 0.5, "unit": "斤", "storage_zone": zone})
+                continue
 
-        # 模式 B: 数字/中文数字 + 单位 + 食材名（如 4个西红柿 / 两块牛腩 / 半颗大白菜 / 一把菠菜）
-        m2 = re.fullmatch(rf"(\d+(?:\.\d+)?|[半一二两三四五六七八九十])\s*{unit_pat}(?:的)?\s*([\u4e00-\u9fa5A-Za-z]+)", s, re.I)
-        if m2:
-            raw_n = m2.group(1)
-            qty = CN_NUM_MAP[raw_n] if raw_n in CN_NUM_MAP else float(raw_n)
-            parsed.append({"name": m2.group(3), "quantity": qty, "unit": m2.group(2), "storage_zone": zone})
-            continue
+        m_half_after = re.fullmatch(rf"([\u4e00-\u9fa5A-Za-z]+?)\s*({cn_num_pat})\s*斤半", s)
+        if m_half_after:
+            qv = _parse_cn_number_expr(m_half_after.group(2))
+            if qv is not None:
+                parsed.append({"name": m_half_after.group(1), "quantity": qv + 0.5, "unit": "斤", "storage_zone": zone})
+                continue
 
-        # 模式 C: 纯短食材词（2~4个汉字，不含动词句式，默认 1 份）
-        if re.fullmatch(r"[\u4e00-\u9fa5]{2,5}", s) and not any(v in s for v in ("今天", "明天", "买了", "吃了", "怎么")):
+        # 模式 A: 食材名 + 阿拉伯数字/中文数词 + 单位（如 牛腩500克 / 菠菜一把 / 鸡蛋两个 / 番茄半斤）
+        m1 = re.fullmatch(rf"([\u4e00-\u9fa5A-Za-z]+?)\s*({cn_num_pat})\s*{unit_pat}", s, re.I)
+        if m1 and m1.group(1):
+            qv = _parse_cn_number_expr(m1.group(2))
+            if qv is not None and qv > 0:
+                parsed.append({"name": m1.group(1), "quantity": qv, "unit": m1.group(3), "storage_zone": zone})
+                continue
+
+        # 模式 B: 阿拉伯数字/中文数词 + 单位 + 食材名（如 4个西红柿 / 两块牛腩 / 一把菠菜 / 半斤猪肉）
+        m2 = re.fullmatch(rf"({cn_num_pat})\s*{unit_pat}(?:的)?\s*([\u4e00-\u9fa5A-Za-z]+)", s, re.I)
+        if m2 and m2.group(2):
+            qv = _parse_cn_number_expr(m2.group(1))
+            if qv is not None and qv > 0:
+                parsed.append({"name": m2.group(2), "quantity": qv, "unit": m2.group(3), "storage_zone": zone})
+                continue
+
+        # 模式 C: 纯短食材名（严格禁止包含任何数字、中文数词或量词字，防止将 '菠菜两捆' 误作名称）
+        if (
+            re.fullmatch(r"[\u4e00-\u9fa5]{2,5}", s)
+            and not re.search(r"[半一二两三四五六七八九十百千万斤克两升把盒块条袋包瓶罐颗枚只个根]", s)
+            and not any(v in s for v in ("今天", "明天", "买了", "吃了", "怎么", "录入", "添加"))
+        ):
             parsed.append({"name": s, "quantity": 1.0, "unit": "份", "storage_zone": zone})
             continue
 
-        # 只要有一个分句超出确定性模式，交由 AI 语义解析保证准确率
         return None
 
     return parsed if parsed else None
 
 
 class KitchenService:
-    """智能厨房核心服务：食材库存管理、两阶段混合一周排菜、双级备货提醒、对话换菜与定稿编排。"""
+    """智能厨房核心服务：食材库存管理、草稿/发布双版本隔离排菜、双级备货提醒、对话换菜与定稿编排。"""
 
     def __init__(
         self,
@@ -311,9 +383,56 @@ class KitchenService:
     def hid(self) -> str:
         return self.identity.household_id
 
+    @staticmethod
+    def week_key_for_monday(monday: date) -> str:
+        iso_year, iso_week, _ = monday.isocalendar()
+        return f"{iso_year}-W{iso_week:02d}"
+
+    def make_plan_uid(self, week_key: str, status: str) -> str:
+        """多家庭与草稿/发布双版本物理隔离主键，如 'home_default:2026-W51:draft' vs 'home_default:2026-W51:pub'。"""
+        suffix = "pub" if status == "published" else "draft"
+        return f"{self.hid}:{week_key}:{suffix}"
+
     # ───────────────────────── 1. 冰箱食材库存管理 ─────────────────────────
 
     def upsert_inventory_items(self, items: Sequence[Dict[str, Any]], replace_all: bool = False) -> List[Dict[str, Any]]:
+        """
+        先在内存中完成整批食材同义词归一化与同基准量纲聚合，再写入数据库；
+        库存发生任何变更后，自动在同一事务内刷新本家庭所有待定稿草稿（draft）的差额采购单。
+        """
+        aggregated: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for it in items:
+            raw_name = str(it.get("name") or "").strip()
+            if not raw_name:
+                continue
+            qty_raw = float(it.get("quantity") or 0.0)
+            if not math.isfinite(qty_raw) or qty_raw <= 0:
+                continue
+            std_name = normalize_ingredient_name(raw_name)
+            if not std_name:
+                continue
+            cat, _, tier, def_zone, _ = classify_ingredient(std_name)
+            unit_raw = str(it.get("unit") or "份").strip() or "份"
+            base_val, base_unit = to_base_amount(std_name, qty_raw, unit_raw)
+            zone = str(it.get("storage_zone") or def_zone).strip() or def_zone
+
+            agg_key = (std_name, base_unit)
+            if agg_key in aggregated:
+                aggregated[agg_key]["quantity"] = round(aggregated[agg_key]["quantity"] + base_val, 2)
+            else:
+                aggregated[agg_key] = {
+                    "std_name": std_name,
+                    "raw_name": raw_name,
+                    "category": cat,
+                    "quantity": round(base_val, 2),
+                    "unit": base_unit,
+                    "tier": tier,
+                    "zone": zone,
+                }
+
+        if not aggregated:
+            return []
+
         now = self.db.now_iso()
         saved: List[Dict[str, Any]] = []
         with self.db.tx() as conn:
@@ -322,50 +441,57 @@ class KitchenService:
                     "DELETE FROM ingredients_inventory WHERE household_id = ? AND status = 'in_stock'",
                     (self.hid,),
                 )
-            for it in items:
-                raw_name = str(it.get("name") or "").strip()
-                if not raw_name:
-                    continue
-                std_name = normalize_ingredient_name(raw_name)
-                cat, _, tier, def_zone, _ = classify_ingredient(std_name)
-                qty = float(it.get("quantity") or 1.0)
-                unit = str(it.get("unit") or "份").strip() or "份"
-                zone = str(it.get("storage_zone") or def_zone).strip() or def_zone
-
+            for (std_name, base_unit), entry in aggregated.items():
                 existing = conn.execute(
-                    """SELECT id, quantity, unit FROM ingredients_inventory
-                       WHERE household_id = ? AND std_name = ? AND status = 'in_stock'""",
-                    (self.hid, std_name),
+                    """SELECT id, quantity FROM ingredients_inventory
+                       WHERE household_id = ? AND std_name = ? AND unit = ? AND status = 'in_stock'""",
+                    (self.hid, std_name, base_unit),
                 ).fetchone()
-                if existing and not replace_all:
-                    if existing["unit"] == unit:
-                        new_qty = round(float(existing["quantity"]) + qty, 2)
-                        new_unit = unit
-                    else:
-                        g1, u1 = to_grams(std_name, float(existing["quantity"]), existing["unit"])
-                        g2, u2 = to_grams(std_name, qty, unit)
-                        if u1 == u2:
-                            new_qty, new_unit = round(g1 + g2, 1), u1
-                        else:
-                            new_qty, new_unit = qty, unit
+                if existing:
+                    new_qty = round(float(existing["quantity"]) + entry["quantity"], 2)
                     conn.execute(
                         """UPDATE ingredients_inventory
-                           SET raw_name = ?, quantity = ?, unit = ?, category = ?, freshness_tier = ?,
+                           SET raw_name = ?, quantity = ?, category = ?, freshness_tier = ?,
                                storage_zone = ?, updated_at = ?
                            WHERE id = ?""",
-                        (raw_name, new_qty, new_unit, cat, tier, zone, now, existing["id"]),
+                        (entry["raw_name"], new_qty, entry["category"], entry["tier"], entry["zone"], now, existing["id"]),
                     )
-                    saved.append({"std_name": std_name, "quantity": new_qty, "unit": new_unit, "tier": tier})
+                    saved.append({"std_name": std_name, "quantity": new_qty, "unit": base_unit, "tier": entry["tier"]})
                 else:
                     conn.execute(
-                        """INSERT OR REPLACE INTO ingredients_inventory(
+                        """INSERT INTO ingredients_inventory(
                            household_id, std_name, raw_name, category, quantity, unit,
                            freshness_tier, storage_zone, status, updated_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_stock', ?)""",
-                        (self.hid, std_name, raw_name, cat, qty, unit, tier, zone, now),
+                        (
+                            self.hid,
+                            std_name,
+                            entry["raw_name"],
+                            entry["category"],
+                            entry["quantity"],
+                            base_unit,
+                            entry["tier"],
+                            entry["zone"],
+                            now,
+                        ),
                     )
-                    saved.append({"std_name": std_name, "quantity": qty, "unit": unit, "tier": tier})
+                    saved.append({"std_name": std_name, "quantity": entry["quantity"], "unit": base_unit, "tier": entry["tier"]})
+
+            self._bump_inventory_and_refresh_drafts(conn)
         return saved
+
+    def _bump_inventory_and_refresh_drafts(self, conn: Any) -> None:
+        """递增家庭库存版本，并自动重算本家庭所有草稿菜单的差额采购清单。"""
+        conn.execute(
+            "UPDATE households SET inventory_ver = inventory_ver + 1, updated_at = ? WHERE id = ?",
+            (self.db.now_iso(), self.hid),
+        )
+        drafts = conn.execute(
+            "SELECT id FROM meal_plans WHERE household_id = ? AND status = 'draft'",
+            (self.hid,),
+        ).fetchall()
+        for dr in drafts:
+            self._recompute_shopping_list(conn, dr["id"])
 
     async def ingest_inventory(
         self,
@@ -373,7 +499,6 @@ class KitchenService:
         image_paths: Optional[List[Path]] = None,
         replace_all: bool = False,
     ) -> str:
-        """多模态录入库存食材：优先走 Tier 0 快速解析，复杂自然语言或冰箱/小票照片自动走自适应 AI 路由。"""
         items: Optional[List[Dict[str, Any]]] = None
         used_provider = "fast_rule"
 
@@ -391,7 +516,7 @@ class KitchenService:
             )
             sys_prompt = (
                 "你是家庭厨房食材盘点助手。请从用户的语音转写文本、冰箱照片或买菜订单截图中提取所有食材，"
-                "标准化名称（如西红柿、土豆、牛腩、菠菜），给出合理估算数量与常用中文单位（克、个、把、盒、条），"
+                "标准化名称（如西红柿、土豆、牛腩、菠菜、鸡蛋、牛奶），给出大于 0 的数量与常用单位（克、毫升、个、把、盒、条），"
                 "判断存放位置（冷藏/冷冻/常温），并输出 0~1 的 confidence。"
             )
             u_prompt = text.strip() or "请识别图片中的所有食材及估算分量。"
@@ -399,27 +524,141 @@ class KitchenService:
             items = res.data.get("items") or []
             used_provider = res.provider_id
 
-        if not items:
-            return "未识别到具体食材，请重试（例如：`食材：牛腩500克，西红柿4个，菠菜1把` 或拍冰箱照片）。"
-
         saved = self.upsert_inventory_items(items, replace_all=replace_all)
+        if not saved:
+            return "未识别到有效食材，请重试（例如：`食材：牛腩500克，西红柿4个，菠菜一把` 或拍冰箱照片）。"
+
         mode_str = "已重置并录入" if replace_all else "已补充入库"
         via = "" if used_provider == "fast_rule" else f"（由 {used_provider} 识别）"
-        return f"✓ {mode_str} {len(saved)} 种食材{via}！\n\n" + self.format_inventory_summary()
+        return f"✓ {mode_str} {len(saved)} 种标准食材{via}！\n\n" + self.format_inventory_summary()
 
-    def clear_inventory(self, target_name: str = "") -> str:
+    def clear_inventory(self, arg: str = "") -> str:
+        """安全清空或移除单项库存：无参数时不直接删全库，必须显式带 '确认' 防止手误。"""
+        s = (arg or "").strip()
+        if not s:
+            return "⚠️ 为防止误删全部库存：\n· 移除单个食材请发：`/清库存 菠菜`\n· 确认清空全部冰箱库存请发：`/清库存 确认`"
         with self.db.tx() as conn:
-            if target_name.strip():
-                std = normalize_ingredient_name(target_name)
-                cur = conn.execute(
-                    "DELETE FROM ingredients_inventory WHERE household_id = ? AND std_name = ?",
-                    (self.hid, std),
+            if s.lower() in ("确认", "全部", "confirm", "all"):
+                conn.execute("DELETE FROM ingredients_inventory WHERE household_id = ?", (self.hid,))
+                self._bump_inventory_and_refresh_drafts(conn)
+                return "✓ 已清空当前冰箱全部食材库存（待定稿采购单已同步更新）。"
+            std = normalize_ingredient_name(s)
+            cur = conn.execute(
+                "DELETE FROM ingredients_inventory WHERE household_id = ? AND std_name = ?",
+                (self.hid, std),
+            )
+            if cur.rowcount:
+                self._bump_inventory_and_refresh_drafts(conn)
+                return f"✓ 已从库存移除：{std}（待定稿采购单已同步更新）"
+            return f"库存中没有找到：{std}"
+
+    def deduct_inventory(self, expr: str = "", ref_date: Optional[date] = None) -> str:
+        """
+        库存减量与按已发布餐次幂等核销（分离于 /清库存）：
+        - `/扣库存 今日`（或无参数默认核销今日已做餐次）：按当天已发布菜单的配料用量自动扣减库存，同一餐次不会重复扣减；
+        - `/扣库存 牛腩 250克` 或 `/扣库存 鸡蛋2个`：按精确用量扣减并保留剩余量。
+        """
+        s = (expr or "").strip()
+        if not s or s in ("今日", "今天", "today"):
+            return self.deduct_published_meals_for_date(ref_date or date.today())
+
+        parsed = try_fast_parse_inventory_text(s)
+        if not parsed:
+            return "用法：\n· `/扣库存 今日`（按今天已发布菜单自动核销配料，防重复扣减）\n· `/扣库存 牛腩250克，鸡蛋2个`（按指定用量扣减）"
+
+        changes: List[str] = []
+        with self.db.tx() as conn:
+            for it in parsed:
+                std = normalize_ingredient_name(it["name"])
+                sub_val, sub_unit = to_base_amount(std, float(it["quantity"]), str(it["unit"]))
+                row = conn.execute(
+                    """SELECT id, quantity FROM ingredients_inventory
+                       WHERE household_id = ? AND std_name = ? AND unit = ? AND status = 'in_stock'""",
+                    (self.hid, std, sub_unit),
+                ).fetchone()
+                if not row:
+                    changes.append(f"{std}（不在库，跳过）")
+                    continue
+                rem = round(float(row["quantity"]) - sub_val, 2)
+                if rem <= 1e-6:
+                    conn.execute("DELETE FROM ingredients_inventory WHERE id = ?", (row["id"],))
+                    changes.append(f"{std}（已用完移除）")
+                else:
+                    conn.execute(
+                        "UPDATE ingredients_inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                        (rem, self.db.now_iso(), row["id"]),
+                    )
+                    changes.append(f"{std}（剩余 {self._human_stock_str(std, rem, sub_unit)}）")
+            self._bump_inventory_and_refresh_drafts(conn)
+        return "✓ 已核销扣减库存：\n· " + "\n· ".join(changes)
+
+    def deduct_published_meals_for_date(self, target_date: date) -> str:
+        d_str = target_date.isoformat()
+        bundle = self.get_published_bundle_for_date(target_date)
+        if not bundle:
+            return f"日期 {d_str} 没有已定稿发布的菜单，无法自动核销。"
+        day_items = [it for it in bundle["items"] if it["meal_date"] == d_str]
+        if not day_items:
+            return f"日期 {d_str} 未安排在家用餐，无需核销库存。"
+
+        now_iso = self.db.now_iso()
+        deducted_meals: List[str] = []
+        skipped_meals: List[str] = []
+        with self.db.tx() as conn:
+            for it in day_items:
+                mt = it["meal_type"]
+                done = conn.execute(
+                    """SELECT 1 FROM inventory_deductions
+                       WHERE household_id = ? AND meal_date = ? AND meal_type = ?""",
+                    (self.hid, d_str, mt),
+                ).fetchone()
+                if done:
+                    skipped_meals.append(it["meal_cn"])
+                    continue
+                for d in it["dishes"]:
+                    for ing in d.get("ingredients") or []:
+                        std = normalize_ingredient_name(str(ing.get("name") or ""))
+                        if not std:
+                            continue
+                        sub_val, sub_unit = to_base_amount(std, float(ing.get("quantity") or 0), str(ing.get("unit") or "克"))
+                        row = conn.execute(
+                            """SELECT id, quantity FROM ingredients_inventory
+                               WHERE household_id = ? AND std_name = ? AND unit = ? AND status = 'in_stock'""",
+                            (self.hid, std, sub_unit),
+                        ).fetchone()
+                        if row:
+                            rem = round(float(row["quantity"]) - sub_val, 2)
+                            if rem <= 1e-6:
+                                conn.execute("DELETE FROM ingredients_inventory WHERE id = ?", (row["id"],))
+                            else:
+                                conn.execute(
+                                    "UPDATE ingredients_inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                                    (rem, now_iso, row["id"]),
+                                )
+                conn.execute(
+                    """INSERT INTO inventory_deductions(household_id, meal_date, meal_type, plan_id, deducted_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (self.hid, d_str, mt, bundle["id"], now_iso),
                 )
-                if cur.rowcount:
-                    return f"✓ 已从库存移除：{std}"
-                return f"库存中没有找到：{std}"
-            conn.execute("DELETE FROM ingredients_inventory WHERE household_id = ?", (self.hid,))
-        return "✓ 已清空当前冰箱食材库存。"
+                deducted_meals.append(it["meal_cn"])
+            if deducted_meals:
+                self._bump_inventory_and_refresh_drafts(conn)
+
+        if not deducted_meals and skipped_meals:
+            return f"ℹ️ {d_str} 的 {'、'.join(skipped_meals)} 此前已核销过，未重复扣减。"
+        msg = f"✓ 已按 {d_str} 定稿菜谱自动核销：{'、'.join(deducted_meals)}"
+        if skipped_meals:
+            msg += f"（已跳过重复核销：{'、'.join(skipped_meals)}）"
+        return msg
+
+    @staticmethod
+    def _human_stock_str(std_name: str, qty: float, unit: str) -> str:
+        if std_name == "鸡蛋" and unit == "克":
+            approx_n = round(qty / 55.0, 1)
+            n_str = int(approx_n) if float(approx_n).is_integer() else approx_n
+            return f"{n_str}个({int(round(qty))}克)"
+        q = int(qty) if float(qty).is_integer() else round(qty, 1)
+        return f"{q}{unit}"
 
     def list_inventory(self) -> List[Dict[str, Any]]:
         with self.db.read() as conn:
@@ -431,10 +670,14 @@ class KitchenService:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def evaluate_stock_sufficiency(self, inv: Sequence[Dict[str, Any]]) -> Tuple[bool, str]:
+    def evaluate_stock_sufficiency(
+        self,
+        inv: Sequence[Dict[str, Any]],
+        upcoming_slots: Optional[Sequence[ResolvedMealSlot]] = None,
+    ) -> Tuple[bool, str]:
         """
-        确定性库存充足度评估（回应愿望 1 的“材料过少提醒备货”）：
-        返回 (low_stock_alert, reason_text)。
+        基于实际可用克重与未来 3 天排班用餐人次数综合评估库存充足度：
+        防止 '5 种食材各 1 克' 被误判为充足，也允许 '3 种大分量肉菜（足够吃 3 天）' 通过评估。
         """
         main_items = [x for x in inv if x["std_name"] not in STAPLE_SEASONINGS]
         if not main_items:
@@ -442,20 +685,47 @@ class KitchenService:
                 True,
                 "当前冰箱库存为空（0 种主食材），已为您按家庭营养标准生成整周菜单，请对照备货单全量采购。",
             )
-        proteins = [x for x in main_items if x["category"] in ("肉禽水产", "蛋奶豆制")]
-        veggies = [x for x in main_items if x["category"] in ("绿叶蔬菜", "瓜茄菌菇", "根茎耐储")]
-        missing_parts = []
-        if not proteins:
-            missing_parts.append("缺少肉禽鱼蛋奶优质蛋白")
-        if not veggies:
-            missing_parts.append("缺少蔬菜菌菇")
-        if len(main_items) < 5 or missing_parts:
-            est_days = max(1, len(main_items) // 2)
-            why = f"（{'、'.join(missing_parts)}）" if missing_parts else ""
+
+        # 计算未来 3 天正餐总用餐人次（默认按每天午晚餐共约 6 人次估算 = 18 人次）
+        if upcoming_slots:
+            first_3_dates = sorted({s.meal_date for s in upcoming_slots if s.enabled})[:3]
+            headcount_3d = sum(
+                len(s.diners)
+                for s in upcoming_slots
+                if s.enabled and s.meal_date in first_3_dates and s.meal_type in ("lunch", "dinner")
+            )
+        else:
+            headcount_3d = 15
+        headcount_3d = max(6, headcount_3d)
+
+        # 每正餐人次约需 75g 蛋白类 + 110g 蔬菜类
+        min_protein_g = headcount_3d * 75.0
+        min_veggie_g = headcount_3d * 110.0
+
+        protein_g = sum(
+            float(x["quantity"]) for x in main_items
+            if x["category"] in ("肉禽水产", "蛋奶豆制") and x["unit"] == "克"
+        )
+        veggie_g = sum(
+            float(x["quantity"]) for x in main_items
+            if x["category"] in ("绿叶蔬菜", "瓜茄菌菇", "根茎耐储") and x["unit"] == "克"
+        )
+
+        missing_parts: List[str] = []
+        if protein_g < min_protein_g * 0.6:
+            missing_parts.append(f"肉禽鱼蛋豆蛋白偏少（现有约 {int(protein_g)}克）")
+        if veggie_g < min_veggie_g * 0.6:
+            missing_parts.append(f"蔬菜菌菇偏少（现有约 {int(veggie_g)}克）")
+
+        total_g = protein_g + veggie_g
+        min_total_g = min_protein_g + min_veggie_g
+        if total_g < min_total_g * 0.75 or missing_parts:
+            cov_days = max(0.5, round(3.0 * (total_g / max(1.0, min_total_g)), 1))
+            why = f"（{'；'.join(missing_parts)}）" if missing_parts else ""
             return (
                 True,
-                f"现有食材偏少（仅 {len(main_items)} 种主料，预计仅够排约 {est_days} 天正餐{why}），"
-                "已优先将现有食材排在周初，并自动补齐整周菜单与缺口备货清单！",
+                f"现有食材分量不足支撑 3 天家庭正餐（预计仅够约 {cov_days} 天{why}），"
+                "已优先将现有鲜菜排在周初，并自动补齐整周菜单与缺口备货清单！",
             )
         return False, ""
 
@@ -465,7 +735,7 @@ class KitchenService:
             return (
                 "🧊 当前冰箱库存为空。\n"
                 "录入方式：\n"
-                "1. 直接发：`食材：牛腩500克，西红柿4个，菠菜1把，冷冻虾仁1盒`\n"
+                "1. 直接发：`食材：牛腩500克，西红柿4个，菠菜一把，冷冻虾仁1盒`\n"
                 "2. 发 `/录入食材` 后直接发一段语音或拍冰箱/买菜截图"
             )
         tier_labels = {
@@ -475,11 +745,9 @@ class KitchenService:
         }
         grouped: Dict[int, List[str]] = {1: [], 2: [], 3: []}
         for r in inv:
-            q = int(r["quantity"]) if float(r["quantity"]).is_integer() else r["quantity"]
-            grouped.setdefault(int(r["freshness_tier"]), []).append(
-                f"{r['std_name']} {q}{r['unit']}({r['storage_zone']})"
-            )
-        lines = [f"🧊 当前在库食材（共 {len(inv)} 种）："]
+            q_str = self._human_stock_str(r["std_name"], float(r["quantity"]), r["unit"])
+            grouped.setdefault(int(r["freshness_tier"]), []).append(f"{r['std_name']} {q_str}({r['storage_zone']})")
+        lines = [f"🧊 当前在库食材（共 {len(inv)} 项）："]
         for t in (1, 2, 3):
             if grouped.get(t):
                 lines.append(f"{tier_labels[t]}：\n  " + "、".join(grouped[t]))
@@ -491,17 +759,23 @@ class KitchenService:
     # ───────────────────────── 2. 两阶段混合一周菜单引擎 ─────────────────────────
 
     @staticmethod
-    def target_monday(ref_date: Optional[date] = None) -> date:
-        """若在周五~周日触发生成，默认排下周一开启的一周；周一~周四触发则排当周（从当周周一开始）。"""
+    def target_monday(ref_date: Optional[date] = None, week_hint: str = "") -> date:
+        """
+        统一目标周解析：
+        - 显式指定 '本周' / '这周' -> 当周周一
+        - 显式指定 '下周' / '次周' -> 下周周一
+        - 未指定时：周五~周日默认规划下周，周一~周四默认规划本周
+        """
         d = ref_date or date.today()
-        if d.weekday() >= 4:  # 周五/周六/周日默认规划下周
-            return d + timedelta(days=(7 - d.weekday()))
-        return d - timedelta(days=d.weekday())
-
-    @staticmethod
-    def plan_id_for_monday(monday: date) -> str:
-        iso_year, iso_week, _ = monday.isocalendar()
-        return f"{iso_year}-W{iso_week:02d}"
+        cur_mon = d - timedelta(days=d.weekday())
+        hint = (week_hint or "").strip()
+        if any(k in hint for k in ("本周", "这周")):
+            return cur_mon
+        if any(k in hint for k in ("下周", "次周")):
+            return cur_mon + timedelta(days=7)
+        if d.weekday() >= 4:
+            return cur_mon + timedelta(days=7)
+        return cur_mon
 
     def _read_favorite_recipes_hint(self) -> str:
         fav_file = self.vault_root / "10-家庭共享/厨房与菜单/家常菜谱偏好库.md"
@@ -516,7 +790,12 @@ class KitchenService:
 
     @staticmethod
     def _build_menu_domain_validator(active_slots: Sequence[ResolvedMealSlot]):
-        """构建领域业务不变量门禁：检查餐次完整性、儿童免辣/分盛保护与成员过敏源红线。"""
+        """
+        逐道菜合并 (菜名 + 结构化配料名称 + 步骤) 校验成员过敏原与儿童免辣硬约束：
+        - 绝不漏检配料表中的花生、海鲜、辣椒；
+        - 区分每道菜独立的辣味与分盛保护，防止一道菜写了 '盛出' 误放行同餐另一道纯辣菜；
+        - 精准词表不误伤《水煮蛋》《水煮虾》。
+        """
         slot_lookup = {(s.meal_date, s.meal_type): s for s in active_slots}
 
         def _validate(data: Dict[str, Any]) -> Optional[str]:
@@ -534,25 +813,45 @@ class KitchenService:
                 got_keys.add(key)
 
                 slot = slot_lookup[key]
-                tip = str(m.get("elder_kid_tip") or "")
-                dish_blob = " ".join(
-                    str(d.get("name") or "") + " " + " ".join(str(s) for s in (d.get("steps") or []))
-                    for d in dishes
-                )
-                # 1. 过敏源绝对红线
-                for diner in slot.diners:
-                    for allergy in diner.allergies:
-                        if allergy and allergy in dish_blob:
-                            return f"{md} {slot.meal_cn} 包含成员 {diner.display_name} 的过敏食材：{allergy}"
+                meal_tip = str(m.get("elder_kid_tip") or "")
 
-                # 2. 幼儿免辣与同源分盛硬约束
-                if slot.has_child:
-                    if any(sp in dish_blob for sp in SPICY_KEYWORDS):
-                        if not any(sk in tip or sk in dish_blob for sk in SAFE_SPLIT_KEYWORDS):
-                            return (
-                                f"{md} {slot.meal_cn} 有儿童用餐但出现了辛辣菜式，且未在 elder_kid_tip 中提供"
-                                "『先盛出儿童清淡份再加辣』的同源分盛措施"
-                            )
+                non_spicy_dishes_count = 0
+                unprotected_spicy_dishes: List[str] = []
+
+                for d in dishes:
+                    d_name = str(d.get("name") or "")
+                    d_steps = " ".join(str(s) for s in (d.get("steps") or []))
+                    ing_names = [
+                        normalize_ingredient_name(str(i.get("name") or "")) + " " + str(i.get("name") or "")
+                        for i in (d.get("ingredients") or [])
+                    ]
+                    per_dish_blob = f"{d_name} {' '.join(ing_names)} {d_steps}"
+
+                    # 1. 逐道菜 + 配料表检查全部出席成员过敏原
+                    for diner in slot.diners:
+                        for allergy in diner.allergies:
+                            alg = allergy.strip()
+                            if alg and alg in per_dish_blob:
+                                return f"{md} {slot.meal_cn} 的《{d_name}》配料或做法包含 {diner.display_name} 的过敏原：{alg}"
+
+                    # 2. 逐道菜辣味检测
+                    is_dish_spicy = any(sp in per_dish_blob for sp in SPICY_KEYWORDS)
+                    if not is_dish_spicy:
+                        non_spicy_dishes_count += 1
+                    else:
+                        dish_has_split = any(sk in d_steps for sk in SAFE_SPLIT_KEYWORDS)
+                        meal_tip_mentions_this = (
+                            any(sk in meal_tip for sk in SAFE_SPLIT_KEYWORDS)
+                            and (len(dishes) == 1 or d_name in meal_tip or "先盛" in meal_tip or "分盛" in meal_tip)
+                        )
+                        if not (dish_has_split or meal_tip_mentions_this):
+                            unprotected_spicy_dishes.append(d_name)
+
+                if slot.has_child and unprotected_spicy_dishes:
+                    return (
+                        f"{md} {slot.meal_cn} 有儿童用餐，菜品《{'、'.join(unprotected_spicy_dishes)}》含辣椒/辛辣配料，"
+                        "且未提供明确的『先盛出儿童清淡份再加辣』或免辣措施"
+                    )
 
             missing = set(slot_lookup.keys()) - got_keys
             if missing:
@@ -562,27 +861,36 @@ class KitchenService:
 
         return _validate
 
-    def _recompute_shopping_list(self, conn: Any, plan_id: str) -> List[Dict[str, Any]]:
+    def _recompute_shopping_list(self, conn: Any, plan_uid: str) -> List[Dict[str, Any]]:
         """
         阶段 3（Python 确定性算术）：
-        汇总整周菜单所需全部标准化食材总量，精确减去当前 SQLite 库存，按超市分区与保鲜时机输出差额采购单。
+        - 按用餐日期时间顺序依次分配抵扣现有库存；
+        - 持久化精确未舍入的需求、库存抵扣与净缺口（克重），同时生成向上取整的友好采购规格；
+        - 按『库存耗尽后首次产生净缺口的实际星期』决定易腐鲜菜是周日买还是周三补鲜菜！
         """
         item_rows = conn.execute(
-            "SELECT meal_date, weekday_key, dishes_json FROM meal_plan_items WHERE plan_id = ? ORDER BY meal_date ASC",
-            (plan_id,),
+            "SELECT meal_date, weekday_key, dishes_json FROM meal_plan_items WHERE plan_id = ? ORDER BY meal_date ASC, id ASC",
+            (plan_uid,),
         ).fetchall()
         inv_rows = conn.execute(
             "SELECT * FROM ingredients_inventory WHERE household_id = ? AND status = 'in_stock'",
             (self.hid,),
         ).fetchall()
-        stock_map: Dict[str, Tuple[float, str]] = {}
-        for r in inv_rows:
-            val, bu = to_grams(r["std_name"], float(r["quantity"]), r["unit"])
-            old_v, _ = stock_map.get(r["std_name"], (0.0, bu))
-            stock_map[r["std_name"]] = (old_v + val, bu)
 
-        # 聚合需求：(total_base_val, base_unit, earliest_weekday_idx)
-        needed_map: Dict[str, Tuple[float, str, int]] = {}
+        remaining_stock: Dict[Tuple[str, str], float] = {}
+        total_initial_stock: Dict[Tuple[str, str], float] = {}
+        for r in inv_rows:
+            val, bu = to_base_amount(r["std_name"], float(r["quantity"]), r["unit"])
+            k = (r["std_name"], bu)
+            remaining_stock[k] = remaining_stock.get(k, 0.0) + val
+            total_initial_stock[k] = total_initial_stock.get(k, 0.0) + val
+
+        # 按天顺序累计需求并模拟扣减库存，记录首次出现净缺口的星期索引与周初/周后半段缺口拆分
+        agg_needed: Dict[Tuple[str, str], float] = {}
+        first_shortage_wk: Dict[Tuple[str, str], int] = {}
+        early_shortage: Dict[Tuple[str, str], float] = {}  # 周一~周三缺口
+        late_shortage: Dict[Tuple[str, str], float] = {}   # 周四~周日缺口
+
         for r in item_rows:
             wk_idx = WEEKDAYS.index(r["weekday_key"]) if r["weekday_key"] in WEEKDAYS else 0
             dishes = json.loads(r["dishes_json"] or "[]")
@@ -593,37 +901,49 @@ class KitchenService:
                         continue
                     qty = float(ing.get("quantity") or 1.0)
                     unit = str(ing.get("unit") or "份")
-                    val, bu = to_grams(std, qty, unit)
-                    if std in needed_map:
-                        prev_val, prev_u, prev_idx = needed_map[std]
-                        needed_map[std] = (prev_val + val, prev_u, min(prev_idx, wk_idx))
-                    else:
-                        needed_map[std] = (val, bu, wk_idx)
+                    val, bu = to_base_amount(std, qty, unit)
+                    k = (std, bu)
+                    agg_needed[k] = agg_needed.get(k, 0.0) + val
 
-        conn.execute("DELETE FROM shopping_list_items WHERE plan_id = ?", (plan_id,))
+                    avail = remaining_stock.get(k, 0.0)
+                    if avail >= val:
+                        remaining_stock[k] = avail - val
+                    else:
+                        deficit = val - avail
+                        remaining_stock[k] = 0.0
+                        if k not in first_shortage_wk:
+                            first_shortage_wk[k] = wk_idx
+                        if wk_idx <= 2:
+                            early_shortage[k] = early_shortage.get(k, 0.0) + deficit
+                        else:
+                            late_shortage[k] = late_shortage.get(k, 0.0) + deficit
+
+        conn.execute("DELETE FROM shopping_list_items WHERE plan_id = ?", (plan_uid,))
         shopping_rows: List[Dict[str, Any]] = []
 
-        for std, (need_val, base_u, earliest_idx) in sorted(needed_map.items()):
+        for (std, base_u), need_val in sorted(agg_needed.items()):
             is_staple = 1 if std in STAPLE_SEASONINGS else 0
             _, aisle, tier, _, _ = classify_ingredient(std)
-            stock_val, stock_u = stock_map.get(std, (0.0, base_u))
-            if stock_u != base_u:
-                stock_val = 0.0
+            init_stock = total_initial_stock.get((std, base_u), 0.0)
+            exact_diff = max(0.0, round(need_val - init_stock, 2))
 
-            diff_val = max(0.0, need_val - stock_val)
-            if not is_staple and diff_val <= 1e-6:
-                # 库存完全充足，无需购买
+            if not is_staple and exact_diff <= 1e-6:
                 continue
-            if is_staple and stock_val > 0:
+            if is_staple and init_stock > 0:
                 continue
 
-            disp_need, disp_unit = format_human_qty(std, need_val, base_u)
-            disp_stock = round(stock_val, 0) if stock_val > 0 else 0.0
-            disp_buy, _ = format_human_qty(std, diff_val if diff_val > 0 else need_val, base_u)
+            disp_buy, disp_unit = format_purchase_suggestion(std, exact_diff if exact_diff > 0 else need_val, base_u)
+            shortage_wk = first_shortage_wk.get((std, base_u), 0)
+            e_short = early_shortage.get((std, base_u), 0.0)
+            l_short = late_shortage.get((std, base_u), 0.0)
 
             if is_staple:
                 timing = "🧂 开火前核对常备调料"
-            elif tier == 1 and earliest_idx >= 3:
+            elif tier == 1 and e_short > 1e-6 and l_short > 1e-6:
+                e_disp, e_u = format_purchase_suggestion(std, e_short, base_u)
+                l_disp, _ = format_purchase_suggestion(std, l_short, base_u)
+                timing = f"📅 分两批买：周日买{int(e_disp)}{e_u} + 周三补鲜{int(l_disp)}{e_u}"
+            elif tier == 1 and shortage_wk >= 3:
                 timing = "📅 建议周三补买鲜菜/鲜鱼（防放坏）"
             else:
                 timing = "🛒 建议周日集中采购"
@@ -631,26 +951,30 @@ class KitchenService:
             entry = {
                 "std_name": std,
                 "aisle_category": aisle,
-                "needed_qty": disp_need,
-                "in_stock_qty": disp_stock,
-                "to_buy_qty": 0.0 if is_staple else disp_buy,
-                "unit": disp_unit,
+                "needed_qty": round(need_val, 2),
+                "in_stock_qty": round(min(init_stock, need_val), 2),
+                "to_buy_qty": 0.0 if is_staple else exact_diff,
+                "display_buy_qty": 0.0 if is_staple else disp_buy,
+                "unit": base_u,
+                "display_unit": disp_unit,
                 "buy_timing": timing,
                 "is_staple_check": is_staple,
             }
             conn.execute(
                 """INSERT INTO shopping_list_items(
                    plan_id, std_name, aisle_category, needed_qty, in_stock_qty,
-                   to_buy_qty, unit, buy_timing, is_staple_check, is_bought)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                   to_buy_qty, display_buy_qty, unit, display_unit, buy_timing, is_staple_check, is_bought)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
                 (
-                    plan_id,
+                    plan_uid,
                     entry["std_name"],
                     entry["aisle_category"],
                     entry["needed_qty"],
                     entry["in_stock_qty"],
                     entry["to_buy_qty"],
+                    entry["display_buy_qty"],
                     entry["unit"],
+                    entry["display_unit"],
                     entry["buy_timing"],
                     entry["is_staple_check"],
                 ),
@@ -664,10 +988,15 @@ class KitchenService:
         extra_note: str = "",
         ref_monday: Optional[date] = None,
     ) -> str:
-        """执行完整两阶段混合排菜算法，生成一周菜单草案与双级备货提醒。"""
-        monday = ref_monday or self.target_monday()
+        """
+        生成一周菜单草稿（写入独立的 `:draft` 记录，绝不覆盖或破坏线上正在服务的 `:pub` 已发布版本）。
+        """
+        monday = ref_monday or self.target_monday(week_hint=extra_note)
         monday = monday - timedelta(days=monday.weekday())
-        plan_id = self.plan_id_for_monday(monday)
+        sunday = monday + timedelta(days=6)
+        week_key = self.week_key_for_monday(monday)
+        draft_uid = self.make_plan_uid(week_key, "draft")
+        pub_uid = self.make_plan_uid(week_key, "published")
 
         all_slots = self.identity.resolve_week_schedule(monday)
         active_slots = [s for s in all_slots if s.enabled]
@@ -675,12 +1004,11 @@ class KitchenService:
             return "当前一周排班中所有餐次均被设为“不做”，请先用 `/排班` 开启需要做饭的餐次。"
 
         inv = self.list_inventory()
-        low_alert, low_reason = self.evaluate_stock_sufficiency(inv)
+        low_alert, low_reason = self.evaluate_stock_sufficiency(inv, upcoming_slots=active_slots)
         fav_hint = self._read_favorite_recipes_hint()
 
-        # 构造紧凑清晰的排班与保鲜库存上下文喂给高阶规划节点
         inv_lines = [
-            f"- {r['std_name']} {r['quantity']}{r['unit']}（保鲜优先级 Tier{r['freshness_tier']}，{r['storage_zone']}）"
+            f"- {r['std_name']} {self._human_stock_str(r['std_name'], float(r['quantity']), r['unit'])}（保鲜 Tier{r['freshness_tier']}，{r['storage_zone']}）"
             for r in inv
         ] or ["（当前无库存，请按均衡家常营养自由搭配全部餐次）"]
 
@@ -694,7 +1022,7 @@ class KitchenService:
                 if d.dietary_notes:
                     tag += f",{d.dietary_notes}"
                 if d.allergies:
-                    tag += f",禁:{'/'.join(d.allergies)}"
+                    tag += f",严禁过敏原:{'/'.join(d.allergies)}"
                 tag += ")"
                 diet_tags.append(tag)
             slot_lines.append(
@@ -702,14 +1030,14 @@ class KitchenService:
             )
 
         sys_prompt = (
-            "你是资深中国家庭营养师与适老化家常菜主厨。请严格按照给定的【三餐出席排班表】与【冰箱现有食材】生成一周菜单 JSON。\n"
+            "你是资深中国家庭营养师与适老化家常菜主厨。请严格按照给定的【三餐出席排班表】与【冰箱现有食材】生成一周菜单 JSON（附 0~1 的 confidence）。\n"
             "硬性规则：\n"
             "1. 必须覆盖排班表中列出的每一个 (meal_date, meal_type)，一顿都不能漏。\n"
             "2. 保鲜期优先：Tier1（绿叶菜/鲜鱼/豆腐）优先排在周一、周二；Tier2 排周三、周四；Tier3（冻品/根茎）排周五至周日。\n"
             "3. 老人掌勺减负：每道菜 steps 控制在 3 步极简大白话（每步不超过 18 字），不要复杂西餐烘焙。\n"
-            "4. 老幼同源分盛：凡是有儿童(child)出席的餐次，严禁无保护重辣或带细刺鱼类；若大人想吃微辣，必须在 elder_kid_tip 写明"
-            "『先盛出宝宝和老人清淡软烂份，锅底再加辣给大人』；无辣餐次 elder_kid_tip 写软烂度或去刺营养提醒。\n"
-            "5. 每道菜的 ingredients 必须给出明确的中文标准食材名、数值 quantity（数字）与常用单位（克/个）。"
+            "4. 过敏原与老幼同源分盛：严禁使用任何出席成员的过敏原食材！凡有儿童(child)出席的餐次，严禁无保护重辣或带细刺鱼类；"
+            "若大人菜需微辣，必须在该菜 steps 及 elder_kid_tip 写明『先盛出宝宝和老人清淡软烂份，锅底再加辣给大人』。\n"
+            "5. 每道菜的 ingredients 必须给出明确的中文标准食材名、大于 0 的数值 quantity 与常用单位（克/毫升/个）。"
         )
         user_prompt = (
             f"【家庭拿手菜偏好参考】\n{fav_hint}\n\n"
@@ -734,22 +1062,30 @@ class KitchenService:
 
         now_iso = self.db.now_iso()
         with self.db.tx() as conn:
+            pub_row = conn.execute(
+                "SELECT revision FROM meal_plans WHERE id = ?", (pub_uid,)
+            ).fetchone()
+            next_rev = (int(pub_row["revision"]) + 1) if pub_row else 1
+
             conn.execute(
                 """INSERT OR REPLACE INTO meal_plans(
-                   id, household_id, week_start, status, low_stock_alert, low_stock_reason,
-                   plan_json, obsidian_path, video_path, created_at, published_at)
-                   VALUES (?, ?, ?, 'draft', ?, ?, ?, '', '', ?, '')""",
+                   id, household_id, week_key, week_start, week_end, status, revision,
+                   low_stock_alert, low_stock_reason, plan_json, obsidian_path, video_path, created_at, published_at)
+                   VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, '', '', ?, '')""",
                 (
-                    plan_id,
+                    draft_uid,
                     self.hid,
+                    week_key,
                     monday.isoformat(),
+                    sunday.isoformat(),
+                    next_rev,
                     1 if low_alert else 0,
                     low_reason,
                     json.dumps(ai_res.data, ensure_ascii=False),
                     now_iso,
                 ),
             )
-            conn.execute("DELETE FROM meal_plan_items WHERE plan_id = ?", (plan_id,))
+            conn.execute("DELETE FROM meal_plan_items WHERE plan_id = ?", (draft_uid,))
             for s in active_slots:
                 m_obj = meals_by_key[(s.meal_date, s.meal_type)]
                 conn.execute(
@@ -758,7 +1094,7 @@ class KitchenService:
                        dishes_json, elder_kid_tip, audio_path, image_path)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '')""",
                     (
-                        plan_id,
+                        draft_uid,
                         s.meal_date,
                         s.weekday_key,
                         s.meal_type,
@@ -768,95 +1104,223 @@ class KitchenService:
                         str(m_obj.get("elder_kid_tip") or "").strip(),
                     ),
                 )
-            self._recompute_shopping_list(conn, plan_id)
+            self._recompute_shopping_list(conn, draft_uid)
 
-        return self.format_plan_overview(plan_id, provider_note=ai_res.provider_id)
+        return self.format_plan_overview(draft_uid, provider_note=ai_res.provider_id)
 
-    def get_latest_plan(self, prefer_published: bool = False) -> Optional[Dict[str, Any]]:
+    def _hydrate_bundle(self, conn: Any, p_row: Any) -> Dict[str, Any]:
+        pid = p_row["id"]
+        items = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM meal_plan_items WHERE plan_id = ? ORDER BY meal_date ASC, id ASC",
+                (pid,),
+            ).fetchall()
+        ]
+        for it in items:
+            it["diners"] = json.loads(it["diners_json"] or "[]")
+            it["dishes"] = json.loads(it["dishes_json"] or "[]")
+            it["weekday_cn"] = WEEKDAY_CN.get(it["weekday_key"], it["weekday_key"])
+            it["meal_cn"] = MEAL_CN.get(it["meal_type"], it["meal_type"])
+
+        shopping = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT * FROM shopping_list_items
+                   WHERE plan_id = ?
+                   ORDER BY is_staple_check ASC, aisle_category ASC, std_name ASC""",
+                (pid,),
+            ).fetchall()
+        ]
+        plan_dict = dict(p_row)
+        plan_dict["display_id"] = plan_dict.get("week_key") or pid.split(":")[1] if ":" in pid else pid
+        plan_dict["items"] = items
+        plan_dict["shopping"] = shopping
+        return plan_dict
+
+    def get_plan_bundle(self, plan_uid: Optional[str] = None, week_hint: str = "") -> Optional[Dict[str, Any]]:
+        """管理员视角获取当前活跃菜单（优先指定周或最新编辑的草稿 draft，无草稿时查看最新 published）。"""
         with self.db.read() as conn:
-            if prefer_published:
-                row = conn.execute(
-                    """SELECT * FROM meal_plans
-                       WHERE household_id = ? AND status = 'published'
-                       ORDER BY week_start DESC, created_at DESC LIMIT 1""",
-                    (self.hid,),
+            if plan_uid:
+                p_row = conn.execute(
+                    "SELECT * FROM meal_plans WHERE id = ? AND household_id = ?",
+                    (plan_uid, self.hid),
                 ).fetchone()
-                if row:
-                    return dict(row)
-            row = conn.execute(
+                return self._hydrate_bundle(conn, p_row) if p_row else None
+
+            if any(k in week_hint for k in ("本周", "这周", "下周", "次周")):
+                mon = self.target_monday(week_hint=week_hint)
+                wk = self.week_key_for_monday(mon)
+                p_row = conn.execute(
+                    """SELECT * FROM meal_plans
+                       WHERE household_id = ? AND week_key = ?
+                       ORDER BY CASE WHEN status = 'draft' THEN 0 ELSE 1 END LIMIT 1""",
+                    (self.hid, wk),
+                ).fetchone()
+                return self._hydrate_bundle(conn, p_row) if p_row else None
+
+            # 默认优先取最新待定稿草稿，若无待定稿草稿则取当前日期所在已发布周或最新已发布周
+            p_row = conn.execute(
                 """SELECT * FROM meal_plans
-                   WHERE household_id = ?
+                   WHERE household_id = ? AND status = 'draft'
                    ORDER BY created_at DESC LIMIT 1""",
                 (self.hid,),
             ).fetchone()
-        return dict(row) if row else None
+            if p_row:
+                return self._hydrate_bundle(conn, p_row)
 
-    def get_plan_bundle(self, plan_id: Optional[str] = None, prefer_published: bool = False) -> Optional[Dict[str, Any]]:
+        return self.get_published_bundle_for_date(date.today()) or self.get_latest_published_bundle()
+
+    def get_published_bundle_for_date(self, target_date: date) -> Optional[Dict[str, Any]]:
+        """严格按自然日查询已定稿发布（published）的那一周菜单（彻底杜绝未定稿泄漏与周五定稿下周冲掉本周菜单）。"""
+        d_str = target_date.isoformat()
         with self.db.read() as conn:
-            if plan_id:
-                p_row = conn.execute(
-                    "SELECT * FROM meal_plans WHERE id = ? AND household_id = ?",
-                    (plan_id, self.hid),
-                ).fetchone()
+            p_row = conn.execute(
+                """SELECT * FROM meal_plans
+                   WHERE household_id = ? AND status = 'published'
+                     AND week_start <= ? AND week_end >= ?
+                   ORDER BY published_at DESC LIMIT 1""",
+                (self.hid, d_str, d_str),
+            ).fetchone()
+            return self._hydrate_bundle(conn, p_row) if p_row else None
+
+    def get_latest_published_bundle(self) -> Optional[Dict[str, Any]]:
+        """严格只读最新已定稿（published）菜单，绝不回退到 draft。"""
+        with self.db.read() as conn:
+            p_row = conn.execute(
+                """SELECT * FROM meal_plans
+                   WHERE household_id = ? AND status = 'published'
+                   ORDER BY week_start DESC, published_at DESC LIMIT 1""",
+                (self.hid,),
+            ).fetchone()
+            return self._hydrate_bundle(conn, p_row) if p_row else None
+
+    def get_elder_web_bundle(self, ref_date: Optional[date] = None) -> Optional[Dict[str, Any]]:
+        """供适老化网页专用：优先展示今天所属的已发布周菜单；若本周尚未发布但已提前定稿下周，则展示下周已发布菜单；绝不返回草稿。"""
+        d = ref_date or date.today()
+        cur_pub = self.get_published_bundle_for_date(d)
+        if cur_pub:
+            return cur_pub
+        return self.get_latest_published_bundle()
+
+    def _ensure_editable_draft_for_week(self, conn: Any, week_key: str) -> Optional[str]:
+        """
+        确保目标周存在可安全编辑的 `:draft` 副本：
+        - 若已有 `:draft` 直接返回其 ID；
+        - 若仅有 `:pub`（已发布菜单），自动将其完整克隆为 `:draft` 供换菜编辑，线上 `:pub` 与旧视频纹丝不动！
+        """
+        draft_uid = self.make_plan_uid(week_key, "draft")
+        d_row = conn.execute("SELECT id FROM meal_plans WHERE id = ?", (draft_uid,)).fetchone()
+        if d_row:
+            return draft_uid
+
+        pub_uid = self.make_plan_uid(week_key, "published")
+        p_row = conn.execute("SELECT * FROM meal_plans WHERE id = ?", (pub_uid,)).fetchone()
+        if not p_row:
+            return None
+
+        now_iso = self.db.now_iso()
+        conn.execute(
+            """INSERT INTO meal_plans(
+               id, household_id, week_key, week_start, week_end, status, revision,
+               low_stock_alert, low_stock_reason, plan_json, obsidian_path, video_path, created_at, published_at)
+               VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, '', '', ?, '')""",
+            (
+                draft_uid,
+                self.hid,
+                p_row["week_key"],
+                p_row["week_start"],
+                p_row["week_end"],
+                int(p_row["revision"] or 1) + 1,
+                p_row["low_stock_alert"],
+                p_row["low_stock_reason"],
+                p_row["plan_json"],
+                now_iso,
+            ),
+        )
+        items = conn.execute(
+            "SELECT * FROM meal_plan_items WHERE plan_id = ? ORDER BY meal_date ASC, id ASC",
+            (pub_uid,),
+        ).fetchall()
+        for it in items:
+            conn.execute(
+                """INSERT INTO meal_plan_items(
+                   plan_id, meal_date, weekday_key, meal_type, diners_json, spec,
+                   dishes_json, elder_kid_tip, audio_path, image_path)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '')""",
+                (
+                    draft_uid,
+                    it["meal_date"],
+                    it["weekday_key"],
+                    it["meal_type"],
+                    it["diners_json"],
+                    it["spec"],
+                    it["dishes_json"],
+                    it["elder_kid_tip"],
+                ),
+            )
+        self._recompute_shopping_list(conn, draft_uid)
+        return draft_uid
+
+    def sync_draft_with_latest_schedule(self, conn: Any, draft_uid: str) -> List[str]:
+        """将草稿与最新的三层排班快照对齐：移除已被改为“不做”的餐次，同步更新已变更的出席人员与菜式规格。"""
+        p_row = conn.execute("SELECT week_start FROM meal_plans WHERE id = ?", (draft_uid,)).fetchone()
+        if not p_row:
+            return []
+        monday = date.fromisoformat(p_row["week_start"])
+        slots = self.identity.resolve_week_schedule(monday)
+        slot_map = {(s.meal_date, s.meal_type): s for s in slots}
+        missing_enabled_slots: List[str] = []
+
+        existing_rows = conn.execute(
+            "SELECT id, meal_date, meal_type FROM meal_plan_items WHERE plan_id = ?",
+            (draft_uid,),
+        ).fetchall()
+        existing_keys = set()
+        for r in existing_rows:
+            k = (r["meal_date"], r["meal_type"])
+            existing_keys.add(k)
+            s_obj = slot_map.get(k)
+            if not s_obj or not s_obj.enabled:
+                conn.execute("DELETE FROM meal_plan_items WHERE id = ?", (r["id"],))
             else:
-                latest = self.get_latest_plan(prefer_published=prefer_published)
-                p_row = (
-                    conn.execute("SELECT * FROM meal_plans WHERE id = ?", (latest["id"],)).fetchone()
-                    if latest
-                    else None
+                conn.execute(
+                    "UPDATE meal_plan_items SET diners_json = ?, spec = ? WHERE id = ?",
+                    (json.dumps(s_obj.diner_names, ensure_ascii=False), s_obj.spec, r["id"]),
                 )
-            if not p_row:
-                return None
 
-            pid = p_row["id"]
-            items = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM meal_plan_items WHERE plan_id = ? ORDER BY meal_date ASC, id ASC",
-                    (pid,),
-                ).fetchall()
-            ]
-            for it in items:
-                it["diners"] = json.loads(it["diners_json"] or "[]")
-                it["dishes"] = json.loads(it["dishes_json"] or "[]")
-                it["weekday_cn"] = WEEKDAY_CN.get(it["weekday_key"], it["weekday_key"])
-                it["meal_cn"] = MEAL_CN.get(it["meal_type"], it["meal_type"])
+        for s in slots:
+            if s.enabled and (s.meal_date, s.meal_type) not in existing_keys:
+                missing_enabled_slots.append(f"{s.weekday_cn}{s.meal_cn}")
 
-            shopping = [
-                dict(r)
-                for r in conn.execute(
-                    """SELECT * FROM shopping_list_items
-                       WHERE plan_id = ?
-                       ORDER BY is_staple_check ASC, aisle_category ASC, std_name ASC""",
-                    (pid,),
-                ).fetchall()
-            ]
-            plan_dict = dict(p_row)
-            plan_dict["items"] = items
-            plan_dict["shopping"] = shopping
-            return plan_dict
+        self._recompute_shopping_list(conn, draft_uid)
+        return missing_enabled_slots
 
     async def swap_single_meal(self, slot_selector: str, requirement: str) -> str:
-        """对话式局部换菜（如 '/换菜 周三晚餐 换成清蒸鲈鱼和蒜蓉菠菜'），自动重算差额采购清单。"""
-        bundle = self.get_plan_bundle()
-        if not bundle:
-            return "当前还没有菜单草案，请先发送 `/生成菜单`。"
+        """
+        对话式局部换菜：
+        - 若对已发布菜单换菜，自动派生 `:draft` 草稿修改，绝不破坏线上已发布菜单与旧视频；
+        - 严格检查最新排班（已设为“不做”的餐次拒绝换菜），并完整注入出席成员年龄、忌口与过敏原！
+        """
+        base_bundle = self.get_plan_bundle(week_hint=slot_selector)
+        if not base_bundle:
+            return "当前还没有对应周的菜单，请先发送 `/生成菜单`。"
 
         days, meals = self.identity.parse_slot_selector(slot_selector)
         if len(days) != 1 or len(meals) != 1:
             return "请指明要替换的具体某一餐，例如：`/换菜 周三晚餐 换成清蒸鳕鱼和清炒西兰花`"
 
         target_wk, target_mt = days[0], meals[0]
-        target_item = next(
-            (it for it in bundle["items"] if it["weekday_key"] == target_wk and it["meal_type"] == target_mt),
-            None,
-        )
-        if not target_item:
-            return f"本周菜单中 {WEEKDAY_CN[target_wk]}{MEAL_CN[target_mt]} 未开启排菜。"
-
-        monday = date.fromisoformat(bundle["week_start"])
+        monday = date.fromisoformat(base_bundle["week_start"])
         slots = self.identity.resolve_week_schedule(monday)
         slot_obj = next(s for s in slots if s.weekday_key == target_wk and s.meal_type == target_mt)
+
+        if not slot_obj.enabled:
+            with self.db.tx() as conn:
+                d_uid = self._ensure_editable_draft_for_week(conn, base_bundle["week_key"])
+                if d_uid:
+                    self.sync_draft_with_latest_schedule(conn, d_uid)
+            return f"排班中【{slot_obj.weekday_cn}{slot_obj.meal_cn}】当前已设为“不做/外出”，无需换菜（若需在家吃请先用 `/排班` 或 `/临时排班` 开启）。"
 
         def _single_validator(data: Dict[str, Any]) -> Optional[str]:
             wrapped = {
@@ -871,14 +1335,31 @@ class KitchenService:
             }
             return self._build_menu_domain_validator([slot_obj])(wrapped)
 
-        old_dishes = " + ".join(d["name"] for d in target_item["dishes"])
+        prev_item = next(
+            (it for it in base_bundle["items"] if it["weekday_key"] == target_wk and it["meal_type"] == target_mt),
+            None,
+        )
+        old_dishes = " + ".join(d["name"] for d in prev_item["dishes"]) if prev_item else "（新增开启餐次）"
+
+        diner_profiles_desc = []
+        for d in slot_obj.diners:
+            desc = f"{d.display_name}({d.age_group}"
+            if d.child_age_years:
+                desc += f",{d.child_age_years}岁"
+            if d.dietary_notes:
+                desc += f",{d.dietary_notes}"
+            if d.allergies:
+                desc += f",严禁过敏原:{'/'.join(d.allergies)}"
+            desc += ")"
+            diner_profiles_desc.append(desc)
+
         sys_prompt = (
-            "你是家庭营养主厨。请按用户要求替换指定这一顿饭的菜谱，保持适合老人掌勺（每道菜最多3步极简做法），"
-            "若有儿童用餐必须遵守免辣无刺或同源先盛出规范，并输出标准化配料克数/个数。"
+            "你是家庭营养主厨。请按用户要求替换指定这一顿饭的菜谱（附 0~1 的 confidence），保持适合老人掌勺（每道菜最多3步极简做法），"
+            "严禁包含任何出席成员的过敏原食材；若有儿童用餐必须遵守免辣无刺或同源先盛出规范，并输出标准化配料克数/个数。"
         )
         user_prompt = (
             f"餐次：{slot_obj.meal_date}（{slot_obj.weekday_cn}{slot_obj.meal_cn}）\n"
-            f"用餐人员：{', '.join(slot_obj.diner_names)}（规格：{slot_obj.spec}）\n"
+            f"用餐成员详情：{', '.join(diner_profiles_desc)}（规格：{slot_obj.spec}）\n"
             f"原定菜品：{old_dishes}\n"
             f"换菜要求：{requirement}"
         )
@@ -894,62 +1375,125 @@ class KitchenService:
         new_dishes = res.data.get("dishes") or []
         new_tip = str(res.data.get("elder_kid_tip") or "").strip()
 
+        cloned_from_pub = (base_bundle["status"] == "published")
         with self.db.tx() as conn:
-            conn.execute(
-                """UPDATE meal_plan_items
-                   SET dishes_json = ?, elder_kid_tip = ?, audio_path = '', image_path = ''
-                   WHERE id = ?""",
-                (json.dumps(new_dishes, ensure_ascii=False), new_tip, target_item["id"]),
-            )
-            self._recompute_shopping_list(conn, bundle["id"])
+            draft_uid = self._ensure_editable_draft_for_week(conn, base_bundle["week_key"])
+            assert draft_uid is not None
+            self.sync_draft_with_latest_schedule(conn, draft_uid)
+            row = conn.execute(
+                "SELECT id FROM meal_plan_items WHERE plan_id = ? AND meal_date = ? AND meal_type = ?",
+                (draft_uid, slot_obj.meal_date, slot_obj.meal_type),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    """UPDATE meal_plan_items
+                       SET diners_json = ?, spec = ?, dishes_json = ?, elder_kid_tip = ?, audio_path = '', image_path = ''
+                       WHERE id = ?""",
+                    (
+                        json.dumps(slot_obj.diner_names, ensure_ascii=False),
+                        slot_obj.spec,
+                        json.dumps(new_dishes, ensure_ascii=False),
+                        new_tip,
+                        row["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO meal_plan_items(
+                       plan_id, meal_date, weekday_key, meal_type, diners_json, spec,
+                       dishes_json, elder_kid_tip, audio_path, image_path)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '')""",
+                    (
+                        draft_uid,
+                        slot_obj.meal_date,
+                        slot_obj.weekday_key,
+                        slot_obj.meal_type,
+                        json.dumps(slot_obj.diner_names, ensure_ascii=False),
+                        slot_obj.spec,
+                        json.dumps(new_dishes, ensure_ascii=False),
+                        new_tip,
+                    ),
+                )
+            self._recompute_shopping_list(conn, draft_uid)
 
         new_names = " + ".join(d["name"] for d in new_dishes)
+        draft_tip = "（已从已发布菜单派生新草稿，原老人网页不受影响；确认后请发 `/定稿` 更新语音与视频）" if cloned_from_pub else ""
         return (
-            f"✓ 已替换【{slot_obj.weekday_cn}{slot_obj.meal_cn}】：\n"
+            f"✓ 已在草稿中替换【{slot_obj.weekday_cn}{slot_obj.meal_cn}】{draft_tip}：\n"
             f"· 原菜品：{old_dishes}\n"
             f"· 新菜品：{new_names}\n"
             + (f"· 👵👶 贴心提示：{new_tip}\n" if new_tip else "")
-            + "\n🛒 差额备货清单已自动同步更新（发 `/采购单` 查看，满意请发 `/定稿` 发布并推送给家人）。"
+            + "\n🛒 差额备货清单已自动同步更新（发 `/采购单` 查看，满意请发 `/定稿` 正式发布）。"
         )
 
-    def format_shopping_list(self, shopping: Sequence[Dict[str, Any]]) -> str:
+    def format_shopping_list(self, shopping: Sequence[Dict[str, Any]], page: int = 1, page_limit_chars: int = 3400) -> str:
         main_buys = [s for s in shopping if not s["is_staple_check"]]
         staples = [s for s in shopping if s["is_staple_check"]]
 
         if not main_buys and not staples:
             return "🛒 【备货清单】当前冰箱库存完全覆盖整周菜单，无需额外采购！"
 
-        lines = ["🛒 【本周差额备货清单】（已自动扣除现有库存）"]
+        item_blocks: List[str] = []
+        midweek_items: List[str] = []
         if main_buys:
             by_aisle: Dict[str, List[str]] = {}
-            midweek_items: List[str] = []
             for s in main_buys:
-                q = int(s["to_buy_qty"]) if float(s["to_buy_qty"]).is_integer() else s["to_buy_qty"]
-                stock_note = f"（已有{int(s['in_stock_qty'])}{s['unit']}）" if s["in_stock_qty"] > 0 else ""
-                tag = " [周三补鲜]" if "周三" in s["buy_timing"] else ""
-                by_aisle.setdefault(s["aisle_category"], []).append(f"{s['std_name']} {q}{s['unit']}{stock_note}{tag}")
+                disp_q = s.get("display_buy_qty") or s["to_buy_qty"]
+                disp_u = s.get("display_unit") or s["unit"]
+                q = int(disp_q) if float(disp_q).is_integer() else disp_q
+                stock_note = (
+                    f"（净缺{int(round(s['to_buy_qty']))}{s['unit']}，库存已抵{int(round(s['in_stock_qty']))}{s['unit']}）"
+                    if s["in_stock_qty"] > 0
+                    else ""
+                )
+                tag = f" [{s['buy_timing'].replace('📅 ', '').replace('🛒 ', '')}]" if "周三" in s["buy_timing"] else ""
+                by_aisle.setdefault(s["aisle_category"], []).append(f"{s['std_name']} 建议买{q}{disp_u}{stock_note}{tag}")
                 if "周三" in s["buy_timing"]:
                     midweek_items.append(s["std_name"])
 
             for aisle, arr in by_aisle.items():
-                lines.append(f"{aisle}：\n  · " + "；".join(arr))
+                item_blocks.append(f"{aisle}：\n  · " + "；".join(arr))
             if midweek_items:
-                lines.append(f"💡 保鲜建议：耐放菜与肉类建议周日一次买齐；{'、'.join(midweek_items)} 建议周三补买防放黄。")
+                item_blocks.append(f"💡 保鲜建议：耐放菜与肉类建议周日集中买齐；{'、'.join(midweek_items)} 按缺口在周三补鲜防放黄。")
         else:
-            lines.append("✅ 主食材库存充足，无需采购主菜！")
+            item_blocks.append("✅ 主食材库存充足，无需采购主菜！")
 
         if staples:
-            lines.append("🧂 常备辅料开火前扫一眼：" + "、".join(s["std_name"] for s in staples))
-        return "\n".join(lines)
+            item_blocks.append("🧂 常备辅料开火前扫一眼：" + "、".join(s["std_name"] for s in staples))
 
-    def format_plan_overview(self, plan_id: Optional[str] = None, provider_note: str = "") -> str:
-        bundle = self.get_plan_bundle(plan_id)
+        # 分页控制，防止超过微信单条 4000 字无声截断
+        pages: List[str] = []
+        cur_lines: List[str] = []
+        cur_len = 0
+        for blk in item_blocks:
+            if cur_lines and cur_len + len(blk) + 2 > page_limit_chars:
+                pages.append("\n".join(cur_lines))
+                cur_lines = [blk]
+                cur_len = len(blk)
+            else:
+                cur_lines.append(blk)
+                cur_len += len(blk) + 2
+        if cur_lines:
+            pages.append("\n".join(cur_lines))
+
+        total_p = max(1, len(pages))
+        p_idx = max(1, min(page, total_p))
+        head = "🛒 【本周差额备货清单】（已自动扣除现有库存）"
+        if total_p > 1:
+            head += f" 第 {p_idx}/{total_p} 页"
+        out = head + "\n" + pages[p_idx - 1]
+        if p_idx < total_p:
+            out += f"\n\n👉 清单较长，发送 `/采购单 {p_idx + 1}` 查看下一页。"
+        return out
+
+    def format_plan_overview(self, plan_uid: Optional[str] = None, provider_note: str = "", week_hint: str = "") -> str:
+        bundle = self.get_plan_bundle(plan_uid, week_hint=week_hint)
         if not bundle:
             return "当前还没有生成菜单。发送 `/生成菜单` 即可根据现有食材排好整周三餐！"
 
-        status_badge = "✅ 已定稿发布" if bundle["status"] == "published" else "📝 待确认草案"
+        status_badge = "✅ 已定稿发布" if bundle["status"] == "published" else "📝 待确认草稿"
         via = f"（AI节点: {provider_note}）" if provider_note else ""
-        lines = [f"🍲 【{bundle['id']} 一周家庭菜单】{status_badge}{via}"]
+        lines = [f"🍲 【{bundle['display_id']} 一周家庭菜单】{status_badge}{via}"]
 
         if bundle["low_stock_alert"] and bundle["low_stock_reason"]:
             lines.append(f"⚠️ 备货提醒：{bundle['low_stock_reason']}")
@@ -965,30 +1509,42 @@ class KitchenService:
                 who = f"{len(m['diners'])}人"
                 lines.append(f"  · {m['meal_cn']}({who})：{d_names}")
 
-        lines.append("\n" + self.format_shopping_list(bundle["shopping"]))
-        if bundle["status"] == "draft":
-            lines.append(
-                "\n👉 下一步操作：\n"
-                "· 想调整某顿：`/换菜 周三晚餐 换成清蒸鲈鱼`\n"
-                "· 确认无误：发 `/定稿` 归档知识库、生成老人大字语音轮播页与短视频并推送！"
-            )
-        return "\n".join(lines)
+        footer = (
+            "\n👉 下一步操作：\n"
+            "· 想调整某顿：`/换菜 周三晚餐 换成清蒸鲈鱼`\n"
+            "· 确认无误：发 `/定稿` 归档知识库、生成老人大字语音轮播页与短视频并推送！"
+            if bundle["status"] == "draft"
+            else "\n💡 如需调整某顿可发 `/换菜 周三晚餐 ...` 派生新草稿。"
+        )
+        menu_body = "\n".join(lines)
+        shop_text = self.format_shopping_list(bundle["shopping"], page=1)
+
+        # 严格控制在微信 3700 字以内，超长时折叠采购单引导分页查看，绝不丢尾部操作提示
+        if len(menu_body) + len(shop_text) + len(footer) + 4 <= 3700:
+            return f"{menu_body}\n\n{shop_text}\n{footer}"
+
+        main_cnt = sum(1 for s in bundle["shopping"] if not s["is_staple_check"])
+        brief_shop = f"🛒 【差额备货概览】共需采购 {main_cnt} 项主食材（内容较多，请发 `/采购单` 分页查看完整明细）。"
+        return f"{menu_body[:3200]}\n\n{brief_shop}\n{footer}"
 
     def format_today_menu(self, target_date: Optional[date] = None, elder_url: str = "") -> str:
-        d = (target_date or date.today()).isoformat()
-        bundle = self.get_plan_bundle(prefer_published=True) or self.get_plan_bundle()
-        if not bundle:
-            return "还没有本周菜单，请先发 `/生成菜单`。"
-        todays = [it for it in bundle["items"] if it["meal_date"] == d]
-        if not todays:
-            # 若测试或跨周查看，回退显示该周第一天以便预览
-            first_day = bundle["items"][0]["meal_date"] if bundle["items"] else d
-            todays = [it for it in bundle["items"] if it["meal_date"] == first_day]
-            header = f"🍲 【{first_day}（{todays[0]['weekday_cn']}）三餐安排】"
-        else:
-            header = f"🍲 【今日 {d}（{todays[0]['weekday_cn']}）三餐安排】"
+        """严格按实际自然日查询今日已定稿菜单；当天无餐时明确告知，绝不错误回退到下周一。"""
+        t_date = target_date or date.today()
+        d_str = t_date.isoformat()
+        wk_cn = WEEKDAY_CN[WEEKDAYS[t_date.weekday()]]
 
-        lines = [header]
+        bundle = self.get_published_bundle_for_date(t_date)
+        if not bundle:
+            draft = self.get_plan_bundle()
+            if draft and draft["status"] == "draft" and draft["week_start"] <= d_str <= draft["week_end"]:
+                return f"📝 今日（{d_str} {wk_cn}）所属的周菜单尚处于【待确认草稿】状态，请先检查 `/菜单` 并发送 `/定稿` 发布。"
+            return f"📭 今日（{d_str} {wk_cn}）暂无已定稿发布的家庭菜单（可发送 `/生成菜单 本周` 并 `/定稿`）。"
+
+        todays = [it for it in bundle["items"] if it["meal_date"] == d_str]
+        if not todays:
+            return f"🍽 今日（{d_str} {wk_cn}）排班设为不在家做饭，无排菜安排。"
+
+        lines = [f"🍲 【今日 {d_str}（{wk_cn}）三餐安排】"]
         for m in todays:
             who = "、".join(m["diners"])
             d_names = " + ".join(x["name"] for x in m["dishes"])
