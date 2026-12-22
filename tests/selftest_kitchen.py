@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -20,6 +21,7 @@ import urllib.request
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -29,6 +31,13 @@ sys.path.insert(0, str(ROOT))
 import bot  # noqa: E402
 sys.modules.setdefault("bot", bot)
 import monitor  # noqa: E402
+from ai_gateway.types import to_openai_strict_schema  # noqa: E402
+
+
+class FixtureDate(date):
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 15)
 
 
 class MockWxPusher(BaseHTTPRequestHandler):
@@ -51,11 +60,6 @@ class MockWxPusher(BaseHTTPRequestHandler):
         self.wfile.write(resp)
 
 
-def _build_fake_codex_planner(script_path: Path) -> Path:
-    """模拟本地 Codex CLI：同时递归校验传入的 --output-schema 严格符合 OpenAI Strict JSON Schema 规范！"""
-    code = """#!/usr/bin/env python3
-import json, re, sys, pathlib
-
 def verify_strict(node, path="$"):
     if not isinstance(node, dict):
         return
@@ -68,117 +72,125 @@ def verify_strict(node, path="$"):
     if "items" in node:
         verify_strict(node["items"], f"{path}[]")
 
-args = sys.argv[1:]
-prompt = sys.stdin.read()
-if "--output-schema" in args:
-    sf = pathlib.Path(args[args.index("--output-schema") + 1])
-    verify_strict(json.loads(sf.read_text("utf-8")))
+class MockOllama(BaseHTTPRequestHandler):
+    """只监听临时回环端口，走本机视觉/文本适配器与生产校验。"""
+    calls = []
 
-out_file = args[args.index("-o") + 1] if "-o" in args else None
+    def log_message(self, *args):
+        pass
 
-if "-i" in args:
-    res = {
-        "items": [
-            {"name": "牛腩", "quantity": 500, "unit": "克", "storage_zone": "冷冻"},
-            {"name": "菠菜", "quantity": 300, "unit": "克", "storage_zone": "冷藏"}
-        ],
-        "confidence": 0.96
-    }
-elif "换菜要求" in prompt:
-    # 故意在菜名带 '</script>' 特殊片段或由测试检验 XSS 转义与 4 道菜（2荤1素1汤）完整海报排版
-    res = {
-        "elder_kid_tip": "鲈鱼挑净鱼刺蒸软嫩，宝宝和老人优先吃鱼腹肉",
-        "confidence": 0.95,
-        "dishes": [
-            {
-                "name": "清蒸鲈鱼",
-                "steps": ["鲈鱼改刀抹少许盐", "水开上锅大火蒸8分钟", "淋热油和低盐生抽"],
-                "ingredients": [{"name": "鲈鱼", "quantity": 500, "unit": "克"}, {"name": "生姜", "quantity": 2, "unit": "片"}]
-            },
-            {
-                "name": "虾仁滑嫩豆腐",
-                "steps": ["嫩豆腐切块焯水", "虾仁滑炒变色", "合炒勾薄芡出锅"],
-                "ingredients": [{"name": "虾仁", "quantity": 200, "unit": "克"}, {"name": "嫩豆腐", "quantity": 350, "unit": "克"}]
-            },
-            {
-                "name": "蒜蓉西兰花",
-                "steps": ["西兰花焯水1分钟", "蒜末少油爆香", "下锅快炒出锅"],
-                "ingredients": [{"name": "西兰花", "quantity": 350, "unit": "克"}, {"name": "大蒜", "quantity": 2, "unit": "瓣"}]
-            },
-            {
-                "name": "山药玉米排骨汤",
-                "steps": ["排骨冷水焯水", "加玉米山药小火慢炖40分钟", "出锅前加少许盐"],
-                "ingredients": [{"name": "排骨", "quantity": 400, "unit": "克"}, {"name": "山药", "quantity": 250, "unit": "克"}]
-            }
-        ]
-    }
-else:
-    slots = re.findall(r"- (\\d{4}-\\d{2}-\\d{2}) \\([^)]+\\) \\[(breakfast|lunch|dinner)/", prompt)
-    meals = []
-    for idx, (m_date, m_type) in enumerate(slots):
-        if m_type == "breakfast":
-            # 使用《水煮蛋》验证食品安全门禁不会把普通“水煮蛋”误伤为川菜“水煮鱼”！
-            meals.append({
-                "meal_date": m_date,
-                "meal_type": m_type,
-                "elder_kid_tip": "水煮蛋切小块配温牛奶，小米粥熬软烂护胃",
-                "dishes": [{
-                    "name": "山药小米粥配水煮蛋",
-                    "steps": ["小米山药加水慢熬25分钟", "鸡蛋冷水下锅做水煮蛋", "配温牛奶食用"],
-                    "ingredients": [
-                        {"name": "鸡蛋", "quantity": 2, "unit": "个"},
-                        {"name": "牛奶", "quantity": 250, "unit": "毫升"},
-                        {"name": "山药", "quantity": 150, "unit": "克"}
-                    ]
-                }]
-            })
-        elif idx == 1:
-            meals.append({
-                "meal_date": m_date,
-                "meal_type": m_type,
-                "elder_kid_tip": "菠菜焯水去草酸切碎，方便宝宝和爷爷奶奶咀嚼",
-                "dishes": [
-                    {
-                        "name": "番茄滑蛋",
-                        "steps": ["番茄去皮切小丁炒出汁", "倒入蛋液小火推熟", "少盐出锅拌饭"],
-                        "ingredients": [{"name": "番茄", "quantity": 2, "unit": "个"}, {"name": "鸡蛋", "quantity": 165, "unit": "克"}]
-                    },
-                    {
-                        "name": "清炒菠菜",
-                        "steps": ["菠菜沸水焯30秒去草酸", "少油下锅快炒", "加少许盐即可出锅"],
-                        "ingredients": [{"name": "菠菜", "quantity": 300, "unit": "克"}]
-                    }
-                ]
-            })
-        else:
-            meals.append({
-                "meal_date": m_date,
-                "meal_type": m_type,
-                "elder_kid_tip": "牛肉炖至软烂后先盛出宝宝和老人清淡份，锅底再加小米辣收汁给大人吃",
-                "dishes": [
-                    {
-                        "name": "番茄土豆炖牛腩",
-                        "steps": ["牛腩冷水焯水洗净", "加番茄土豆高压锅压25分钟", "先盛老幼清淡份再加小米辣收汁"],
+    def do_POST(self):
+        assert self.path == "/api/chat"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["model"] == "fixture-vl"
+        verify_strict(to_openai_strict_schema(body["format"]))
+        prompt = body["messages"][1]["content"]
+        images = body["messages"][1].get("images")
+        result = fixture_response(prompt, images)
+        self.calls.append("vision" if images else "text")
+        reply = json.dumps({"message": {"content": json.dumps(result)}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+
+def fixture_response(prompt, images):
+    if images:
+        res = {
+            "items": [
+                {"name": "牛腩", "quantity": 500, "unit": "克", "storage_zone": "冷冻"},
+                {"name": "菠菜", "quantity": 300, "unit": "克", "storage_zone": "冷藏"}
+            ],
+            "confidence": 0.96
+        }
+    elif "换菜要求" in prompt:
+        # 故意在菜名带 '</script>' 特殊片段或由测试检验 XSS 转义与 4 道菜（2荤1素1汤）完整海报排版
+        res = {
+            "elder_kid_tip": "鲈鱼挑净鱼刺蒸软嫩，宝宝和老人优先吃鱼腹肉",
+            "confidence": 0.95,
+            "dishes": [
+                {
+                    "name": "清蒸鲈鱼",
+                    "steps": ["鲈鱼改刀抹少许盐", "水开上锅大火蒸8分钟", "淋热油和低盐生抽"],
+                    "ingredients": [{"name": "鲈鱼", "quantity": 500, "unit": "克"}, {"name": "生姜", "quantity": 2, "unit": "片"}]
+                },
+                {
+                    "name": "虾仁滑嫩豆腐",
+                    "steps": ["嫩豆腐切块焯水", "虾仁滑炒变色", "合炒勾薄芡出锅"],
+                    "ingredients": [{"name": "虾仁", "quantity": 200, "unit": "克"}, {"name": "嫩豆腐", "quantity": 350, "unit": "克"}]
+                },
+                {
+                    "name": "蒜蓉西兰花",
+                    "steps": ["西兰花焯水1分钟", "蒜末少油爆香", "下锅快炒出锅"],
+                    "ingredients": [{"name": "西兰花", "quantity": 350, "unit": "克"}, {"name": "大蒜", "quantity": 2, "unit": "瓣"}]
+                },
+                {
+                    "name": "山药玉米排骨汤",
+                    "steps": ["排骨冷水焯水", "加玉米山药小火慢炖40分钟", "出锅前加少许盐"],
+                    "ingredients": [{"name": "排骨", "quantity": 400, "unit": "克"}, {"name": "山药", "quantity": 250, "unit": "克"}]
+                }
+            ]
+        }
+    else:
+        slots = re.findall(r"- (\d{4}-\d{2}-\d{2}) \([^)]+\) \[(breakfast|lunch|dinner)/", prompt)
+        meals = []
+        for idx, (m_date, m_type) in enumerate(slots):
+            if m_type == "breakfast":
+                # 使用《水煮蛋》验证食品安全门禁不会把普通“水煮蛋”误伤为川菜“水煮鱼”！
+                meals.append({
+                    "meal_date": m_date,
+                    "meal_type": m_type,
+                    "elder_kid_tip": "水煮蛋切小块配温牛奶，小米粥熬软烂护胃",
+                    "dishes": [{
+                        "name": "山药小米粥配水煮蛋",
+                        "steps": ["小米山药加水慢熬25分钟", "鸡蛋冷水下锅做水煮蛋", "配温牛奶食用"],
                         "ingredients": [
-                            {"name": "牛腩", "quantity": 250, "unit": "克"},
-                            {"name": "西红柿", "quantity": 1, "unit": "个"},
-                            {"name": "土豆", "quantity": 200, "unit": "克"},
-                            {"name": "小葱", "quantity": 10, "unit": "克"}
+                            {"name": "鸡蛋", "quantity": 2, "unit": "个"},
+                            {"name": "牛奶", "quantity": 250, "unit": "毫升"},
+                            {"name": "山药", "quantity": 150, "unit": "克"}
                         ]
-                    }
-                ]
-            })
-    res = {"nutrition_note": "周初优先消耗鲜菠菜，老幼同源分盛兼顾全家口味", "confidence": 0.95, "meals": meals}
-
-txt = json.dumps(res, ensure_ascii=False)
-if out_file:
-    pathlib.Path(out_file).write_text(txt, "utf-8")
-else:
-    print(txt)
-"""
-    script_path.write_text(code, "utf-8")
-    os.chmod(script_path, 0o755)
-    return script_path
+                    }]
+                })
+            elif idx == 1:
+                meals.append({
+                    "meal_date": m_date,
+                    "meal_type": m_type,
+                    "elder_kid_tip": "菠菜焯水去草酸切碎，方便宝宝和爷爷奶奶咀嚼",
+                    "dishes": [
+                        {
+                            "name": "番茄滑蛋",
+                            "steps": ["番茄去皮切小丁炒出汁", "倒入蛋液小火推熟", "少盐出锅拌饭"],
+                            "ingredients": [{"name": "番茄", "quantity": 2, "unit": "个"}, {"name": "鸡蛋", "quantity": 165, "unit": "克"}]
+                        },
+                        {
+                            "name": "清炒菠菜",
+                            "steps": ["菠菜沸水焯30秒去草酸", "少油下锅快炒", "加少许盐即可出锅"],
+                            "ingredients": [{"name": "菠菜", "quantity": 300, "unit": "克"}]
+                        }
+                    ]
+                })
+            else:
+                meals.append({
+                    "meal_date": m_date,
+                    "meal_type": m_type,
+                    "elder_kid_tip": "牛肉炖至软烂后先盛出宝宝和老人清淡份，锅底再加小米辣收汁给大人吃",
+                    "dishes": [
+                        {
+                            "name": "番茄土豆炖牛腩",
+                            "steps": ["牛腩冷水焯水洗净", "加番茄土豆高压锅压25分钟", "先盛老幼清淡份再加小米辣收汁"],
+                            "ingredients": [
+                                {"name": "牛腩", "quantity": 250, "unit": "克"},
+                                {"name": "西红柿", "quantity": 1, "unit": "个"},
+                                {"name": "土豆", "quantity": 200, "unit": "克"},
+                                {"name": "小葱", "quantity": 10, "unit": "克"}
+                            ]
+                        }
+                    ]
+                })
+        res = {"nutrition_note": "周初优先消耗鲜菠菜，老幼同源分盛兼顾全家口味", "confidence": 0.95, "meals": meals}
+    return res
 
 
 def test_partial_toml_merge(tmp: Path) -> None:
@@ -204,14 +216,18 @@ async def main():
 
     vault = tmp / "知识库"
     vault.mkdir(parents=True)
-    fake_codex = _build_fake_codex_planner(tmp / "fake-codex")
+    ai_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockOllama)
+    threading.Thread(target=ai_srv.serve_forever, daemon=True).start()
 
     cfg_txt = (ROOT / "config.example.toml").read_text("utf-8")
     cfg_txt = cfg_txt.replace('path = "~/知识库"', f'path = "{vault}"')
     cfg_txt = cfg_txt.replace('dir = "~/kb-backups"', f'dir = "{tmp / "backups"}"')
-    cfg_txt = cfg_txt.replace('command = "codex"', f'command = "{fake_codex}"')
-    # 100% 隔离宿主机：关闭本地未模拟的 ollama、真实 gemini CLI 与 deepseek API
-    cfg_txt = cfg_txt.replace("[ai.local_ollama]\nenabled = true", "[ai.local_ollama]\nenabled = false")
+    cfg_txt = re.sub(
+        r"(?ms)^\[ai\.local_ollama\]\n.*?(?=^\[)",
+        f'[ai.local_ollama]\nenabled = true\nmodel = "fixture-vl"\nvision = true\n'
+        f'endpoint = "http://127.0.0.1:{ai_srv.server_port}/api/chat"\n\n', cfg_txt,
+    )
+    cfg_txt = cfg_txt.replace("[ai.codex_cli]\nenabled = true", "[ai.codex_cli]\nenabled = false")
     cfg_txt = cfg_txt.replace("[ai.gemini_cli]\nenabled = true", "[ai.gemini_cli]\nenabled = false")
     cfg_txt = cfg_txt.replace("[ai.deepseek_api]\nenabled = true", "[ai.deepseek_api]\nenabled = false")
     cfg_txt = cfg_txt.replace(
@@ -228,6 +244,9 @@ async def main():
 
     bot.BASE_DIR = monitor.BASE_DIR = tmp
     cfg = bot.Config(cfg_path)
+    assert cfg.data_dir.parent == tmp and cfg.vault == vault
+    assert cfg.ai["local_ollama"]["endpoint"] == f"http://127.0.0.1:{ai_srv.server_port}/api/chat"
+    assert cfg.menu_push["wxpusher_api_url"] == wxpusher_url
     b = bot.Bot(cfg)
     assert b.kitchen_hub is not None
     b.kitchen_hub.start_background_services()
@@ -294,7 +313,8 @@ async def main():
         # ── 4. 未定稿草稿隔离 + 库存变更实时刷新差额采购单 ──
         local_web_url = b.kitchen_hub.web_server.local_elder_menu_url()
         r_plan = await ask("/生成菜单 本周清淡养胃为主")
-        assert "待确认草稿" in r_plan
+        assert "待确认草稿" in r_plan and "local_ollama" in r_plan, r_plan
+        assert "vision" in MockOllama.calls and "text" in MockOllama.calls
 
         # 未定稿时老人网页严禁泄漏草稿，清晨推送严禁广播草稿！
         with urllib.request.urlopen(local_web_url, timeout=5) as resp:
@@ -409,9 +429,15 @@ async def main():
     finally:
         b.kitchen_hub.stop_background_services()
         wx_srv.shutdown()
+        wx_srv.server_close()
+        ai_srv.shutdown()
+        ai_srv.server_close()
 
     print("\n✅ 家庭智能厨房与适老化有声推送全量回归测试通过")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # 固定回归所依赖的自然周，避免在跨年后把演示中的本周误判成已过期。
+    with patch("domains.kitchen.date", FixtureDate), patch("domains.kitchen_controller.date", FixtureDate), \
+            patch("elder_delivery.delivery.date", FixtureDate):
+        asyncio.run(main())
