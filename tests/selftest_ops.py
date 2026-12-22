@@ -118,6 +118,7 @@ def make_env():
     (vault / "01-学习/AI/很早的笔记.md").write_text("old", "utf-8")
     (vault / ".obsidian/app.json").write_text("{}")
     cfg = (ROOT / "config.example.toml").read_text("utf-8")
+    cfg = cfg.replace('data_dir = "~/.kb-data"', f'data_dir = "{tmp / "data"}"')
     cfg = cfg.replace('path = "~/知识库"', f'path = "{vault}"')
     cfg = cfg.replace('email = "填你的QQ邮箱，如 12345678@qq.com"', 'email = "me@qq.com"')
     cfg = cfg.replace('auth_code = "填QQ邮箱授权码"',
@@ -192,7 +193,8 @@ async def main():
     report = [m for m in MAILS if "日报" in m["Subject"]]
     assert len(report) == 1 and "1 项异常" in report[0]["Subject"]
     body = report[0].get_body(("plain",)).get_content()
-    assert "新增 2 篇" in body and "01-学习/AI：1 篇" in body and "共 3 篇" in body, body
+    assert "新增 2 篇" in body and "共 3 篇" in body, body
+    assert all(term not in body for term in ("01-学习/AI", "网络不通", str(tmp), "昨日家庭助手")), body
     print("✓ 掉线告警 + 日报：", report[0]["Subject"])
 
     MAILS.clear()

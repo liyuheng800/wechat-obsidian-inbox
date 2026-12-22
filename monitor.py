@@ -22,12 +22,15 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.request
-from datetime import datetime, timedelta
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -130,8 +133,8 @@ def do_backup(cfg) -> Path:
                     from storage.db import Database
                     if Database.readonly_backup(db_file, snap):
                         tar.add(snap, arcname="机器人数据/family_hub.db")
-                except Exception as db_err:
-                    log.error("家庭数据库快照备份失败（已保留知识库笔记备份）：%s", db_err)
+                except Exception:
+                    log.error("家庭数据库快照备份失败，保留知识库笔记备份")
                 finally:
                     snap.unlink(missing_ok=True)
         # 校验：能完整读一遍、且包含笔记
@@ -150,8 +153,7 @@ def do_backup(cfg) -> Path:
     for old in dest.glob("知识库-*.tar.gz"):
         if old.stat().st_mtime < cutoff:
             old.unlink()
-    log.info("备份完成：%s（%.1f MB）%s", final, final.stat().st_size / 1e6,
-             f"；新增大文件 {len(copied)} 个，单独存在 {big_dir}" if copied else "")
+    log.info("备份完成，%.1f MB，新增大文件 %d 个", final.stat().st_size / 1e6, len(copied))
     return final
 
 
@@ -165,6 +167,34 @@ def latest_backup(cfg):
 class Check:
     def __init__(self, key, name, ok, detail="", fixed=""):
         self.key, self.name, self.ok, self.detail, self.fixed = key, name, ok, detail, fixed
+
+
+# 各探针返回的名称、原始异常、命令输出、路径和 URL 都不进入邮件、日志或持久化告警状态。
+_CHECKS = {
+    "bot": ("机器人", "收件可能延迟，请在本机检查登录和后台服务。"),
+    "couchdb": ("同步数据库", "跨设备同步可能暂停，请检查本机数据库服务。"),
+    "tailscale": ("Tailscale", "远程同步可能暂停，请检查设备连接和共享状态。"),
+    "tailscale_key": ("Tailscale 密钥", "密钥即将过期，请检查设备授权。"),
+    "obsidian": ("Obsidian", "笔记同步可能暂停，请检查本机应用。"),
+    "disk": ("硬盘", "剩余空间不足，请尽快释放空间。"),
+    "backup": ("备份", "近期缺少有效备份，请检查备份和剩余空间。"),
+    "backup_failed": ("备份任务", "备份失败，下次巡检会重试，请检查本机磁盘和写入权限。"),
+    "monitor": ("巡检程序", "部分检查未能完成，请在本机核对服务状态。"),
+    "family_monitor": ("家庭监控", "监控不完整，请检查家庭助手和状态库。"),
+    "family_cleanup": ("家庭数据清理", "过期数据未能全部清理，将重试，请核对保留设置与权限。"),
+    "family_queue": ("家庭收件", "有收件超过十五分钟未处理完，请核对积压，避免重复提交。"),
+    "family_budget": ("按量预算", "本月已使用或预留至少 80%，请检查用量和未决费用。"),
+    "family_pending": ("用量核对", "有付费调用尚无完整回报，已保留预留额，请核对账单。"),
+    "family_ai": ("模型服务", "部分节点暂停使用或连续失败，请检查授权、余额与本地服务。"),
+    "family_denied": ("访问控制", "短时间内多次拒绝访问，请核查家庭账号授权。"),
+}
+
+
+def _public(check):
+    key = check.key if check.key in _CHECKS else "monitor"
+    name, issue = _CHECKS[key]
+    status = "已自动恢复" if check.fixed else "未发现异常"
+    return Check(key, name, check.ok, status if check.ok else issue, status if check.fixed else "")
 
 
 def check_bot(cfg):
@@ -340,10 +370,141 @@ def run_checks(cfg, fix=True):
                check_tailscale_key, lambda: check_obsidian(fix), lambda: check_disk(cfg), lambda: check_backup(cfg)):
         try:
             checks.append(fn())
-        except Exception as e:
-            log.exception("巡检项出错")
-            checks.append(Check("monitor", "巡检程序", False, f"检查时出错：{e!r}"))
+        except Exception:
+            log.warning("巡检项出错")
+            checks.append(Check("monitor", "巡检程序", False))
     return checks
+
+
+# ───────────────────────────── 家庭助手 ─────────────────────────────
+
+def _family_enabled(cfg):
+    return (getattr(cfg, "family_assistant", None) or {}).get("enabled") is True
+
+
+def _household(cfg):
+    return str((getattr(cfg, "household", None) or {}).get("id", "")).strip() or "home_default"
+
+
+@contextmanager
+def _family_db(cfg, write=False):
+    # 巡检绝不建库、迁移、重置模型健康状态或触发网络探测。
+    from storage.db import _paths_overlap
+    data = Path(cfg.data_dir)
+    path = data / "family_hub.db"
+    if data.is_symlink() or path.is_symlink() or _paths_overlap(data, cfg.vault):
+        raise ValueError("家庭状态库路径不安全")
+    uri = path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield db
+
+
+def _ai_unhealthy(db, now):
+    return db.execute("""SELECT count(*) FROM ai_provider_health
+        WHERE status='exhausted' OR cooldown_until>? OR fail_count>=3""", (now.timestamp(),)).fetchone()[0]
+
+
+def family_checks(cfg, now):
+    if not _family_enabled(cfg):
+        return []
+    try:
+        # 与网关共享预算精度和预留算法，避免初始化会写库的路由器。
+        from ai_gateway.usage import _limit, UsageLedger
+        policy = (getattr(cfg, "ai", None) or {}).get("policy") or {}
+        limit = _limit(policy.get("monthly_budget_cny"))
+        hid = _household(cfg)
+        delay = now - timedelta(minutes=15)
+        with _family_db(cfg) as db:
+            used = UsageLedger._monthly(db, now.date().isoformat())
+            stale = db.execute("""SELECT count(*) FROM family_receipts WHERE household=?
+                  AND status='received' AND received<?""", (hid, delay.isoformat())).fetchone()[0]
+            unsettled = db.execute("""SELECT count(*) FROM ai_attempts WHERE channel='api'
+                  AND estimate_micro IS NULL AND reserved_micro>0 AND started_utc<?""",
+                  (delay.astimezone(timezone.utc).isoformat(),)).fetchone()[0]
+            denied = db.execute("""SELECT count(*) FROM family_audit WHERE household=?
+                  AND decision IN ('denied','unbound','legacy_denied') AND created>=?""",
+                  (hid, (now - timedelta(minutes=30)).isoformat())).fetchone()[0]
+            alarms = {"family_ai": _ai_unhealthy(db, now), "family_queue": stale,
+                      "family_budget": limit and used * 5 >= limit * 4,
+                      "family_pending": unsettled, "family_denied": denied >= 3}
+            return [Check(key, "", False) for key, bad in alarms.items() if bad]
+    except Exception:
+        return [Check("family_monitor", "", False)]
+
+
+def cleanup_family(cfg, now):
+    """保留幂等凭据、业务数据、审计、未决调用与当月预算。仅清理专用目录中的隔离件。"""
+    if not _family_enabled(cfg):
+        return 0, 0
+    keep = cfg.family_assistant.get("telemetry_keep_days", 30)
+    files_keep = cfg.family_assistant.get("unprocessed_keep_days", 7)
+    if any(type(n) is not int or n < 1 for n in (keep, files_keep)):
+        raise ValueError("无效的保留期")
+    cutoff = now - timedelta(days=keep)
+    files_cutoff = (now - timedelta(days=files_keep)).timestamp()
+    with _family_db(cfg, write=True) as db:
+        db.execute("DELETE FROM ai_call_logs WHERE created_at<?", (cutoff.isoformat(),))
+        db.execute("DELETE FROM ai_route_decisions WHERE created_utc<?",
+                   (cutoff.astimezone(timezone.utc).isoformat(),))
+        db.execute("""DELETE FROM ai_attempts WHERE usage_day<? AND status!='pending'
+                  AND (channel!='api' OR estimate_micro IS NOT NULL)""",
+                  (min(cutoff.date(), now.date().replace(day=1)).isoformat(),))
+        removed = db.total_changes
+    folder = cfg.data_dir / "unprocessed"
+    files = 0
+    if folder.is_symlink():
+        raise ValueError("隔离目录无效")
+    if folder.is_dir():
+        # 锁定目录句柄，拒绝符号链接。只碰 FamilyAssistant._retain 生成的名称。
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for name in os.listdir(fd):
+                if not re.fullmatch(r"[0-9a-f]{64}-[0-9]+(?:\.[^./]+)?", name):
+                    continue
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < files_cutoff:
+                    os.unlink(name, dir_fd=fd)
+                    files += 1
+        finally:
+            os.close(fd)
+    return removed, files
+
+
+def _daily_family(db, cfg, day):
+    start, end = day.date().isoformat(), (day.date() + timedelta(days=1)).isoformat()
+    requests, actions, failed, unknown, wx, local, missing = db.execute("""
+        SELECT count(DISTINCT request_id), total(action_count),
+               total(status IN ('failed','legacy_started')), total(reply_status='unknown'),
+               total(transcription='weixin'), total(transcription='local'), total(transcription='failed')
+        FROM family_receipts WHERE household=? AND received>=? AND received<?
+        AND status NOT IN ('stats','followup')""", (_household(cfg), start, end)).fetchone()
+    lines = ["", "昨日家庭助手",
+             f"请求 {requests} 次，生效动作 {int(actions)} 项，待核对 {int(failed)} 次，回复未知 {int(unknown)} 次",
+             f"语音转写 微信 {int(wx)} 次，本地 {int(local)} 次，未识别 {int(missing)} 次"]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='menu_push_attempts'").fetchone():
+        count, accepted, unsure = db.execute("""SELECT count(*),total(status='accepted'),total(status='unknown')
+              FROM menu_push_attempts WHERE household_id=? AND created_at>=? AND created_at<?""",
+              (_household(cfg), start, end)).fetchone()
+        lines.append(f"菜单推送 {count} 次，已受理 {int(accepted)} 次，状态未知 {int(unsure)} 次")
+    lines.append("昨日本机模型调用")
+    rows = db.execute("""SELECT channel,count(*),sum(status='ok'),sum(seq>1),round(avg(latency_ms)),
+        sum(usage_state IN ('complete','total_only')),
+        sum(CASE WHEN usage_state IN ('complete','total_only') THEN total_tokens END),
+        sum(CASE WHEN usage_state='complete' THEN input_tokens END),
+        sum(CASE WHEN usage_state='complete' THEN output_tokens END)
+        FROM ai_attempts WHERE usage_day=? GROUP BY channel ORDER BY channel""", (start,)).fetchall()
+    if not rows:
+        lines.append("暂无调用样本")
+    for channel, n, passed, retries, elapsed, known, tokens, inputs, outputs in rows:
+        label = {"local": "本地", "cli": "CLI", "api": "API"}.get(channel, "其他")
+        latency = f"{int(elapsed)}ms" if elapsed is not None else "未知"
+        total = f"{int(tokens)}" if tokens is not None else "未知"
+        split = f"已知输入 {int(inputs)}，输出 {int(outputs)}" if inputs is not None else "输入输出未披露"
+        lines.append(f"{label} 通过 {passed}/{n}，重试 {retries}，平均耗时 {latency}")
+        lines.append(f"  已知 Token {total}（{split}），用量覆盖 {known}/{n}")
+    return lines
 
 
 # ───────────────────────────── 日报 ─────────────────────────────
@@ -363,25 +524,27 @@ def note_stats(cfg, day):
     return total, by_dir
 
 
-def build_report(cfg, checks):
-    y = datetime.now() - timedelta(days=1)
+def build_report(cfg, checks, now=None):
+    now = now or datetime.now()
+    y = now - timedelta(days=1)
     total, by_dir = note_stats(cfg, y)
     n = sum(by_dir.values())
-    bad = [c for c in checks if not c.ok]
-    lines = [f"昨天（{y:%m-%d}）新增 {n} 篇笔记" + ("：" if n else "")]
-    lines += [f"  · {d}：{k} 篇" for d, k in sorted(by_dir.items())]
-    lines += [f"知识库共 {total} 篇笔记", "", "系统状态："]
-    lines += [f"{'✅' if c.ok else '❌'} {c.name}：{c.detail}" for c in checks]
-    if (cfg.data_dir / "family_hub.db").is_file():
+    checks = [_public(c) for c in checks]
+    lines = [f"昨天（{y:%m-%d}）新增 {n} 篇笔记", f"知识库共 {total} 篇笔记"]
+    if _family_enabled(cfg) or (cfg.data_dir / "family_hub.db").is_file():
         try:
-            from storage.db import Database
-            from ai_gateway.router import AdaptiveAIRouter
-            ai_alerts = AdaptiveAIRouter(Database(cfg.data_dir, vault_dir=cfg.vault), ai_cfg=cfg.ai).get_abnormal_alerts_for_report()
-            if ai_alerts:
-                lines += ["", "AI 路由状态提醒："] + ai_alerts
-        except Exception as e:
-            log.debug("读取 AI 路由日报摘要跳过：%s", e)
-    subject = f"📒 知识库日报 {datetime.now():%m-%d} " + ("✅ 一切正常" if not bad else f"⚠️ {len(bad)} 项异常")
+            with _family_db(cfg) as db:
+                if _family_enabled(cfg):
+                    lines += _daily_family(db, cfg, y)
+                if _ai_unhealthy(db, now) and not any(c.key == "family_ai" for c in checks):
+                    checks.append(_public(Check("family_ai", "", False)))
+        except Exception:
+            if not any(c.key == "family_monitor" for c in checks):
+                checks.append(_public(Check("family_monitor", "", False)))
+    lines += ["", "系统状态"]
+    lines += [f"{'✅' if c.ok else '❌'} {c.name}：{c.detail}" for c in checks]
+    bad = sum(not c.ok for c in checks)
+    subject = f"📒 知识库日报 {now:%m-%d} " + ("✅ 一切正常" if not bad else f"⚠️ {bad} 项异常")
     lines += ["", "没收到某天的日报，说明 Mac mini 可能整机宕机或断网了。"]
     return subject, "\n".join(lines)
 
@@ -403,12 +566,57 @@ def save_state(st):
     tmp.replace(p)
 
 
+def _push_meals(cfg, now, st):
+    """到点后每轮都允许检查新版本。控制器按版本和目标去重，未知结果不重发。"""
+    menu = getattr(cfg, "menu_push", None) or {}
+    if not (cfg.data_dir / "family_hub.db").is_file():
+        return
+    try:
+        morning = now.hour >= int(menu.get("morning_push_hour", 7))
+    except (TypeError, ValueError):
+        log.warning("晨间菜单时间设置无效")
+        morning = False
+    shopping = False
+    if menu.get("shopping_member_ids"):
+        try:
+            reminder = datetime.strptime(str(menu.get("shopping_reminder_time", "08:00")), "%H:%M")
+            shopping = now.time() >= reminder.time()
+        except ValueError:
+            log.warning("采购提醒时间设置无效")
+    if not (morning or shopping):
+        return
+    try:
+        from domains.kitchen_controller import KitchenHubController
+        kh = KitchenHubController(
+            data_dir=cfg.data_dir, vault_root=cfg.vault, household_cfg=cfg.household,
+            members_cfg=cfg.members, ai_cfg=cfg.ai, menu_push_cfg=menu, ssl_ctx=core.SSL_CTX,
+            use_proxy=cfg.use_system_proxy,
+        )
+        if not (kh.broadcaster.wxpusher_configured or kh.broadcaster.pushplus_configured):
+            return
+    except Exception:
+        log.warning("菜单推送通道初始化失败")
+        return
+    if morning:
+        try:
+            if kh.push_daily_meal_card(now.date()):
+                st["last_menu_push"] = now.date().isoformat()
+        except Exception:
+            log.warning("清晨自动推送今日菜单失败")
+    if shopping:
+        try:
+            kh.push_shopping_reminder(now.date())
+        except Exception:
+            log.warning("自动推送采购提醒失败")
+
+
 def run(cfg, notifier, now=None):
     now = now or datetime.now()
     st = load_state()
     issues = st.setdefault("issues", {})
 
     today = now.strftime("%Y-%m-%d")
+    jobs = []
 
     # 1. 独立执行过期音视频缓存清理（即使磁盘紧张导致后续备份失败，也优先释放 256GB 硬盘空间）
     if now.hour >= cfg.backup_hour and st.get("last_media_cleanup") != today:
@@ -419,67 +627,66 @@ def run(cfg, notifier, now=None):
                 if cleaned:
                     log.info("已自动清理超过 %d 天的过期菜单音视频缓存：%d 个文件", cfg.media_keep_days, cleaned)
             st["last_media_cleanup"] = today
-        except Exception as clean_err:
-            log.warning("清理过期菜单音视频缓存出错：%s", clean_err)
+        except Exception:
+            log.warning("清理过期菜单音视频缓存出错")
+
+    if _family_enabled(cfg) and now.hour >= cfg.backup_hour and st.get("last_family_cleanup") != today:
+        try:
+            rows, files = cleanup_family(cfg, now)
+            st["last_family_cleanup"] = today
+            log.info("已清理过期遥测 %d 条，隔离件 %d 个", rows, files)
+        except Exception:
+            jobs.append(Check("family_cleanup", "", False))
 
     # 2. 每日知识库与状态库备份（独立状态标记）
     if now.hour >= cfg.backup_hour and st.get("last_backup") != today:
         try:
             do_backup(cfg)
             st["last_backup"] = today
-            issues.pop("backup_failed", None)
-        except Exception as e:
-            log.exception("备份失败")
-            if "backup_failed" not in issues:
-                notifier.send("⚠️ 知识库告警：备份失败", f"今天的自动备份失败了：\n{e!r}\n\n明天会再试一次。")
-                issues["backup_failed"] = {"since": time.time(), "last_sent": time.time()}
+        except Exception:
+            jobs.append(Check("backup_failed", "", False))
 
-    # 每日清晨自动向老人与家人微信推送今日三餐有声大字菜单卡片
-    morning_h = int((cfg.menu_push or {}).get("morning_push_hour", 7))
-    if now.hour >= morning_h and st.get("last_menu_push") != today and (cfg.data_dir / "family_hub.db").exists():
-        try:
-            from domains.kitchen_controller import KitchenHubController
-            kh = KitchenHubController(
-                data_dir=cfg.data_dir,
-                vault_root=cfg.vault,
-                household_cfg=cfg.household,
-                members_cfg=cfg.members,
-                ai_cfg=cfg.ai,
-                menu_push_cfg=cfg.menu_push,
-                ssl_ctx=core.SSL_CTX,
-                use_proxy=cfg.use_system_proxy,
-            )
-            if kh.broadcaster.wxpusher_configured or kh.broadcaster.pushplus_configured:
-                if kh.push_daily_meal_card(now.date()):
-                    st["last_menu_push"] = today
-        except Exception as e:
-            log.warning("清晨自动推送今日菜单失败：%s", e)
+    _push_meals(cfg, now, st)
 
-    checks = run_checks(cfg, fix=True)
+    checks = [_public(c) for c in run_checks(cfg, fix=True) + family_checks(cfg, now) + jobs]
 
     # 告警与恢复通知
     current = {c.key: c for c in checks if not c.ok}
+    last_ok = st.setdefault("last_ok", {})
+    for c in checks:
+        if c.ok:
+            last_ok[c.key] = int(now.timestamp())
+    if _family_enabled(cfg) and "family_monitor" not in current:
+        for key in _CHECKS:
+            if key.startswith("family_") and key not in current and key != "family_cleanup":
+                last_ok[key] = int(now.timestamp())
     for key, c in current.items():
         it = issues.get(key)
         if not it or time.time() - it.get("last_sent", 0) > REALERT_HOURS * 3600:
             again = "（仍未恢复）" if it else ""
+            last = datetime.fromtimestamp(last_ok[key]).strftime("%m-%d %H:%M") if key in last_ok else "未知"
             sent = notifier.send(f"⚠️ 知识库告警：{c.name}异常{again}",
-                                 f"{c.detail}\n\n检查时间：{now:%Y-%m-%d %H:%M}\n恢复后会再通知你。")
+                                 f"{c.detail}\n上次正常 {last}\n检查时间 {now:%Y-%m-%d %H:%M}\n恢复后会再通知你。")
             issues[key] = {"since": (it or {}).get("since", time.time()),
                            "last_sent": time.time() if sent else (it or {}).get("last_sent", 0), "name": c.name}
-    for key in [k for k in issues if k not in current and k != "backup_failed"]:
+    for key in [k for k in issues if k not in current]:
+        if key.startswith("family_") and (not _family_enabled(cfg) or "family_monitor" in current):
+            continue
+        if key in ("backup_failed", "family_cleanup") and now.hour < cfg.backup_hour:
+            continue
         it = issues.pop(key)
         if it.get("last_sent"):
             mins = (time.time() - it.get("since", time.time())) / 60
-            notifier.send(f"✅ 知识库已恢复：{it.get('name', key)}",
-                          f"{it.get('name', key)} 已恢复正常（持续约 {mins:.0f} 分钟）。")
+            name = _CHECKS.get(key, _CHECKS["monitor"])[0]
+            notifier.send(f"✅ 知识库已恢复：{name}",
+                          f"{name} 已恢复正常（持续约 {mins:.0f} 分钟）。")
     for c in checks:
         if c.ok and c.fixed:
             log.info("自动修复：%s", c.fixed)
 
     # 日报
     if now.hour >= cfg.report_hour and st.get("last_report") != today:
-        subject, body = build_report(cfg, checks)
+        subject, body = build_report(cfg, checks, now)
         if notifier.send(subject, body):
             st["last_report"] = today
 
@@ -513,15 +720,16 @@ def main():
         print("✓ 测试邮件已发送，请查收" if ok else "✗ 发送失败，请看上面的错误信息")
         sys.exit(0 if ok else 1)
     if args.check:
-        for c in run_checks(cfg, fix=False):
+        for item in run_checks(cfg, fix=False) + family_checks(cfg, datetime.now()):
+            c = _public(item)
             print(f"{'✓' if c.ok else '✗'} {c.name}：{c.detail}")
         return
     if args.backup:
         p = do_backup(cfg)
-        print(f"✓ 已备份到 {p}（{p.stat().st_size / 1e6:.1f} MB）")
+        print(f"✓ 备份成功（{p.stat().st_size / 1e6:.1f} MB）")
         return
     if args.report:
-        subject, body = build_report(cfg, run_checks(cfg, fix=False))
+        subject, body = build_report(cfg, run_checks(cfg, fix=False) + family_checks(cfg, datetime.now()))
         print(subject + "\n" + body)
         notifier.send(subject, body)
         return
