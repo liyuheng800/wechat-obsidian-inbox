@@ -18,12 +18,22 @@ import weixin_channel as wx
 from domains.local_media import LocalMedia
 
 
+class Afternoon(datetime):
+    """将模拟手机的收件时间固定在晚间计划开始前。"""
+    @classmethod
+    def now(cls, tz=None):
+        return super().now(tz).replace(hour=15, minute=30, second=0, microsecond=0)
+
+
 class FamilyTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         asyncio.get_running_loop().slow_callback_duration = 3.0
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        clock = patch.object(wx, "datetime", Afternoon)
+        clock.start()
+        self.addCleanup(clock.stop)
         sandbox = patch.object(bot, "BASE_DIR", self.root)
         sandbox.start()
         self.addCleanup(sandbox.stop)
