@@ -11,6 +11,8 @@ from typing import Any, Callable, Dict, List, Optional
 class ProviderError(Exception):
     """AI 节点调用基础异常。"""
 
+    unbilled_reason = ""
+
 
 class ProviderRateLimitError(ProviderError):
     """429 或订阅窗口速率配额超限，应进入指数退避冷却。"""
@@ -26,6 +28,12 @@ class ProviderAuthError(ProviderError):
 
 class ProviderTemporaryError(ProviderError):
     """网络抖动、超时或输出 JSON 无法解析。"""
+
+
+class ProviderNotSentError(ProviderTemporaryError):
+    """仅适用于进入网络发送函数之前的确定失败。"""
+
+    unbilled_reason = "not_sent"
 
 
 @dataclass

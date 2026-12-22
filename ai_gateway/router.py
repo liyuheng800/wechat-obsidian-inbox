@@ -24,6 +24,8 @@ from .providers import (
 from .types import (
     AIResult,
     ProviderAuthError,
+    ProviderError,
+    ProviderNotSentError,
     ProviderQuotaExhaustedError,
     ProviderRateLimitError,
     TaskProfile,
@@ -33,6 +35,7 @@ from .types import (
 log = logging.getLogger("kb-bot")
 
 CASH_COST_TIER_THRESHOLD = 0.25
+MAX_ATTEMPTS = 4
 
 
 class AdaptiveAIRouter:
@@ -337,10 +340,10 @@ class AdaptiveAIRouter:
             return "timeout"
         return "provider_error"
 
-    def _log_call(self, ref, task, provider, escalated, latency, status, code):
+    def _log_call(self, ref, task, provider, escalated, latency, status, code, unbilled=""):
         # 旧报表仍能按节点统计。明细使用枚举值，不透传供应商响应或领域诊断。
         with self.db.tx() as conn:
-            self.usage.finish(conn, ref, status, latency)
+            self.usage.finish(conn, ref, status, latency, unbilled)
             conn.execute(
                 """INSERT INTO ai_call_logs(
                    created_at, task_name, modality, complexity, chosen_provider,
@@ -403,9 +406,9 @@ class AdaptiveAIRouter:
         attempted = set()
         api_attempted = False
         last = "no_candidate"
-        for _, _, provider in candidates:
+        for index, (_, _, provider) in enumerate(candidates):
             # 三个非按量节点都失败后，仍给最后的按量兜底保留一次机会。
-            if len(attempted) >= 4:
+            if len(attempted) >= MAX_ATTEMPTS:
                 break
             channel = self._channel(provider)
             if provider.provider_id in attempted or (channel == "api" and api_attempted):
@@ -431,25 +434,34 @@ class AdaptiveAIRouter:
                 api_attempted = True
             start = time.monotonic()
             status = code = "cancelled"
+            unbilled = ""
 
             # 固定住本次尝试的引用，避免超时后工作线程误记到下一次调用。
             def on_receipt(tokens, ref=ref, price=price):
                 self.usage.save_receipt(ref, tokens, price)
             try:
+                # 共享总截止时间，按尚可尝试的节点分配剩余窗口。前一次节省的时间可传递。
+                remaining = deadline - start
+                if remaining <= 0:
+                    raise ProviderNotSentError("发送前已到截止时间")
+                slots = min(MAX_ATTEMPTS - len(escalated), len(candidates) - index)
+                window = remaining if channel == "api" else remaining / slots
                 with capture_usage(on_receipt):
                     # 不向下一节点附加失败的原文或领域校验详情。
                     data = await asyncio.wait_for(provider.generate_json(
                         system_prompt=system, user_prompt=prompt, schema=task.json_schema,
-                        image_paths=images, timeout_override=remaining), timeout=remaining)
+                        image_paths=images, timeout_override=window), timeout=window)
                 status, conf = self._validate(task, data)
                 code = status
             except Exception as exc:
+                if channel == "api" and isinstance(exc, ProviderError):
+                    unbilled = exc.unbilled_reason
                 code = self._error_code(exc)
                 status = "error"
                 await self._record_failure(provider, exc)
             finally:
                 latency = (time.monotonic() - start) * 1000
-                self._log_call(ref, task, provider, escalated, latency, status, code)
+                self._log_call(ref, task, provider, escalated, latency, status, code, unbilled)
             if status != "error":
                 # 节点正常返回与业务校验通过独立统计。
                 self._record_success(provider.provider_id, latency, start_epoch)

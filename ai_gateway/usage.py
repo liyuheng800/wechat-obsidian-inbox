@@ -277,7 +277,17 @@ class UsageLedger:
                           usage.total, usage.cached, usage.reasoning, estimate, ref))
 
     @staticmethod
-    def finish(conn, ref, status, latency_ms):
+    def finish(conn, ref, status, latency_ms, unbilled=""):
+        # 保留原预留作为审计依据，仅确认本次无费用。没有实际用量回报不能填 0 Token。
+        if status == "error" and unbilled in {"not_sent", "http_401", "http_402"}:
+            released = conn.execute("""UPDATE ai_attempts SET estimate_micro=0
+                        WHERE attempt_id=? AND status='pending' AND channel='api'
+                        AND received_utc IS NULL AND estimate_micro IS NULL""", (ref,))
+            if released.rowcount:
+                conn.execute("""INSERT INTO ai_route_decisions
+                            (request_id,task_name,provider,reason,created_utc)
+                            SELECT request_id,task_name,provider,?,? FROM ai_attempts WHERE attempt_id=?""",
+                             ("unbilled_" + unbilled, _utc(), ref))
         conn.execute("""UPDATE ai_attempts SET status=?,latency_ms=?
                         WHERE attempt_id=? AND status='pending'""",
                      (status, round(latency_ms), ref))

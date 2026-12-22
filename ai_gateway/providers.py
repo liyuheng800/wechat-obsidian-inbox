@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .usage import Price, Tokens, api_usage, codex_usage, gemini_usage, receipt
 from .types import (
     ProviderAuthError,
+    ProviderNotSentError,
     ProviderQuotaExhaustedError,
     ProviderRateLimitError,
     ProviderTemporaryError,
@@ -92,6 +93,34 @@ def _classify_http_error(code: int, body_text: str) -> Exception:
     if code in (401, 403):
         return ProviderAuthError(f"API 密钥鉴权失败 (HTTP {code}): {body_text[:200]}")
     return ProviderTemporaryError(f"API 请求异常 (HTTP {code}): {body_text[:200]}")
+
+
+def _confirmed_rejection(status: int, raw: str) -> str:
+    """只解释供应商错误信封里的拒绝码和计费元数据，不依据错误文案推断。"""
+    expected = {
+        401: ("invalid_api_key", "authentication_error", "unauthorized"),
+        402: ("insufficient_balance", "payment_required"),
+    }
+    if status not in expected:
+        return ""
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(envelope, dict) or envelope.get("choices"):
+        return ""
+    error = envelope.get("error")
+    if not isinstance(error, dict) or (error.get("code") or error.get("type")) not in expected[status]:
+        return ""
+    if "billed" in envelope and envelope["billed"] is not False:
+        return ""
+    if envelope.get("usage") is not None:
+        # 确实有完整的零用量回报时才允许把 Token 记为 0。
+        tokens = api_usage(envelope)
+        if tokens.state == "complete" and tokens.total == 0:
+            receipt(tokens)
+        return ""
+    return f"http_{status}" if envelope.get("billed") is False else ""
 
 
 async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -570,29 +599,36 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         return 0.85
 
     def _sync_call(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
-        url = f"{self.base_url}/chat/completions"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
-        https = urllib.request.HTTPSHandler(context=self.ssl_ctx)
-        opener = (
-            urllib.request.build_opener(https, _NoRedirect())
-            if self.use_proxy
-            else urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
-        )
+        try:
+            url = f"{self.base_url}/chat/completions"
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                method="POST",
+            )
+            https = urllib.request.HTTPSHandler(context=self.ssl_ctx)
+            opener = (
+                urllib.request.build_opener(https, _NoRedirect())
+                if self.use_proxy
+                else urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
+            )
+        except Exception as exc:
+            raise ProviderNotSentError("API 请求构造失败，未发出") from exc
         try:
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
-            raise _classify_http_error(e.code, body)
+            error = _classify_http_error(e.code, body)
+            if (url.startswith("https://") and self.ssl_ctx.check_hostname
+                    and self.ssl_ctx.verify_mode == ssl.CERT_REQUIRED):
+                error.unbilled_reason = _confirmed_rejection(e.code, body)
+            raise error
         except Exception as e:
             raise ProviderTemporaryError(f"API 网络调用异常：{e}")
 
@@ -613,7 +649,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if image_paths and not self.vision_model:
-            raise ProviderTemporaryError("当前 API 节点未配置视觉模型")
+            raise ProviderNotSentError("当前 API 节点未配置视觉模型")
 
         eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         model = self.vision_model if image_paths else self.text_model

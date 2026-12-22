@@ -2,15 +2,18 @@
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import sys
 import tempfile
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ai_gateway import AdaptiveAIRouter, TaskProfile, request_scope
+from ai_gateway.planning import proposal
 from ai_gateway.providers import CodexCLIProvider, GeminiCLIProvider, LocalOllamaProvider, OpenAICompatibleAPIProvider
 from ai_gateway.types import validate_against_schema
 from ai_gateway.usage import Tokens, codex_usage, gemini_usage
@@ -43,6 +46,45 @@ class MockHTTP:
 
     def read(self):
         return json.dumps(self.response).encode()
+
+
+async def check_api_releases(tmp, remote, policy):
+    denied = {"error": {"code": "invalid_api_key", "message": "PRIVATE"}}
+    depleted = {"error": {"type": "insufficient_balance", "message": "PRIVATE"}}
+    for name, status, body, released in (
+        ("preflight", None, {}, True),
+        ("unauthorized", 401, dict(denied, billed=False), True),
+        ("depleted", 402, dict(depleted, billed=False), True),
+        ("zero_reported", 402, dict(depleted, usage={"prompt_tokens": 0, "completion_tokens": 0}), True),
+        ("no_proof", 401, denied, False),
+        ("not_json", 402, "insufficient_balance", False),
+        ("conflict", 402, dict(depleted, billed=False, usage={"total_tokens": 45}), False),
+        ("wrong_status", 429, dict(denied, billed=False), False),
+        ("network_timeout", None, {}, False),
+    ):
+        db = Database(tmp / name)
+        router = AdaptiveAIRouter(db, {"policy": policy}, providers=[OpenAICompatibleAPIProvider(remote)])
+        if name == "preflight":
+            fault = patch("urllib.request.build_opener", side_effect=ValueError("PRIVATE"))
+        else:
+            error = (TimeoutError("PRIVATE") if not status else
+                     urllib.error.HTTPError("https://example.invalid", status, "error", {},
+                                            io.BytesIO(json.dumps(body).encode())))
+            fault = patch.object(MockHTTP, "open", side_effect=error)
+        with patch("urllib.request.build_opener", return_value=MockHTTP({})), fault:
+            await rejected(router.plan_candidates("study", subject="口算"))
+        with db.read() as conn:
+            row = conn.execute("SELECT * FROM ai_attempts").fetchone()
+            assert row["status"] == "error" and row["reserved_micro"] == 10400
+            assert row["estimate_micro"] == (0 if released else None), name
+            assert router.usage._monthly(conn, row["usage_day"]) == (0 if released else 10400), name
+            if name == "zero_reported":
+                assert row["usage_state"] == "complete" and row["total_tokens"] == 0
+            else:
+                assert row["usage_state"] == "unknown" and row["total_tokens"] is None, name
+                assert "合计 未知 Token" in router.format_usage_report()
+            assert "PRIVATE" not in "\n".join(conn.iterdump())
+    print("✓ 发出前失败和有未计费凭据的拒绝释放预留，普通拒绝、冲突与超时继续占用，未知用量保持空值")
 
 
 async def main(tmp):
@@ -180,6 +222,25 @@ else:
         assert all(r["status"] == "schema_fail" for r in attempts if r["channel"] != "api")
         assert conn.execute("SELECT count(*) FROM ai_route_decisions WHERE reason='budget_block'").fetchone()[0] == 1
     print("✓ 三个非按量节点失败后按量 API 可用，第二次被余额检查拦截")
+
+    limited_db = Database(tmp / "time")
+    limited = AdaptiveAIRouter(limited_db, {"local_ollama": {"enabled": False}, "codex_cli": wrapper,
+                                            "gemini_cli": wrapper, "deepseek_api": remote, "policy": policy})
+    windows = []
+    async def stalled(*, timeout, **kwargs):
+        windows.append(timeout)
+        await asyncio.sleep(20)
+
+    task, system, prompt = proposal("study", (), 1, "口算", 15)
+    task.total_timeout_seconds = 3
+    with patch("ai_gateway.router.proposal", return_value=(task, system, prompt)), \
+            patch("ai_gateway.providers._run_cli_subprocess", side_effect=stalled), \
+            patch("urllib.request.build_opener", return_value=mock):
+        result = await limited.plan_candidates("study", subject="口算")
+    assert len(windows) == 2 and all(0 < w <= 1.1 for w in windows), windows
+    assert result.provider_id == "deepseek_api" and all("timeout" in s for s in result.escalated_from)
+    print("✓ 两个订阅 CLI 均等待超时，仍在总截止时间内保留按量兜底窗口")
+    await check_api_releases(tmp, remote, policy)
 
     class Slow(OpenAICompatibleAPIProvider):
         calls = 0
