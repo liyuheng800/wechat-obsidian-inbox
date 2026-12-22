@@ -93,9 +93,10 @@ class MonitorV3Tests(unittest.TestCase):
         with self.db.tx() as db:
             self._attempt(db, "API", "api", reserved=800000)
             db.execute("""INSERT INTO family_receipts(source,household,member,request_id,received,status,modality,updated)
-                       VALUES ('source','home','me','id','2026-11-17T23:59:59','received','voice','')""")
+                       VALUES ('source','home','me','id','2026-11-17T23:59:59','legacy_started','voice','')""")
             db.executemany("""INSERT INTO family_audit(household,created,decision,request_id)
-                           VALUES ('home','2026-11-18T08:45:00','denied',?)""", [(SECRET,)] * 3)
+                           VALUES ('home','2026-11-18T08:45:00',?,?)""",
+                           [(kind, SECRET) for kind in ("denied", "chat_denied", "unbound")])
             db.execute("""INSERT INTO ai_provider_health(provider_id,status,updated_at)
                        VALUES (?,'exhausted','')""", (SECRET,))
         alarms = monitor.family_checks(self.cfg, self.now)

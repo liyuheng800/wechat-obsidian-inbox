@@ -419,12 +419,13 @@ def family_checks(cfg, now):
         with _family_db(cfg) as db:
             used = UsageLedger._monthly(db, now.date().isoformat())
             stale = db.execute("""SELECT count(*) FROM family_receipts WHERE household=?
-                  AND status='received' AND received<?""", (hid, delay.isoformat())).fetchone()[0]
+                  AND status IN ('received','legacy_started') AND received<?""",
+                  (hid, delay.isoformat())).fetchone()[0]
             unsettled = db.execute("""SELECT count(*) FROM ai_attempts WHERE channel='api'
                   AND estimate_micro IS NULL AND reserved_micro>0 AND started_utc<?""",
                   (delay.astimezone(timezone.utc).isoformat(),)).fetchone()[0]
             denied = db.execute("""SELECT count(*) FROM family_audit WHERE household=?
-                  AND decision IN ('denied','unbound','legacy_denied') AND created>=?""",
+                  AND decision IN ('denied','unbound','legacy_denied','chat_denied') AND created>=?""",
                   (hid, (now - timedelta(minutes=30)).isoformat())).fetchone()[0]
             alarms = {"family_ai": _ai_unhealthy(db, now), "family_queue": stale,
                       "family_budget": limit and used * 5 >= limit * 4,
