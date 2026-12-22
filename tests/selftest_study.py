@@ -88,6 +88,20 @@ class StudyTest(unittest.TestCase):
         self.assertEqual("study_clarify", self.parse("孩子口算改到25:30")["kind"])
         self.assertIn("19:00–19:15 第12页", self.tell("今天只做第12页，读十分钟绘本，别加别的。"))
 
+    def test_questions_and_page_numbers(self):
+        result = self.tell("明早八点交数学练习册第13页", source="ocr", notice_date=self.now.date())
+        self.assertIn("截止 2026-12-16 08:00", result)
+        for text in ("数学做完了吗", "数学做完没有", "孩子数学是不是完成了？", "数学改到八点吗"):
+            self.assertEqual("study_query", self.parse(text)["kind"])
+            self.assertIn("已完成 0/1", self.tell(text))
+        with self.assertRaisesRegex(ValueError, "没有找到"):
+            self.tell("数学第3页做完了")
+        self.tell("孩子数学练习册第3页")
+        self.assertIn("已完成 1/2", self.tell("数学第3页做完了"))
+        self.assertIn("暂停", self.tell("今天先停"))
+        self.assertNotIn("暂停", self.tell("今天恢复学习"))
+        self.assertEqual("study_clarify", self.parse("明早交数学第7页，周五交语文第22页")["kind"])
+
     def test_goal_and_ai(self):
         self.assertEqual("study_clarify", self.study.suggest("朗读", self.now)[0]["kind"])
         self.tell("工作日想让孩子养成每天读书的习惯，家里有这几本书。")

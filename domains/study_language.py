@@ -29,7 +29,7 @@ _DONE = re.compile(r"完成了?|(?:做|读|写|练|背|学|听)完(?:了)?|已�
 _COUNT = re.compile(rf"({_NUMBER})\s*(遍|次|道|题|个单词)")
 _PROGRESS = re.compile(r"(?:又|已经|只|一共|刚刚|累计)?(?:朗读|读|做|写|听|背|练)了|一共|累计|还差")
 _REL_DEADLINE = re.compile(r"(?:今天|今晚|今日|明天|明日|明早|后天|明晚|(?:下|本)?(?:周|星期)[一二三四五六日天])")
-_ASK = re.compile(r"(?:有什么|还有什么|哪些|有什么|查一下|查看|还有多少|还有几|复盘|进度|完成情况|安排了什么|有什么安排|怎么安排|清单|查询|还剩什么|剩下什么|还有啥)")
+_ASK = re.compile(r"(?:有什么|还有什么|哪些|查一下|查看|还有多少|还有几|复盘|进度|完成情况|安排了什么|有什么安排|怎么安排|清单|查询|还剩什么|剩下什么|还有啥)")
 _COMMAND = re.compile(r"^/(?:学习计划|学习复盘|学习|作业)\s*")
 _GOAL = re.compile(r"学习目标|设(?:定|置)?目标|每天|每日|工作日|每晚|每周末|养成")
 _MONEY = re.compile(r"(?:花了|花费|元钱?|块钱|支出|开销|支付|买了|报销|退款)")
@@ -111,7 +111,7 @@ def _deadline(text: str, base: date) -> tuple[str, str, Optional[int]]:
     if not m:
         return "", "", None
     due = _day(m[0], base)
-    stamp = _TIME.search(m[0])
+    stamp = _TIME.search(m[0].replace("明早", "明天早上"))
     return m[0], due.isoformat(), _minute(stamp) if stamp else None
 
 
@@ -167,7 +167,7 @@ def matches_study(text: str, source: str, child_named: bool) -> bool:
     if _MONEY.search(text) and not re.search(r"口算|作业|学习计划|学习目标|练习册", text):
         return False
     return bool(_STUDY.search(text) or child_named or _GOAL.search(text) or _SKIP.search(text) or _DURATION.search(text)
-                or re.search(r"孩子|宝宝|小孩|老师|作业|安排|做完|读完|写完|改到|挪到|先不做|只读了", text))
+                or re.search(r"孩子|宝宝|小孩|老师|作业|安排|做完|读完|写完|完成|提交|交|截止|改到|挪到|先不做|只读了", text))
 
 
 def extract(text: str, today: date, source: str, notice_date: Optional[date],
@@ -185,6 +185,8 @@ def extract(text: str, today: date, source: str, notice_date: Optional[date],
         raise ValueError("通知里的相对日期需要原始日期，请补充老师发通知的日期。")
     deadline, due, due_min = _deadline(text, notice_date or today)
     clean = text.replace(deadline, "") if deadline else text
+    if deadline and _deadline(clean, notice_date or today)[0]:
+        raise ValueError("通知涉及多个截止时间，请按截止时间分别安排。")
     day = _day(clean, notice_date or today)
     if deadline and not (_RELATIVE.search(clean) or _WEEK.search(clean) or _ISO.search(clean)):
         day = today
@@ -194,6 +196,9 @@ def extract(text: str, today: date, source: str, notice_date: Optional[date],
             raise ValueError("涉及多个日期，请分别说明每天的学习安排。")
     base = {"day": day.isoformat()}
     if source == "parent":
+        if ((_DONE.search(clean) or _PROGRESS.search(clean) or _MOVE.search(clean))
+                and re.search(r"[?？]|(?:吗|了吗|了没|没有|没有呢|了没有|了么|了没啊)[。!！]*$|有没有|是否|是不是|能否|可不可以", clean)):
+            return dict(base, kind="study_query", needs_confirmation=False, summary="查看学习计划")
         if not _WEEK.sub("", _ISO.sub("", text)) or (not _DURATION.search(clean) and not _MOVE.search(clean)
                         and (_ASK.search(clean) or re.fullmatch(
                             r"(?:孩子|宝宝|小孩|今天|明天|今日|今晚|昨天|的|学习|安排|任务|作业|计划|情况|看|查|[?？])+", clean))):
@@ -229,6 +234,9 @@ def extract(text: str, today: date, source: str, notice_date: Optional[date],
         if not part or not part.strip():
             continue
         if source == "parent":
+            if re.fullmatch(r"(?:今天|今晚)?(?:继续|恢复)(?:学习|做作业)", part):
+                window["paused"] = False
+                continue
             if _MONEY.search(part):
                 continue
             if _SKIP.search(part):
@@ -302,8 +310,8 @@ def extract(text: str, today: date, source: str, notice_date: Optional[date],
         bits.append(f"最多 {window['minutes']} 分钟")
     if "rest" in window:
         bits.append(f"间隔 {window['rest']} 分钟")
-    if window.get("paused"):
-        bits.append("暂停当天学习")
+    if "paused" in window:
+        bits.append("暂停当天学习" if window["paused"] else "恢复当天学习")
     if skip:
         bits.append("暂缓 " + "、".join(skip))
     return dict(base, kind="study_plan", items=items, window=window, skip=skip, needs_confirmation=True,

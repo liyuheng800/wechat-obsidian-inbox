@@ -41,7 +41,13 @@ def add(state: dict, item: dict) -> bool:
 
 def find(tasks: list[dict], target: str) -> dict:
     key = _key(target)
-    matches = [t for t in tasks if key and key in _key(t["title"])]
+    page = re.fullmatch(r"(.*?)([0-9]+)页", key)
+    if page:
+        page_number = re.compile(rf"(?<![0-9]){page[2]}页")
+        matches = [t for t in tasks if page[1] in _key(t["title"])
+                   and page_number.search(_key(t["title"]))]
+    else:
+        matches = [t for t in tasks if key and key in _key(t["title"])]
     if len(matches) > 1:
         raise ValueError(f"有多项{target}任务，请带上页码或更具体的任务。")
     if not matches:
