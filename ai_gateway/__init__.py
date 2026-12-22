@@ -1,5 +1,8 @@
-"""多因子成本与能力感知的自适应智能 AI 路由网关。"""
+"""家庭 AI 网关。"""
+from .planning import MEAL_INGREDIENTS, STUDY_SUBJECTS
 from .router import AdaptiveAIRouter
 from .types import AIResult, TaskProfile
+from .usage import request_scope
 
-__all__ = ["AdaptiveAIRouter", "AIResult", "TaskProfile"]
+__all__ = ["AdaptiveAIRouter", "AIResult", "TaskProfile", "request_scope",
+           "MEAL_INGREDIENTS", "STUDY_SUBJECTS"]

@@ -5,12 +5,15 @@ import logging
 import math
 import ssl
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from storage.db import Database
 
+from .planning import proposal
+from .usage import UsageLedger, capture_usage, current_request
 from .providers import (
     BaseAIProvider,
     CodexCLIProvider,
@@ -57,6 +60,8 @@ class AdaptiveAIRouter:
             self.providers: List[BaseAIProvider] = list(providers)
         else:
             self.providers = self._build_default_providers(self.cfg, ssl_ctx, use_proxy)
+        self.policy = dict(self.cfg.get("policy") or {})
+        self.usage = UsageLedger(db, self.policy)
         self._sync_health_rows_with_config()
 
     @staticmethod
@@ -143,7 +148,33 @@ class AdaptiveAIRouter:
             return False
         return True
 
-    def score_candidates(self, task: TaskProfile) -> List[Tuple[int, float, BaseAIProvider]]:
+    @staticmethod
+    def _channel(provider: BaseAIProvider) -> str:
+        if isinstance(provider, LocalOllamaProvider):
+            return "local"
+        if isinstance(provider, (CodexCLIProvider, GeminiCLIProvider)):
+            return "cli"
+        if isinstance(provider, OpenAICompatibleAPIProvider):
+            return "api"
+        return "unknown"
+
+    def _permitted(self, p, task, planning):
+        # 只有 plan_candidates 内部构造的标准字段可走外部服务。任务名称不能提升权限。
+        channel = self._channel(p)
+        if channel == "local":
+            return True
+        if not planning or task.privacy == "strict_local":
+            return False
+        if channel == "cli":
+            return (self.policy.get("allow_cli") is True and p.isolated_subscription
+                    and not getattr(p, "extra_args", None))
+        if channel == "api":
+            return (self.policy.get("allow_api") is True and p.price is not None
+                    and p.base_url.startswith("https://") and self.usage.monthly_limit > 0
+                    and self.usage.call_limit > 0)
+        return False
+
+    def score_candidates(self, task: TaskProfile, *, planning=False) -> List[Tuple[int, float, BaseAIProvider]]:
         """
         返回按 (cost_tier ASC, score DESC) 排序的候选节点列表：
         - cost_tier == 0: 免费本地算力与包月沉没成本 CLI（永远排在第一梯队）
@@ -156,7 +187,7 @@ class AdaptiveAIRouter:
         for p in self.providers:
             if not p.is_configured():
                 continue
-            if task.privacy == "strict_local" and "privacy_safe" not in p.capabilities:
+            if not self._permitted(p, task, planning):
                 continue
             cap_fit = p.capability_fit(task.modality, task.complexity)
             if cap_fit <= 0.0:
@@ -173,7 +204,7 @@ class AdaptiveAIRouter:
             sla_ms = 4500.0 if task.latency_sla == "interactive" else 30000.0
             lat_penalty = min(1.0, avg_lat_ms / sla_ms)
 
-            cost_tier = 0 if p.marginal_cost < CASH_COST_TIER_THRESHOLD else 1
+            cost_tier = int(self._channel(p) == "api" or p.marginal_cost >= CASH_COST_TIER_THRESHOLD)
             score = (
                 40.0 * cap_fit
                 - 30.0 * p.marginal_cost
@@ -238,7 +269,8 @@ class AdaptiveAIRouter:
     async def _record_failure(self, provider: BaseAIProvider, err: Exception) -> None:
         now_ts = time.time()
         now_iso = self.db.now_iso()
-        err_msg = str(err)[:300]
+        # 任意错误可能带有原文、图片路径或敏感凭据，禁止记录错误正文。
+        err_msg = self._error_code(err)
         alert_payload: Optional[Tuple[str, str]] = None
 
         with self.db.tx() as conn:
@@ -264,7 +296,7 @@ class AdaptiveAIRouter:
                 if self.alert_callback:
                     alert_payload = (
                         f"⚠️ 知识库 AI 节点需要重新认证：{provider.display_name}",
-                        f"节点 {provider.provider_id} 报错：\n{err_msg}\n\n路由器已自动切换至备用节点，业务未中断。",
+                        f"节点 {provider.provider_id} 报错：\n{err_msg}\n\n将按授权范围选择可用节点，请核对任务结果。",
                     )
             else:
                 new_status = "degraded" if fails >= 3 else "healthy"
@@ -290,36 +322,51 @@ class AdaptiveAIRouter:
         if alert_payload and self.alert_callback:
             try:
                 await asyncio.to_thread(self.alert_callback, alert_payload[0], alert_payload[1])
-            except Exception as cb_err:
-                log.warning("发送 AI 鉴权告警失败：%s", cb_err)
+            except Exception:
+                log.warning("发送 AI 鉴权告警失败")
 
-    def _log_call(
-        self,
-        task: TaskProfile,
-        provider_id: str,
-        escalated_from: Sequence[str],
-        latency_ms: float,
-        status: str,
-        detail: str = "",
-    ) -> None:
+    @staticmethod
+    def _error_code(err):
+        if isinstance(err, ProviderQuotaExhaustedError):
+            return "quota_exhausted"
+        if isinstance(err, ProviderRateLimitError):
+            return "rate_limit"
+        if isinstance(err, ProviderAuthError):
+            return "auth_error"
+        if isinstance(err, asyncio.TimeoutError):
+            return "timeout"
+        return "provider_error"
+
+    def _log_call(self, ref, task, provider, escalated, latency, status, code):
+        # 旧报表仍能按节点统计。明细使用枚举值，不透传供应商响应或领域诊断。
         with self.db.tx() as conn:
+            self.usage.finish(conn, ref, status, latency)
             conn.execute(
                 """INSERT INTO ai_call_logs(
                    created_at, task_name, modality, complexity, chosen_provider,
                    escalated_from, latency_ms, status, detail)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    self.db.now_iso(),
-                    task.task_name,
-                    task.modality,
-                    task.complexity,
-                    provider_id,
-                    ",".join(escalated_from),
-                    round(latency_ms, 1),
-                    status,
-                    detail[:300],
-                ),
+                (self.db.now_iso(), task.task_name, task.modality, task.complexity,
+                 provider.provider_id, ",".join(escalated), round(latency, 1), status, code),
             )
+
+    @staticmethod
+    def _validate(task, data):
+        if not isinstance(data, dict):
+            return "schema_fail", 0.0
+        try:
+            if validate_against_schema(data, task.json_schema):
+                return "schema_fail", 0.0
+            conf = data.get("confidence", 1.0)
+            if (type(conf) not in (int, float) or not 0 <= conf <= 1 or not math.isfinite(conf)):
+                return "invalid_conf", 0.0
+            if conf < task.confidence_threshold:
+                return "low_confidence", conf
+            if task.domain_validator and task.domain_validator(data):
+                return "invariant_fail", conf
+        except Exception:
+            return "invariant_fail", 0.0
+        return "ok", conf
 
     async def execute(
         self,
@@ -328,114 +375,95 @@ class AdaptiveAIRouter:
         user_prompt: str,
         image_paths: Optional[List[Path]] = None,
     ) -> AIResult:
-        candidates = self.score_candidates(task)
+        """原始消息、附件和旧业务的通用入口，只允许本地处理。"""
+        return await self._dispatch(task, system_prompt, user_prompt, image_paths, planning=False)
+
+    async def plan_candidates(self, kind: str, *, ingredients=(), servings=1,
+                              subject="", minutes=20) -> AIResult:
+        """只接受受限枚举和数量，不接受 prompt、原文、附件或任意 schema。"""
+        try:
+            task, system, prompt = proposal(kind, ingredients, servings, subject, minutes)
+        except ValueError:
+            self.usage.decision(current_request(), "planning", "", "invalid_fields")
+            raise
+        return await self._dispatch(task, system, prompt, None, planning=True)
+
+    async def _dispatch(self, task, system, prompt, images, *, planning):
+        request_id, task_id = current_request(), uuid.uuid4().hex
+        candidates = self.score_candidates(task, planning=planning)
+        if planning:
+            for p in self.providers:
+                if p.is_configured() and not self._permitted(p, task, planning):
+                    self.usage.decision(request_id, task.task_name, p.provider_id, "policy_block")
         if not candidates:
-            raise RuntimeError(
-                "当前没有可用的 AI 算力节点（请检查本地 Ollama、Codex/Gemini CLI 或 API 配置，或查看 /AI状态）。"
-            )
-
-        chain_deadline = time.monotonic() + max(5.0, float(task.total_timeout_seconds or 240.0))
-        escalated_from: List[str] = []
-        diagnostic_feedback = ""
-        last_err = ""
-
-        for _tier, _score, provider in candidates:
-            remaining = chain_deadline - time.monotonic()
-            if remaining <= 0.5:
-                last_err = f"超出任务总截止时间预算 ({task.total_timeout_seconds:.0f}s)"
+            self.usage.decision(request_id, task.task_name, "", "no_candidate")
+            raise RuntimeError("当前没有可用且已授权的 AI 节点，请检查本地模型或 /AI状态。")
+        deadline = time.monotonic() + max(1.0, float(task.total_timeout_seconds or 240))
+        escalated = []
+        last = "no_candidate"
+        for _, _, provider in candidates:
+            if len(escalated) >= 3:
                 break
-
+            remaining = deadline - time.monotonic()
+            if remaining < 0.5:
+                last = "timeout"
+                break
             start_epoch = self._check_provider_ready_epoch(provider.provider_id)
-            if start_epoch is None:
+            if start_epoch is None or not self._permitted(provider, task, planning):
                 continue
 
-            t0 = time.monotonic()
-            effective_prompt = user_prompt
-            if diagnostic_feedback:
-                effective_prompt += (
-                    f"\n\n【重要修正要求】上一节点输出存在以下问题，请严格修正：\n{diagnostic_feedback}"
-                )
+            channel = self._channel(provider)
+            price = provider.price if channel == "api" else None
+            model = getattr(provider, "model", "") or getattr(provider, "text_model", "")
+            ref = self.usage.start(request_id, task_id, task.task_name, len(escalated) + 1,
+                                   provider.provider_id, channel, model, price)
+            if ref is None:
+                last = "budget_block"
+                self.usage.decision(request_id, task.task_name, provider.provider_id, last)
+                continue
+            start = time.monotonic()
+            status = code = "cancelled"
+
+            # 固定住本次尝试的引用，避免超时后工作线程误记到下一次调用。
+            def on_receipt(tokens, ref=ref, price=price):
+                self.usage.save_receipt(ref, tokens, price)
             try:
-                data = await provider.generate_json(
-                    system_prompt=system_prompt,
-                    user_prompt=effective_prompt,
-                    schema=task.json_schema,
-                    image_paths=image_paths,
-                    timeout_override=remaining,
-                )
-                lat_ms = (time.monotonic() - t0) * 1000.0
-            except Exception as e:
-                lat_ms = (time.monotonic() - t0) * 1000.0
-                await self._record_failure(provider, e)
-                self._log_call(task, provider.provider_id, escalated_from, lat_ms, "error", str(e))
-                escalated_from.append(f"{provider.provider_id}(error)")
-                last_err = f"{provider.display_name}: {e}"
-                continue
+                with capture_usage(on_receipt):
+                    # 不向下一节点附加失败的原文或领域校验详情。
+                    data = await asyncio.wait_for(provider.generate_json(
+                        system_prompt=system, user_prompt=prompt, schema=task.json_schema,
+                        image_paths=images, timeout_override=remaining), timeout=remaining)
+                status, conf = self._validate(task, data)
+                code = status
+            except Exception as exc:
+                code = self._error_code(exc)
+                status = "error"
+                await self._record_failure(provider, exc)
+            finally:
+                latency = (time.monotonic() - start) * 1000
+                self._log_call(ref, task, provider, escalated, latency, status, code)
+            if status != "error":
+                # 节点正常返回与业务校验通过独立统计。
+                self._record_success(provider.provider_id, latency, start_epoch)
+            if status == "ok":
+                return AIResult(data=data, provider_id=provider.provider_id, latency_ms=latency,
+                                escalated_from=escalated, confidence=conf)
+            escalated.append(f"{provider.provider_id}({code})")
+            last = code
+        raise RuntimeError(f"本次模型任务未完成（{last}），请检查 /AI状态。")
 
-            # 质量门禁 1：全深度递归 Schema 与数值合法性校验
-            schema_err = validate_against_schema(data, task.json_schema)
-            if schema_err:
-                self._log_call(task, provider.provider_id, escalated_from, lat_ms, "schema_fail", schema_err)
-                escalated_from.append(f"{provider.provider_id}(schema)")
-                diagnostic_feedback = f"JSON Schema 校验未通过：{schema_err}"
-                last_err = diagnostic_feedback
-                continue
-
-            # 质量门禁 2：全节点统一置信度校验（凡提供或要求 confidence 的任务对所有节点一致把关）
-            conf = 1.0
-            has_conf_field = "confidence" in data and data["confidence"] is not None
-            schema_requires_conf = bool(
-                task.json_schema and "confidence" in ((task.json_schema.get("properties") or {}))
-            )
-            if has_conf_field or schema_requires_conf:
-                raw_c = data.get("confidence")
-                if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)) or not math.isfinite(float(raw_c)) or not (0.0 <= float(raw_c) <= 1.0):
-                    self._log_call(task, provider.provider_id, escalated_from, lat_ms, "invalid_conf", str(raw_c))
-                    escalated_from.append(f"{provider.provider_id}(invalid_conf)")
-                    diagnostic_feedback = "confidence 字段必须是 0.0 到 1.0 之间的合法数值。"
-                    last_err = diagnostic_feedback
-                    continue
-                conf = float(raw_c)
-                if conf < task.confidence_threshold:
-                    self._record_success(provider.provider_id, lat_ms, start_epoch)
-                    self._log_call(
-                        task, provider.provider_id, escalated_from, lat_ms, "low_confidence", f"conf={conf:.2f}"
-                    )
-                    escalated_from.append(f"{provider.provider_id}(conf={conf:.2f})")
-                    diagnostic_feedback = "任务语义较复杂，请给出高置信度完整结构化结果。"
-                    last_err = f"{provider.display_name} 置信度不足 ({conf:.2f} < {task.confidence_threshold})"
-                    continue
-
-            # 质量门禁 3：领域业务不变量校验（同步捕获校验函数内部异常转为质量失败升阶）
-            if task.domain_validator:
-                try:
-                    domain_err = task.domain_validator(data)
-                except Exception as val_exc:
-                    domain_err = f"业务校验异常：{val_exc}"
-                if domain_err:
-                    self._log_call(task, provider.provider_id, escalated_from, lat_ms, "invariant_fail", domain_err)
-                    escalated_from.append(f"{provider.provider_id}(invariant)")
-                    diagnostic_feedback = f"违反家庭业务硬约束：{domain_err}"
-                    last_err = diagnostic_feedback
-                    continue
-
-            self._record_success(provider.provider_id, lat_ms, start_epoch)
-            self._log_call(task, provider.provider_id, escalated_from, lat_ms, "ok")
-            return AIResult(
-                data=data,
-                provider_id=provider.provider_id,
-                latency_ms=lat_ms,
-                escalated_from=escalated_from,
-                confidence=conf,
-            )
-
-        raise RuntimeError(f"所有候选 AI 节点均未能完成任务（最后诊断：{last_err}）")
+    def format_usage_report(self, days=1):
+        """系统级报告，调用方须校验运维权限。"""
+        return self.usage.report(days)
 
     def get_abnormal_alerts_for_report(self) -> List[str]:
         """供 monitor.py 每日早报披露余额耗尽(402)或登录失效(auth_error)的 AI 节点。"""
         health_map = self._load_health_map()
         now_ts = time.time()
         notes: List[str] = []
+        warning = self.usage.budget_warning()
+        if warning:
+            notes.append(warning)
         for p in self.providers:
             if not p.is_configured():
                 continue
@@ -445,7 +473,7 @@ class AdaptiveAIRouter:
             if st == "exhausted":
                 notes.append(f"🛑 AI 节点 {p.display_name} 余额已耗尽自动熔断保护（充值或更新配置后自动恢复）")
             elif st == "auth_error" and cd > now_ts:
-                notes.append(f"⚠️ AI 节点 {p.display_name} 登录态或密钥失效：{h.get('last_error', '')[:80]}")
+                notes.append(f"⚠️ AI 节点 {p.display_name} 登录态或密钥失效")
         return notes
 
     def format_status_report(self, since_date: Optional[str] = None) -> str:
@@ -464,16 +492,18 @@ class AdaptiveAIRouter:
 
             if not cfg_ok:
                 badge = "⚪ 未启用/未安装"
+            elif not self._permitted(p, TaskProfile("status"), True):
+                badge = "未授权或缺少安全配置"
             elif st == "exhausted":
                 badge = "🛑 余额耗尽已熔断保护(402)"
             elif cd > now_ts:
                 rem_m = int((cd - now_ts) / 60) + 1
                 badge = f"⏳ 冷却中({st}, 剩 {rem_m} 分钟)"
             else:
-                badge = "✅ 在线健康"
+                badge = "未冷却" if calls else "已配置，暂无样本"
             lines.append(
                 f"- {p.display_name} (`{p.provider_id}`)：{badge}｜{tier_label}(权重 {p.marginal_cost:.2f})"
-                + (f"｜成功 {succ}/{calls}｜均耗 {lat:.0f}ms" if calls else "")
+                + (f"｜服务返回 {succ}/{calls}｜平滑耗时 {lat:.0f}ms" if calls else "")
             )
 
         day_prefix = since_date or datetime.now().strftime("%Y-%m-%d")

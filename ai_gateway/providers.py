@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -12,9 +13,11 @@ import ssl
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from .usage import Price, Tokens, api_usage, codex_usage, gemini_usage, receipt
 from .types import (
     ProviderAuthError,
     ProviderQuotaExhaustedError,
@@ -27,7 +30,8 @@ from .types import (
 
 def _build_cli_env() -> Dict[str, str]:
     """为 launchd 后台守护进程补齐 Homebrew / ~/.local/bin / nvm / npm 全局路径，防止 `env: node` 找不到可执行文件。"""
-    env = dict(os.environ)
+    # 模型子进程只接收运行所需的最少环境，不能继承机器人、邮箱或 API 的密钥。
+    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
     extra_dirs: List[str] = [
         str(Path.home() / ".local/bin"),
         "/opt/homebrew/bin",
@@ -133,13 +137,16 @@ async def _run_cli_subprocess(
     cwd: Optional[Path] = None,
 ) -> Tuple[int, str, str]:
     """在独立进程会话中运行 CLI，支持超时与协程取消时的进程组完整清理回收。"""
+    env = _build_cli_env()
+    if cwd is not None:
+        env.update(HOME=str(cwd), TMPDIR=str(cwd), CODEX_HOME=str(cwd / ".codex"))
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(cwd) if cwd else None,
-        env=_build_cli_env(),
+        env=env,
         start_new_session=True,
     )
     try:
@@ -209,6 +216,21 @@ class BaseAIProvider:
         raise NotImplementedError
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _loopback(endpoint: str) -> bool:
+    try:
+        u = urlsplit(endpoint)
+        return (u.scheme in ("http", "https") and not u.username and not u.password
+                and not u.query and not u.fragment
+                and (u.hostname == "localhost" or ipaddress.ip_address(u.hostname or "").is_loopback))
+    except ValueError:
+        return False
+
+
 class LocalOllamaProvider(BaseAIProvider):
     """Tier 1 本地零成本小模型节点（如 Mac mini 16GB+ 上的 Ollama Qwen3-4B，空闲 5 分钟释放内存）。"""
 
@@ -223,9 +245,14 @@ class LocalOllamaProvider(BaseAIProvider):
         self.model = str(cfg.get("model", "qwen3:4b")).strip()
         self.keep_alive = str(cfg.get("keep_alive", "5m")).strip()
         self.timeout = float(cfg.get("timeout_seconds", 25))
+        self.capabilities = set(type(self).capabilities)
+        if cfg.get("vision", "vl" in self.model.lower()) is True:
+            self.capabilities.add("vision")
 
     def is_configured(self) -> bool:
-        return self.enabled and bool(self.endpoint and self.model)
+        return (self.enabled and _loopback(self.endpoint)
+                and bool(re.fullmatch(r"[A-Za-z0-9_.:/-]+", self.model))
+                and "cloud" not in self.model.lower())
 
     def config_fingerprint(self) -> str:
         raw = f"ollama|{self.enabled}|{self.endpoint}|{self.model}"
@@ -233,7 +260,7 @@ class LocalOllamaProvider(BaseAIProvider):
 
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision":
-            return 0.0
+            return 1.0 if "vision" in self.capabilities else 0.0
         if complexity == "low":
             return 1.00
         if complexity == "medium":
@@ -248,7 +275,7 @@ class LocalOllamaProvider(BaseAIProvider):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         try:
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
@@ -259,6 +286,8 @@ class LocalOllamaProvider(BaseAIProvider):
             raise ProviderTemporaryError(f"连接本地 Ollama 失败：{e}")
 
         parsed = json.loads(raw)
+        receipt(Tokens.parse(parsed.get("prompt_eval_count"), parsed.get("eval_count"),
+                             cached=parsed.get("prompt_eval_cached_count"), model=parsed.get("model")))
         content = ((parsed.get("message") or {}).get("content")) or parsed.get("response") or ""
         return extract_json_object(content)
 
@@ -270,8 +299,10 @@ class LocalOllamaProvider(BaseAIProvider):
         image_paths: Optional[List[Path]] = None,
         timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
-        if image_paths:
-            raise ProviderTemporaryError("本地文本小模型不支持图片输入")
+        if not self.is_configured():
+            raise ProviderTemporaryError("仅支持已启用的本机 Ollama 节点")
+        if image_paths and "vision" not in self.capabilities:
+            raise ProviderTemporaryError("当前本地模型未启用视觉能力")
         eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         schema_hint = ""
         if schema:
@@ -287,6 +318,11 @@ class LocalOllamaProvider(BaseAIProvider):
             ],
             "options": {"temperature": 0.2},
         }
+        if image_paths:
+            if len(image_paths) > 12 or sum(p.stat().st_size for p in image_paths) > 32 * 1024 * 1024:
+                raise ProviderTemporaryError("图片或视频帧超出本地处理上限")
+            payload["messages"][1]["images"] = await asyncio.to_thread(
+                lambda: [base64.b64encode(p.read_bytes()).decode("ascii") for p in image_paths])
         return await asyncio.to_thread(self._sync_call, payload, max(1.0, eff_timeout))
 
 
@@ -301,6 +337,7 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
     def __init__(self, cfg: Dict[str, Any]):
         self.enabled = bool(cfg.get("enabled", True))
         raw_cmd = str(cfg.get("command", "codex")).strip()
+        self.isolated_subscription = cfg.get("isolated_subscription") is True and os.path.isabs(raw_cmd)
         self.command = self._resolve_bin(raw_cmd)
         self.model = str(cfg.get("model", "")).strip()
         self.timeout = float(cfg.get("timeout_seconds", 180))
@@ -353,6 +390,7 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
                     "-s",
                     "read-only",
                     "--ephemeral",
+                    "--json",
                     "--skip-git-repo-check",
                     "--color",
                     "never",
@@ -383,10 +421,13 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
                     timeout=eff_timeout,
                     cwd=tmp_p,
                 )
+                receipt(codex_usage(stdout_txt))
                 if rc != 0:
                     raise _classify_cli_error(rc, stderr_txt or stdout_txt)
 
-                raw_out = out_file.read_text("utf-8") if out_file.exists() else stdout_txt
+                if not out_file.is_file() or out_file.is_symlink():
+                    raise ProviderTemporaryError("CLI 未提供最终结果")
+                raw_out = out_file.read_text("utf-8")
                 try:
                     return extract_json_object(raw_out)
                 except ValueError as e:
@@ -404,6 +445,7 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
     def __init__(self, cfg: Dict[str, Any]):
         self.enabled = bool(cfg.get("enabled", True))
         raw_cmd = str(cfg.get("command", "gemini")).strip()
+        self.isolated_subscription = cfg.get("isolated_subscription") is True and os.path.isabs(raw_cmd)
         self.command = CodexCLIProvider._resolve_bin(raw_cmd)
         self.model = str(cfg.get("model", "")).strip()
         self.extra_args = [str(a) for a in (cfg.get("args") or [])]
@@ -441,7 +483,7 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
         async with self._get_semaphore():
             with tempfile.TemporaryDirectory(prefix="kb_gemini_") as tmpdir:
                 tmp_p = Path(tmpdir)
-                args = [self.command]
+                args = [self.command, "--output-format", "json"]
                 if self.model:
                     args.extend(["-m", self.model])
                 if self.extra_args:
@@ -469,6 +511,15 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
                     timeout=eff_timeout,
                     cwd=tmp_p,
                 )
+                try:
+                    envelope = json.loads(stdout_txt)
+                except ValueError:
+                    envelope = {}
+                if isinstance(envelope, dict) and ("response" in envelope or "error" in envelope):
+                    receipt(gemini_usage(envelope.get("stats")))
+                    if rc or envelope.get("error"):
+                        raise _classify_cli_error(rc, stderr_txt or stdout_txt)
+                    stdout_txt = envelope.get("response", "")
                 if rc != 0:
                     raise _classify_cli_error(rc, stderr_txt or stdout_txt)
                 try:
@@ -491,6 +542,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         self.api_key = str(cfg.get("api_key", "")).strip()
         self.text_model = str(cfg.get("text_model", "deepseek-chat")).strip()
         self.vision_model = str(cfg.get("vision_model", "")).strip()
+        self.price = Price.load(cfg)
         self.marginal_cost = float(cfg.get("marginal_cost", 0.65))
         self.timeout = float(cfg.get("timeout_seconds", 40))
         self.ssl_ctx = ssl_ctx or ssl.create_default_context()
@@ -534,9 +586,9 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         )
         https = urllib.request.HTTPSHandler(context=self.ssl_ctx)
         opener = (
-            urllib.request.build_opener(https)
+            urllib.request.build_opener(https, _NoRedirect())
             if self.use_proxy
-            else urllib.request.build_opener(urllib.request.ProxyHandler({}), https)
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
         )
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -548,6 +600,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             raise ProviderTemporaryError(f"API 网络调用异常：{e}")
 
         parsed = json.loads(raw)
+        receipt(api_usage(parsed))
         choices = parsed.get("choices") or []
         if not choices:
             raise ProviderTemporaryError(f"API 未返回有效 choices：{raw[:200]}")
@@ -587,4 +640,6 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
         }
+        if self.price is not None:
+            payload["max_tokens"] = self.price.max_tokens
         return await asyncio.to_thread(self._sync_call, payload, max(1.0, eff_timeout))

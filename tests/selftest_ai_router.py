@@ -24,6 +24,16 @@ from domains.kitchen import MENU_PLAN_SCHEMA  # noqa: E402
 from storage.db import Database  # noqa: E402
 
 
+class OfflineRouter(AdaptiveAIRouter):
+    """旧版回归使用本机模拟 HTTP 及可执行脚本，无外部服务和费用。
+
+    保留跨适配器回退、阶梯排序与错误恢复测试。生产外发边界由 selftest_usage.py 验证。
+    """
+    @staticmethod
+    def _channel(provider):
+        return "local"
+
+
 class MockAIServers(BaseHTTPRequestHandler):
     ollama_mode = "fast_ok"
     deepseek_mode = "ok"
@@ -205,7 +215,7 @@ else:
             "marginal_cost": 0.65,
         },
     }
-    router = AdaptiveAIRouter(db, ai_cfg=ai_cfg)
+    router = OfflineRouter(db, ai_cfg=ai_cfg)
 
     # ── 1. 低复杂度纯文本优先命中 0 成本 local_ollama ──
     t_low = TaskProfile(task_name="simple_parse", modality="text", complexity="low")
@@ -292,7 +302,7 @@ else:
     MockAIServers.deepseek_mode = "ok"
     ai_cfg_recharged = json.loads(json.dumps(ai_cfg))
     ai_cfg_recharged["deepseek_api"]["api_key"] = "sk-recharged-new-key"
-    router2 = AdaptiveAIRouter(db, ai_cfg=ai_cfg_recharged)
+    router2 = OfflineRouter(db, ai_cfg=ai_cfg_recharged)
     r6 = await router2.execute(t_menu, "充值后自动恢复", "无需手动重置即可恢复")
     assert r6.provider_id == "deepseek_api", r6
     print("✓ 6. 现金兜底、402 熔断保护与更换配置指纹自动解冻恢复全部通过")
