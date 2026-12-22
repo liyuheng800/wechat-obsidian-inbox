@@ -104,12 +104,16 @@ class MenuDelivery:
         return bool(conn.execute("SELECT 1 FROM meal_plan_items WHERE plan_id=? AND meal_date=?",
                                  (pid, day)).fetchone())
 
-    def _claim(self, scope, target: Target, retry_only: bool, *, shopping_check=None):
+    def _claim(self, scope, target: Target, retry_only: bool, *, shopping_check=None, schedule_version=None):
         key = scope + (target[0], self._key(target))
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if key[-1] not in self._targets(conn):
                 return None
+            if schedule_version is not None:
+                row = conn.execute("SELECT schedule_ver FROM households WHERE id=?", (self.hid,)).fetchone()
+                if not row or row[0] != schedule_version:
+                    return None
             if scope[3] == "shopping":
                 if target[0] != "uid" or not shopping_check or not shopping_check(conn, target):
                     return None
@@ -151,6 +155,7 @@ class MenuDelivery:
             return 0
         scope = self._scope(bundle, day)
         meals = [m for m in bundle["items"] if day is None or m["meal_date"] == scope[4]]
+        schedule_version = self.kitchen.identity.get_schedule_version()
         if not meals or self.kitchen.validate_bundle(bundle):
             return 0
         title = f"{day or bundle['week_key']} {'今日' if day else '一周'}菜单 · 第{scope[2]}版"
@@ -162,7 +167,7 @@ class MenuDelivery:
             targets = self._targets(conn)
         attempts = 0
         for target, _ in targets.values():
-            claim = self._claim(scope, target, retry_only)
+            claim = self._claim(scope, target, retry_only, schedule_version=schedule_version)
             if claim is None:
                 continue
             attempt, token = claim
@@ -231,6 +236,8 @@ class MenuDelivery:
                 return None
             plan = conn.execute("SELECT * FROM meal_plans WHERE id=?", (row["plan_id"],)).fetchone()
             bundle = self.kitchen._hydrate_bundle(conn, plan)
+        if self.kitchen.validate_bundle(bundle):
+            return None
         if daily:
             bundle["items"] = [m for m in bundle["items"] if m["meal_date"] == row["day"]]
             bundle["video_path"] = ""

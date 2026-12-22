@@ -121,7 +121,7 @@ class KitchenHubController:
             port=web_port,
             media_cache_root=self.db.media_cache_dir,
             token_getter=self.identity.get_share_token,
-            bundle_getter=self.kitchen.get_elder_web_bundle,
+            bundle_getter=lambda: self.kitchen.get_published_bundle_for_date(date.today()),
             household_name_getter=lambda: self.identity.household_name,
             allowed_media_getter=self.get_allowed_published_media,
             public_base_url=pub_url,
@@ -599,7 +599,13 @@ class KitchenHubController:
         week_key = bundle["week_key"]
         source_uid = bundle["id"]
         if bundle["status"] == "published":
-            return "该版本已定稿发布，无需重复推送。\n" + self.deliveries.report(bundle, None)
+            # Recover a crash between publication and the first outbound claim.
+            if any(status == "pending" for _, status, _ in self.deliveries.results(bundle, None)):
+                await asyncio.to_thread(self.deliveries.dispatch, bundle, None, self.mobile_reachable_elder_url())
+            note = "该版本已定稿发布。"
+            if not bundle["obsidian_path"]:
+                note += self._project_published(bundle)
+            return note + "\n" + self.deliveries.report(bundle, None)
 
         # 若定稿源是草稿，先同步最新排班与最新库存差额
         if bundle["status"] == "draft":
@@ -621,10 +627,15 @@ class KitchenHubController:
         if bundle["week_end"] < date.today().isoformat():
             return "该周已结束，请重新生成本周或下周菜单。"
 
-        assets = await self.media.build_plan_media_assets(
-            bundle,
-            household_id=self.identity.household_id,
-        )
+        try:
+            assets = await self.media.build_plan_media_assets(
+                bundle,
+                household_id=self.identity.household_id,
+            )
+        except Exception as exc:
+            log.warning("菜单媒体生成异常，保留文字版 (%s)", type(exc).__name__)
+            assets = {"item_assets": {}, "video_rel": "", "video_failed": True,
+                      "tts_degraded_count": len(bundle["items"])}
 
         pub_uid = self.kitchen.make_plan_uid(week_key, "published")
         now_iso = self.db.now_iso()
@@ -654,7 +665,7 @@ class KitchenHubController:
                     bundle["low_stock_alert"],
                     bundle["low_stock_reason"],
                     bundle["plan_json"],
-                    bundle.get("obsidian_path") or "",
+                    "",
                     assets["video_rel"],
                     bundle["created_at"],
                     now_iso,
@@ -686,7 +697,9 @@ class KitchenHubController:
             if source_uid != pub_uid:
                 conn.execute("DELETE FROM meal_plans WHERE id = ?", (source_uid,))
 
-        pub_bundle = self.kitchen.get_plan_bundle(pub_uid) or bundle
+        pub_bundle = self.kitchen.get_plan_bundle(pub_uid)
+        if not pub_bundle or pub_bundle["revision"] != bundle["revision"]:
+            return "已出现更新的定稿版本，当前版本停止推送。"
         mobile_url = self.mobile_reachable_elder_url()
         display_url = mobile_url or (self.web_server.local_elder_menu_url() if self.web_enabled else "")
         video_http_url = (
@@ -696,28 +709,14 @@ class KitchenHubController:
         )
         mobile_video_url = video_http_url if mobile_url else ""
 
-        md_path = self.projector.project_weekly_menu(
-            pub_bundle,
-            elder_url=display_url,
-            video_url=mobile_video_url or video_http_url,
-        )
-        self.projector.project_inventory_snapshot(self.kitchen)
-        self.projector.project_schedule_snapshot(self.identity)
-
-        with self.db.tx() as conn:
-            conn.execute(
-                "UPDATE meal_plans SET obsidian_path = ? WHERE id = ?",
-                (md_path.relative_to(self.projector.vault_root).as_posix(), pub_uid),
-            )
-
+        projection = self._project_published(pub_bundle)
         await asyncio.to_thread(self.deliveries.dispatch, pub_bundle, None, mobile_url)
         if self.shopping.buyers:
             await asyncio.to_thread(self.shopping.remind, date.today(), pub_bundle)
 
-        rel_md = md_path.relative_to(self.projector.vault_root).as_posix()
         lines = [
             f"🎉 【{week_key} 一周菜单已定稿发布（第 {pub_bundle.get('revision', 1)} 版）】",
-            f"📒 已归档至 Obsidian：`{rel_md}`",
+            projection,
         ]
         if mobile_url:
             lines.append(f"🔊 老人超大字有声轮播页（手机可直接打开）：\n{mobile_url}")
@@ -744,6 +743,25 @@ class KitchenHubController:
         lines.append(self.deliveries.report(pub_bundle, None))
         lines.append("通道受理不代表已阅读或收听。明确失败可用 /补发菜单，状态未知请先核实。")
         return "\n".join(lines)
+
+    def _project_published(self, bundle: dict) -> str:
+        try:
+            md_path = self.projector.project_weekly_menu(
+                bundle,
+                elder_url=self.elder_url() if self.web_enabled else "",
+                video_url=self.web_server.public_or_local_video_url(bundle["video_path"]) if self.web_enabled else "",
+            )
+            self.projector.project_inventory_snapshot(self.kitchen)
+            self.projector.project_schedule_snapshot(self.identity)
+            rel = md_path.relative_to(self.projector.vault_root).as_posix()
+            with self.db.tx() as conn:
+                conn.execute("""UPDATE meal_plans SET obsidian_path=?
+                    WHERE id=? AND household_id=? AND revision=? AND status='published'""",
+                             (rel, bundle["id"], self.identity.household_id, bundle["revision"]))
+            return f"📒 已归档至 Obsidian：`{rel}`"
+        except Exception as exc:
+            log.warning("菜单投影未完成 (%s)", type(exc).__name__)
+            return "菜单已保存在本机，Obsidian 同步未完成。可对该周再次执行 /定稿 修复。"
 
     def push_daily_meal_card(self, target_date: Optional[date] = None) -> bool:
         """The scheduler supplies its current local day for lookup, content and deduplication."""

@@ -189,10 +189,30 @@ class DeliveryTest(unittest.TestCase):
         self.assertIsNotNone(self.menu.get_plan_bundle(draft["id"]))
         self.assertEqual([], self.calls)
 
+    def test_text_publication_survives_media_and_projection_errors(self):
+        draft = self.seed(self.monday, "draft")
+        with self.hub.db.tx() as conn:
+            conn.execute("UPDATE meal_plans SET revision=2 WHERE id=?", (draft["id"],))
+        with patch.object(self.hub.media, "build_plan_media_assets", AsyncMock(side_effect=OSError)), \
+             patch.object(self.hub.projector, "project_weekly_menu", side_effect=OSError):
+            result = asyncio.run(self.hub.publish_and_deliver_latest_plan())
+        self.assertIn("已定稿发布", result)
+        self.assertIn("未生成音频", result)
+        self.assertIn("同步未完成", result)
+        self.assertEqual(4, len(self.calls))
+        self.assertIn("已归档", asyncio.run(self.hub.publish_and_deliver_latest_plan()))
+        self.assertEqual(4, len(self.calls))
+        current = self.menu.get_published_bundle_for_date(self.today)
+        self.assertEqual(2, current["revision"])
+        self.assertTrue(current["obsidian_path"])
+        self.assertFalse(current["video_path"])
+
     def test_response_requires_individual_receipt(self):
         b = self.hub.broadcaster
         for reply in ({}, {"code": 1000}, {"code": 1000, "data": [{"uid": "other", "code": 1000}]}):
             self.assertEqual("unknown", b._wx_status(reply, ("uid", "UID_A")))
+        self.assertEqual("unknown", b._wx_status(
+            {"code": 2001, "data": [{"uid": "UID_A", "code": 1000}]}, ("uid", "UID_A")))
         self.responses["UID_B"] = 2002
         result = b.broadcast_menu_card("测试", [], member_wxpusher_uids=["UID_A", "UID_B", "UID_A"])
         self.assertFalse(result["sent"])

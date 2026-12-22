@@ -91,9 +91,12 @@ class FamilyBroadcaster:
         """A missing, mismatched or ambiguous per-target acknowledgement is unsafe to retry."""
         if type(resp.get("code")) is not int:
             return "unknown"
-        if resp["code"] != 1000:
-            return "failed"
         details = resp.get("data")
+        if resp["code"] != 1000:
+            if isinstance(details, list) and any(isinstance(row, dict) and row.get("code") == 1000
+                                                 for row in details):
+                return "unknown"
+            return "failed"
         if not isinstance(details, list) or not details or resp.get("success") is False:
             return "unknown"
         field = "uid" if target[0] == "uid" else "topicId"
@@ -122,7 +125,7 @@ class FamilyBroadcaster:
             btn_html = (
                 f'<a href="{html.escape(elder_url)}" style="display:block;background:#198754;color:#FFF;'
                 f'text-align:center;padding:18px 12px;border-radius:14px;font-size:24px;font-weight:bold;'
-                f'text-decoration:none;margin-bottom:16px;">🔊 点此打开超大字语音播报与菜谱视频</a>'
+                f'text-decoration:none;margin-bottom:16px;">🔊 打开大字菜单</a>'
             )
             if _is_reachable_mobile_url(video_url):
                 btn_html += (

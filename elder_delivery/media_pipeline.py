@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import secrets
 import shutil
 import struct
 import subprocess
@@ -524,7 +525,9 @@ class ElderMediaPipeline:
         week_key = bundle.get("display_id") or bundle.get("week_key") or "plan"
         rev = int(bundle.get("revision") or 1)
         safe_hid = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in household_id) or "home_default"
-        rel_dir = f"{safe_hid}/{week_key}_r{rev}"
+        # Two processes can start rendering the same revision. A losing render
+        # must never replace files already linked by the winning transaction.
+        rel_dir = f"{safe_hid}/{week_key}_r{rev}/{secrets.token_hex(8)}"
         plan_dir = self.cache_root / rel_dir
         plan_dir.mkdir(parents=True, exist_ok=True)
 
