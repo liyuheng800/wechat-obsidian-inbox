@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from ai_gateway.router import AdaptiveAIRouter
+from ai_gateway.usage import current_request
 from domains.identity import WEEKDAYS, IdentityService
 from domains.kitchen import KitchenService
 from domains.projector import VaultProjector
+from domains.shopping import ShoppingService
 from elder_delivery.delivery import MenuDelivery
 from elder_delivery.media_pipeline import ElderMediaPipeline
 from elder_delivery.web_server import ElderMenuWebServer
@@ -35,7 +37,7 @@ KITCHEN_COMMANDS: Set[str] = {
     "生成菜单", "排菜单", "排菜",
     "菜单", "本周菜单", "周菜单",
     "今日菜单", "吃什么", "今天吃什么",
-    "采购单", "备货", "备货单", "买菜",
+    "采购单", "备货", "备货单", "买菜", "待买", "已购",
     "换菜", "替换菜",
     "定稿", "确认菜单", "发布菜单", "推送状态", "补发菜单",
     "ai状态", "路由状态", "ai", "ai重置", "路由重置",
@@ -63,6 +65,8 @@ KITCHEN_HELP = """🍲 家庭智能厨房与适老化有声菜单指南
 /生成菜单 [本周/下周 特殊嘱咐]　生成草稿 + 精确差额采购单
 /换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜
 /采购单 [页码]　查看按超市分区聚合的差额备货单
+/待买 [本周/下周]　查看已定稿菜单还有哪些缺口
+/已购 鸡蛋两个，土豆500克　按实际到货数量入库并重算缺口
 /定稿　正式发布：归档 Obsidian + 生成老人大字有声轮播页与短视频 + 全家自动推送
 /推送状态 [下周]　查看逐个订阅的通道受理状态
 /补发菜单 [下周]　只补发该版本中明确失败的订阅
@@ -84,6 +88,7 @@ class KitchenHubController:
         ssl_ctx: Any = None,
         use_proxy: bool = False,
         alert_callback: Optional[Callable[[str, str], Any]] = None,
+        owner_member_id: str = "me",
     ):
         self.vault_root = Path(vault_root).expanduser()
         self.db = Database(data_dir, vault_dir=self.vault_root)
@@ -103,6 +108,8 @@ class KitchenHubController:
         self.media = ElderMediaPipeline(self.db.media_cache_dir, cfg=menu_push_cfg,
                                         audit_tts=self.deliveries.audit_tts)
         self.menu_push_cfg = menu_push_cfg or {}
+        self.owner_member_id = owner_member_id
+        self.shopping = ShoppingService(self.kitchen, self.deliveries, self.menu_push_cfg)
         web_host = str(self.menu_push_cfg.get("web_host", "127.0.0.1")).strip() or "127.0.0.1"
         web_port = int(self.menu_push_cfg.get("web_port", 8765))
         pub_url = str(self.menu_push_cfg.get("public_base_url", "")).strip()
@@ -402,8 +409,8 @@ class KitchenHubController:
                 if deny_admin:
                     return deny_admin
             self._pending[userid] = {"mode": "ingest_inv", "replace": replace_flag, "ts": time.time()}
-            tip = "（本次将覆盖旧库存）" if replace_flag else "（将在现有库存上累加）"
-            return f"🎙 请直接发送一段**语音**、**文字**或**冰箱/买菜订单照片**{tip}。\n发 `/取消` 可放弃。"
+            mode = "重置全部库存" if replace_flag else "补货累加"
+            return f"🎙 文字或语音按{mode}处理。冰箱照片只校准识别到的食材，未拍到的不会清空。\n发 `/取消` 可放弃。"
 
         if cmd in ("重置库存",):
             deny = self._require_role(userid, bot_owner_uid, min_role="admin")
@@ -460,6 +467,30 @@ class KitchenHubController:
 
         if cmd in ("今日菜单", "吃什么", "今天吃什么"):
             return self.kitchen.format_today_menu(elder_url=self.elder_url() if self.web_enabled else "")
+
+        if cmd in ("待买", "已购"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            if cmd == "待买":
+                if rest not in ("", "本周", "这周", "下周"):
+                    return "用法：/待买 [本周/下周]"
+                return self.shopping.waiting(date.today(), rest)
+            if userid == bot_owner_uid:
+                member = self.owner_member_id
+            else:
+                matched = [m.id for m in self.identity.list_members() if m.weixin_uid == userid]
+                member = matched[0] if len(matched) == 1 else ""
+            async with self._get_write_lock():
+                try:
+                    answer = self.shopping.purchase(member, rest, current_request())
+                except (PermissionError, ValueError) as exc:
+                    return str(exc)
+                try:
+                    self.projector.project_inventory_snapshot(self.kitchen)
+                except Exception:
+                    answer += " 库存已更新，Obsidian 投影需稍后核对。"
+                return answer
 
         if cmd in ("采购单", "备货", "备货单", "买菜"):
             page_num = 1
@@ -680,6 +711,8 @@ class KitchenHubController:
             )
 
         await asyncio.to_thread(self.deliveries.dispatch, pub_bundle, None, mobile_url)
+        if self.shopping.buyers:
+            await asyncio.to_thread(self.shopping.remind, date.today(), pub_bundle)
 
         rel_md = md_path.relative_to(self.projector.vault_root).as_posix()
         lines = [
@@ -721,6 +754,9 @@ class KitchenHubController:
         self.deliveries.dispatch(bundle, day, self.mobile_reachable_elder_url())
         rows = self.deliveries.results(bundle, day)
         return bool(rows) and all(status == "accepted" for _, status, _ in rows)
+
+    def push_shopping_reminder(self, target_date: Optional[date] = None) -> bool:
+        return self.shopping.remind(target_date or date.today())
 
     def delivery_report(self, target_date: Optional[date] = None) -> str:
         day = target_date or date.today()

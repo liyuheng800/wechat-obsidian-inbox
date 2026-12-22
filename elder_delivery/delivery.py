@@ -104,11 +104,16 @@ class MenuDelivery:
         return bool(conn.execute("SELECT 1 FROM meal_plan_items WHERE plan_id=? AND meal_date=?",
                                  (pid, day)).fetchone())
 
-    def _claim(self, scope, target: Target, retry_only: bool):
+    def _claim(self, scope, target: Target, retry_only: bool, *, shopping_check=None):
         key = scope + (target[0], self._key(target))
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not self._current(conn, scope) or key[-1] not in self._targets(conn):
+            if key[-1] not in self._targets(conn):
+                return None
+            if scope[3] == "shopping":
+                if target[0] != "uid" or not shopping_check or not shopping_check(conn, target):
+                    return None
+            elif not self._current(conn, scope):
                 return None
             old = conn.execute("""SELECT status,attempts FROM menu_deliveries
                 WHERE household_id=? AND plan_id=? AND revision=? AND purpose=? AND day=?
@@ -118,7 +123,7 @@ class MenuDelivery:
                     return None
             elif retry_only:
                 return None
-            token = self._token(conn, key)
+            token = self._token(conn, key) if scope[3] != "shopping" else ""
             now = self.db.now_iso()
             attempt = conn.execute("""INSERT INTO menu_push_attempts
                 (household_id,channel,purpose,status,created_at,updated_at)
@@ -168,6 +173,20 @@ class MenuDelivery:
             attempts += 1
         return attempts
 
+    def send_shopping(self, day: date, fingerprint: str, targets: list, lines: list, check) -> bool:
+        """A shopping dispatch can cover multiple weeks. Use the content digest as its plan key."""
+        scope = (self.hid, "shopping:" + fingerprint, 1, "shopping", day.isoformat())
+        for target in targets:
+            claim = self._claim(scope, target, False, shopping_check=check)
+            if claim:
+                status = self.broadcaster.send_target(target, "家庭采购提醒", lines)
+                self._finish(claim[0], status)
+        with self.db.read() as conn:
+            accepted = {r[0] for r in conn.execute("""SELECT target_key FROM menu_deliveries
+                WHERE household_id=? AND plan_id=? AND revision=? AND purpose=? AND day=?
+                AND status='accepted'""", scope)}
+        return bool(targets) and all(self._key(t) in accepted for t in targets)
+
     def results(self, bundle: dict, day: Optional[date]) -> list:
         """Return only current subscriptions. Historical rows remain in the audit tables."""
         scope = self._scope(bundle, day)
@@ -200,7 +219,7 @@ class MenuDelivery:
         with self.db.read() as conn:
             conn.execute("BEGIN")
             row = conn.execute("""SELECT * FROM menu_deliveries WHERE household_id=? AND token_hash=?
-                AND status IN ('accepted','unknown')""", (self.hid, _digest(token))).fetchone()
+                AND purpose IN ('week','day') AND status IN ('accepted','unknown')""", (self.hid, _digest(token))).fetchone()
             if not row or row["target_key"] not in self._targets(conn):
                 return None
             scope = (self.hid, row["plan_id"], row["revision"], row["purpose"], row["day"])
