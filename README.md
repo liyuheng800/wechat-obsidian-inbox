@@ -10,6 +10,12 @@
 
 <!-- 截图位置：wechat-capture.png —— 微信 ClawBot 对话截图，建议放在这里作为首图 -->
 
+## 家庭助手 V3
+
+[工程进度与验收记录](docs/v3-engineering.zh-CN.md) · [产品设计](docs/family-product.zh-CN.md) · [系统架构](docs/family-architecture.zh-CN.md) · [流程图册](output/pdf/family-system-flows.zh-CN.pdf)
+
+家庭助手入口默认关闭。运行 `.venv/bin/python tests/demo_family.py` 可用临时家庭演练语音记账、三餐安排和孩子学习计划。演练使用模拟的微信转写，无需真实账号。
+
 ## 功能
 
 - 📝 **随手记**：在微信里发文字、语音（微信自动转文字）、图片、文件，每条存成一篇独立的 Obsidian 笔记
@@ -17,7 +23,7 @@
 - 📂 **在微信里查看和修改**：`/目录` 浏览、`/搜` 搜索，可以追加（支持语音）、改写、替换、移动、删除。如果笔记在别的设备上改过，修改会被拒绝，避免覆盖
 - 🔄 **多设备实时同步**：Self-hosted LiveSync + 自建 CouchDB + Tailscale，秒级同步，端到端加密
 - 🩺 **无人值守**：每 30 分钟巡检并自动修复，修不好的发邮件告警（可以在微信里弹出）；每天发日报、自动备份；微信会话失效时自动把登录二维码发到邮箱
-- 🧪 **离线测试**：4 套测试，模拟了微信服务器和邮件服务器，不需要任何真实账号就能运行
+- 🧪 **离线测试**：运行 `.venv/bin/python tests/run_all.py` 验证收件、家庭业务、模型和运维，无需真实账号
 
 ## 架构
 
