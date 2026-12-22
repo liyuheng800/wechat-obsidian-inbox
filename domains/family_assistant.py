@@ -58,6 +58,7 @@ class FamilyAssistant:
         self.ledger, self.study = LedgerService(self.db, hid), StudyService(self.db, hid)
         self.intent = FamilyIntent(hub, self.ai, self.ledger, self.study, cfg.family_assistant)
         self._locks = {}
+        self._listed = {}
 
     async def dispatch(self, uid, owner, instance, mid, modality, now, load, legacy, reply):
         actor = self.identity.resolve(uid, owner, instance)
@@ -121,22 +122,33 @@ class FamilyAssistant:
             if not actor.owner:
                 self.store.audit("legacy_denied", trace)
                 return finish(_DENIED, "denied")
+            first = (command or text).lstrip("/").split(maxsplit=1)
+            kitchen = self.hub and ((first and self.hub.is_kitchen_command(first[0].lower()))
+                                    or re.match(r"^(?:食材|库存|加菜)[：:]", text))
+            self.store.features(source, ["厨房" if kitchen else "知识库"])
             self.store.mark(actor, source, "legacy_started")
             result = await legacy(msg, command)
             with self.store.write(actor) as conn:
                 self.store.status(conn, source, "legacy_done")
             return result
 
+        if msg.media and msg.legacy and msg.text and actor.owner and any(
+                tag and tag.lower() in text.lower() for r in self.cfg.routes for tag in r["tags"]):
+            return await original()
         if msg.origin == "failed":
             self._retain(source, msg.files)
             status = "原音已暂存本机。" if msg.files else "未取得原音。"
             return finish(status + "没能听清，请再说一次。", "failed")
         if not msg.media:
-            if msg.uncertain and simple in _APPROVE | _CANCEL | _PART | {"确认定稿"}:
+            if msg.uncertain and (simple in _APPROVE | _CANCEL | _PART or re.search("定稿|确认|取消|照办", simple)):
                 return finish("这段语音未听清，请再确认一次。", "clarify")
             if answer := await self._followup(actor, source, simple, now):
                 return answer
-            if match := _MONITOR.fullmatch(simple):
+            stats_phrase = {"最近七天我用了几次": "使用统计7天", "我今天用了几次": "使用统计",
+                            "今天用了多少token": "AI用量", "最近七天用了多少token": "AI用量7天",
+                            "模型调用情况": "AI用量", "今天有异常吗": "运行告警",
+                            "今天有哪些外部调用": "外发记录"}.get(simple.lower().replace(" ", ""), simple)
+            if match := _MONITOR.fullmatch(stats_phrase):
                 cmd = match[1].lower()
                 days = max(1, min(int(match[2] or 1), 366))
                 if cmd == "使用统计":
@@ -153,6 +165,8 @@ class FamilyAssistant:
                 else:
                     result = self.ai.format_status_report()
                 return finish(result, "stats")
+            if text.startswith("/") and _FAMILY_COMMAND.match(text):
+                msg.legacy = False
             if msg.legacy or (text.startswith("/") and not _FAMILY_COMMAND.match(text)):
                 return await original()
             if not text:
@@ -169,6 +183,7 @@ class FamilyAssistant:
                 action = dict(kind="publish_menu", week=week, version=self._menu_version(bundle),
                               summary=f"定稿 {bundle['week_start']} 至 {bundle['week_end']} 的菜单，"
                                       f"共 {len(bundle['items'])} 餐，按配置通知家人和采购人。")
+                self.store.features(source, ["厨房"])
                 self.store.draft(actor, source, [action], now)
                 return self._summary(trace, [action])
             if cmd:
@@ -176,11 +191,20 @@ class FamilyAssistant:
                     return finish("厨房模块未启用。")
                 return await original(cmd)
             if simple in ("家庭今天", "今天家里还有什么事", "今天家里有什么事") and actor.owner:
+                self.store.features(source, ["学习", "厨房"] if self.hub else ["学习"])
                 return finish(self._today(actor, now))
-        if not msg.media and actor.owner and re.search(r"AI.*(?:学习|作业|活动)|(?:学习|作业).*AI", simple, re.I):
+        if not msg.media and re.search(r"(?:别用|不要|不想|不用|取消|拒绝).*AI.*(?:学习|活动|作业)", simple, re.I):
+            return finish("没有发起 AI 学习规划，已有计划保持不变。")
+        if (not msg.media and actor.owner and not text.startswith("/")
+                and re.search(r"AI.*(?:学习|作业|活动)|(?:学习|作业).*AI", simple, re.I)
+                and not re.search("不用|不想|不要|别用|取消|关闭|拒绝|花了|支出|退款", simple)):
             actions = await self.intent.suggest_study(text, received)
         else:
             actions = await self.intent.parse(actor, text, received, media=msg.media, ocr=msg.ocr, frames=msg.frames)
+        if actions:
+            self.store.features(source, {"流水" if a["kind"] in LEDGER_KINDS else
+                                        "学习" if a["kind"].startswith("study_") else
+                                        "知识库" if a["kind"] == "attachment_note" else "厨房" for a in actions})
         questions = [a["summary"] for a in actions if a["kind"].endswith("_clarify")]
         if questions:
             if len(actions) == 1 and actions[0].get("notice_text"):
@@ -255,13 +279,23 @@ class FamilyAssistant:
     async def _followup(self, actor, source, text, now):
         code = re.fullmatch(r"(.+?)\s*#?([0-9a-fA-F]{6})", text)
         cmd = (code[1] if code else text).lstrip("/").strip()
+        ordinal = re.fullmatch(r"(确认定稿|确认|取消|只记账|只入库)第([一二三四五1-5])(?:个|项|条|张|份)", cmd)
+        if ordinal:
+            cmd = ordinal[1]
         notice = re.fullmatch(r"(?:老师|通知是|是)?(今天|昨天|前天)(?:发的|发来?的?通知|刚发的)?", cmd)
         if not notice and cmd not in _APPROVE | _CANCEL | _PART | {"待确认", "查看待确认", "确认定稿"} and not re.search(
                 r"(?:改成|改为|刚才是|实际是|应该是|送人了|其他照办)|^[零一二三四五六七八九十百两\d.]+[块元]", cmd):
             return None
         rows = self.store.pending(actor, now)
-        if not rows and cmd not in _APPROVE | _PART | {"待确认", "查看待确认", "确认定稿"}:
+        if not rows and cmd not in _APPROVE | _PART | {"待确认", "查看待确认", "确认定稿"} and not ordinal:
             return None
+        order = tuple(r["source"] for r in rows[:5])
+        if ordinal and self._listed.get(actor.account) != order:
+            self.store.mark(actor, source, "followup")
+            return "列表已变化或尚未查看，请先说“查看待确认”，再按顺序确认。"
+        if ordinal:
+            pos = "一二三四五".find(ordinal[2]) if not ordinal[2].isdigit() else int(ordinal[2]) - 1
+            rows = rows[pos:pos + 1]
         if code:
             rows = [r for r in rows if r["request_id"].startswith(code[2].lower())]
         if notice and not any('"notice_text"' in r["actions"] for r in rows):
@@ -270,8 +304,10 @@ class FamilyAssistant:
             self.store.mark(actor, source, "followup")
             if not rows:
                 return "没有符合的待确认事项，可能已处理或过期。"
-            return "请回复“确认 编号”或“取消 编号”。\n" + "\n".join(
-                self._summary(r["request_id"], json.loads(r["actions"])) for r in rows[:5])
+            self._listed[actor.account] = order
+            return "按最新在前，可说“确认第一条”或“取消第二条”，也可以回复编号。\n" + "\n".join(
+                f"第{i}条 " + self._summary(r["request_id"], json.loads(r["actions"]))
+                for i, r in enumerate(rows[:5], 1))
         draft = rows[0]
         actions = json.loads(draft["actions"])
         if cmd in _CANCEL:
@@ -349,7 +385,8 @@ class FamilyAssistant:
                 versions = conn.execute("SELECT inventory_ver, schedule_ver FROM households WHERE id=?",
                                         (actor.household,)).fetchone()
                 for a in actions:
-                    if a["kind"] == "inventory" and a["version"] != versions["inventory_ver"]:
+                    if (a["kind"] == "inventory" and a["version"] != versions["inventory_ver"]
+                            and a.get("signature") != self.intent.stock_signature(conn, a["items"])):
                         raise ValueError("库存已变，请重新盘点。")
                     if a["kind"] == "attendance" and a["version"] != versions["schedule_ver"]:
                         raise ValueError("排班已更新，请重新确认用餐人数。")

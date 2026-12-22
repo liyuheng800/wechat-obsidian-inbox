@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS family_receipts(
     reply_status TEXT NOT NULL DEFAULT 'none'
 );
 CREATE INDEX IF NOT EXISTS family_receipts_by_member ON family_receipts(household,member,received);
+CREATE TABLE IF NOT EXISTS family_features(
+    source TEXT NOT NULL REFERENCES family_receipts(source),
+    feature TEXT NOT NULL, PRIMARY KEY(source,feature)
+);
 CREATE TABLE IF NOT EXISTS family_pending(
     source TEXT PRIMARY KEY REFERENCES family_receipts(source), household TEXT NOT NULL,
     member TEXT NOT NULL, account TEXT NOT NULL, actions TEXT NOT NULL, expires TEXT NOT NULL
@@ -82,6 +86,11 @@ class FamilyStore:
         with self.db.tx() as conn:
             conn.execute("UPDATE family_receipts SET reply_status=? WHERE source=?", (status, source))
 
+    def features(self, source, names):
+        with self.db.tx() as conn:
+            conn.executemany("INSERT OR IGNORE INTO family_features VALUES(?,?)",
+                             [(source, name) for name in names if name in ("流水", "厨房", "学习", "知识库")])
+
     def draft(self, actor, source, actions, now):
         with self.write(actor) as conn:
             self.require_received(conn, actor, source)
@@ -119,21 +128,33 @@ class FamilyStore:
     def report(self, actor, now, days):
         since = (now.date() - timedelta(days=days-1)).isoformat()
         with self.db.read() as conn:
-            rows = conn.execute("""SELECT request_id,status,modality,transcription,action_count,reply_status
-              FROM family_receipts WHERE household=? AND member=? AND received>=?
-              AND status NOT IN ('stats','followup') ORDER BY rowid""",
+            messages = conn.execute("""SELECT request_id,status,modality,transcription,action_count,
+              reply_status,substr(received,1,10) AS day FROM family_receipts
+              WHERE household=? AND member=? AND received>=? AND status NOT IN ('stats','received')
+              ORDER BY rowid""", (actor.household, actor.member, since)).fetchall()
+            features = conn.execute("""SELECT feature, count(DISTINCT request_id) AS n
+              FROM family_features JOIN family_receipts USING(source)
+              WHERE household=? AND member=? AND received>=? GROUP BY feature ORDER BY n DESC,feature""",
               (actor.household, actor.member, since)).fetchall()
+        rows = [r for r in messages if r["status"] != "followup"]
         if not rows:
             return "当前时段还没有可统计的使用记录。"
         requests = {r["request_id"] for r in rows}
-        voice = [r["transcription"] for r in rows if r["modality"] == "voice"]
+        active_days = len({r["day"] for r in rows})
+        detail = "、".join(f"{r['feature']} {r['n']}" for r in features) or "暂无"
+        voice = [r["transcription"] for r in messages if r["modality"] == "voice"]
+        typed = {r["request_id"] for r in messages if r["modality"] == "text"}
+        completed = {r["request_id"] for r in rows if r["status"] == "done" and r["action_count"]}
+        followed = sum(r["status"] == "followup" and r["request_id"] in requests for r in messages)
         return (f"最近{days}天本人发起 {len(requests)} 次，生效动作 {sum(r['action_count'] for r in rows)} 项，"
                 f"待确认 {sum(r['status']=='pending' for r in rows)} 次，"
                 f"待核对 {sum(r['status'] in ('failed','legacy_started') for r in rows)} 次。\n"
+                f"活跃 {active_days} 天。按涉及功能计次，{detail}。\n"
+                f"结构化写入全程无文字输入 {len(completed - typed)}/{len(completed)}，确认或补充消息 {followed} 条。\n"
                 f"语音 {len(voice)} 条，微信转写 {voice.count('weixin')}，"
                 f"本地补转成功 {voice.count('local')}，补转失败 {voice.count('failed')}。"
                 f"图片 {sum(r['modality']=='image' for r in rows)}，视频 {sum(r['modality']=='video' for r in rows)}。\n"
-                f"回复状态未知 {sum(r['reply_status']=='unknown' for r in rows)} 次。")
+                f"回复状态未知 {sum(r['reply_status']=='unknown' for r in messages)} 次。")
 
     def require_received(self, conn, actor, source):
         if not conn.execute("""SELECT 1 FROM family_receipts

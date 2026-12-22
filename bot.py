@@ -102,6 +102,8 @@ class Config:
         self.members = list(raw.get("members") or [])
         self.ai = dict(raw.get("ai") or {})
         self.family_assistant = dict(raw.get("family_assistant") or {})
+        if not isinstance(self.family_assistant.get("enabled", False), bool):
+            raise ValueError("family_assistant.enabled 须为布尔值")
         self.menu_push = dict(raw.get("menu_push") or {})
         self.kitchen_enabled = bool(raw.get("kitchen_enabled", True))
         if BASE_DIR != _CODE_ROOT and "web_port" not in (raw.get("menu_push") or {}):
@@ -317,22 +319,25 @@ USE_SYSTEM_PROXY = False  # 启动时由配置覆盖
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
 
-def download(url: str, timeout=60):
+def download(url: str, timeout=60, *, max_bytes=0):
     req = urllib.request.Request(url, headers={"User-Agent": "wechat-obsidian-inbox/1.0"})
     # 默认绕过系统代理直连；ProxyHandler({}) 表示不使用任何代理
     https = urllib.request.HTTPSHandler(context=SSL_CTX)
     opener = urllib.request.build_opener(https) if USE_SYSTEM_PROXY \
         else urllib.request.build_opener(urllib.request.ProxyHandler({}), https)
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read(), resp.headers.get_filename()
+        data = resp.read(max_bytes + 1) if max_bytes else resp.read()
+        if max_bytes and len(data) > max_bytes:
+            raise ValueError("媒体超出处理上限")
+        return data, resp.headers.get_filename()
 
 
-async def fetch_media(item: dict, kind: str):
+async def fetch_media(item: dict, kind: str, *, max_bytes=0):
     """返回 (明文 bytes, 建议文件名)。"""
     url, aeskey = item.get("url"), item.get("aeskey")
     if not url:
         raise ValueError("消息里没有下载地址")
-    raw, name = await asyncio.to_thread(download, url)
+    raw, name = await asyncio.to_thread(download, url, max_bytes=max_bytes)
     data = decrypt_media(raw, aeskey) if aeskey else raw
     return data, name
 
@@ -497,13 +502,13 @@ class Bot:
         try:
             msg = json.loads(raw)
         except ValueError:
-            log.warning("收到无法解析的数据：%r", raw[:200])
+            log.warning("收到无法解析的数据，长度 %s", len(raw))
             return
         cmd = msg.get("cmd")
         if cmd is None:  # 对我们请求的响应（含心跳）
             self.last_pong = time.monotonic()
             if msg.get("errcode", 0) != 0:
-                log.warning("请求返回错误：%s", msg)
+                log.warning("机器人请求错误码 %s", msg.get("errcode"))
             return
         if cmd == "aibot_msg_callback":
             asyncio.create_task(self.safe(self.on_message(msg)))
@@ -563,7 +568,8 @@ class Bot:
                 origin = ("weixin" if text else "failed") if kind == "voice" else ""
                 return Incoming(text, origin, legacy=self.family_legacy_input(user, text))
             if kind in ("image", "video"):
-                data, _ = await fetch_media(item, kind)
+                limit = 64 if kind == "video" else 16
+                data, _ = await fetch_media(item, kind, max_bytes=(limit << 20) + 32)
                 path = work / ("input.mp4" if kind == "video" else "input" + guess_ext(data))
                 path.write_bytes(data)
                 ocr, frames = await LocalMedia(self.cfg.family_assistant, work).extract([path], work)
@@ -778,6 +784,18 @@ def check(cfg: Config) -> int:
         except Exception as e:
             print(f"✗ 家庭管家数据目录或配置异常：{e}")
             ok = False
+    if cfg.family_assistant.get("enabled"):
+        import importlib.util
+        from domains.local_media import LocalMedia
+        from ai_gateway.providers import LocalOllamaProvider
+        media = LocalMedia(cfg.family_assistant, cfg.data_dir)
+        local = LocalOllamaProvider(cfg.ai.get("local_ollama") or {})
+        print("  家庭助手已开启。仅核对本地依赖和配置，未调用模型及推送服务。")
+        print("  本地意图端点配置", "有效" if local.is_configured() else "未就绪，将使用规则")
+        print("  图像模型配置", "支持" if local.is_configured() and "vision" in local.capabilities else "未启用")
+        print("  微信原音补转", "依赖齐备" if media.can_transcribe and importlib.util.find_spec("pilk")
+              else "未就绪，可继续使用微信已有转写")
+        print("  视频抽帧", "有 FFmpeg" if media.ffmpeg else "未找到 FFmpeg")
     return 0 if ok else 1
 
 

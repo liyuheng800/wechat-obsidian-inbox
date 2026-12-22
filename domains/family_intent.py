@@ -7,8 +7,10 @@ from datetime import timedelta
 
 from ai_gateway import TaskProfile, MEAL_INGREDIENTS, STUDY_SUBJECTS
 from domains.identity import infer_meal_spec
+from domains.family_identity import digest
 from domains.kitchen import normalize_ingredient_name, try_fast_parse_inventory_text
 from domains.ledger import LEDGER_KINDS
+from domains.study_language import ocr_receipt
 
 _SCHEMA = {
     "type": "object", "required": ["document", "actions", "confidence"],
@@ -72,11 +74,21 @@ class FamilyIntent:
             # 网关已记录失败。在没有本地模型时，确定性解析仍可用。
             return {}
 
+    def stock_signature(self, conn, items):
+        # 只比较本次涉及的食材，避免另一份确认单仅改了豆腐也阻止鸡蛋入库。
+        names = sorted({normalize_ingredient_name(i["name"]) for i in items})
+        markers = ",".join("?" for _ in names)
+        rows = conn.execute(f"""SELECT std_name,unit,quantity,status,updated_at FROM ingredients_inventory
+                          WHERE household_id=? AND std_name IN ({markers}) ORDER BY id""",
+                          (self.hub.identity.household_id, *names))
+        return digest(json.dumps([list(row) for row in rows]))
+
     def inventory(self, items, snapshot):
         with self.hub.db.read() as conn:
+            signature = self.stock_signature(conn, items)
             version = conn.execute("SELECT inventory_ver FROM households WHERE id=?",
                                    (self.hub.identity.household_id,)).fetchone()[0]
-        return dict(kind="inventory", items=items, snapshot=snapshot, version=version,
+        return dict(kind="inventory", items=items, snapshot=snapshot, version=version, signature=signature,
                     needs_confirmation=True, summary=("盘点覆盖可见项 " if snapshot else "新增库存 ") +
                     "、".join(f"{i['name']}{i['quantity']:g}{i['unit']}" for i in items))
 
@@ -138,7 +150,7 @@ class FamilyIntent:
         body = (ocr or hints.get("text", ""))[:4096].strip()
         body = re.sub(r"(?m)^(?:图\d+文字|视频\d+语音)[：:]\s*", "", body)
         kind = hints.get("document")
-        if actor.owner and (_HOMEWORK.search(body) or kind == "homework"):
+        if actor.owner and (_HOMEWORK.search(body) or kind == "homework") and not ocr_receipt(body):
             if not body:
                 return []
             issued = None
@@ -150,13 +162,15 @@ class FamilyIntent:
             for a in items:
                 if a["kind"] == "study_clarify" and not issued and re.search("明|昨|今", body) and "日期" in a["summary"]:
                     a["notice_text"] = body
-                    a["notice_day"] = now.date().isoformat()
             return [a for a in items if a["kind"] in ("study_plan", "study_clarify")]
         prices = set(_PRICE.findall(body))
         if prices or kind == "receipt":
             if len(prices) != 1 or re.search("退款|待支付|未支付|支付失败|已取消", body):
                 return [dict(kind="ledger_clarify", summary="无法确认实付金额，请直接说这次花了多少钱。")]
-            return self.ledger.parse("购物花了" + prices.pop() + "元", now)
+            if re.search(r"应用题|数学题|作业题|问[：:]|[?？]", body):
+                return []
+            category = "买书" if re.search("练习册|书店|书城|购书", body) else "购物"
+            return self.ledger.parse(category + "花了" + prices.pop() + "元", now)
         if actor.owner and self.hub and kind == "pantry":
             if items := _photo_items(hints):
                 return [self.inventory(items, True)]

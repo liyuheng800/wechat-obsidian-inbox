@@ -145,8 +145,7 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_and_rollback(self):
         self.assertIn("待确认", await self.send("买了十个鸡蛋花了十八元，今晚我不吃"))
-        with self.db.tx() as conn:
-            conn.execute("UPDATE households SET inventory_ver=inventory_ver+1")
+        self.family.hub.kitchen.upsert_inventory_items([dict(name="鸡蛋", quantity=2, unit="个")])
         self.assertIn("未写入", await self.send("确认"))
         self.assertFalse(self.records())
         self.assertFalse(self.rows("meal_attendance_overrides"))
@@ -267,6 +266,56 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
         for part in ("待确认", "鸡蛋10个", "18.00", "晚餐", "口算"):
             self.assertIn(part, answer)
         self.assertFalse(self.records())
+
+    async def test_no_keyboard_report(self):
+        await self.send("买了十个鸡蛋花了18元", kind="voice")
+        await self.send("确认", kind="voice")
+        answer = await self.send("最近七天我用了几次", kind="voice")
+        for key in ("本人发起 1 次", "流水 1", "厨房 1", "全程无文字输入 1/1", "微信转写 2"):
+            self.assertIn(key, answer)
+        self.assertNotIn("鸡蛋", answer)
+        self.assertIn("AI 用量", await self.send("今天用了多少Token", kind="voice"))
+
+    async def test_multiple_drafts_by_voice(self):
+        for ingredient in ("两个鸡蛋", "两盒豆腐"):
+            await self.send(f"买了{ingredient}", kind="voice")
+        self.assertIn("第1条", await self.send("查看待确认", kind="voice"))
+        self.assertIn("鸡蛋", await self.send("确认第二条", kind="voice"))
+        self.assertIn("已变化", await self.send("确认第一条", kind="voice"))
+        self.assertIn("豆腐", await self.send("确认", kind="voice"))
+
+    async def test_projection_and_incomplete_expense(self):
+        self.assertIn("待补", await self.send("昨天打车三十多"))
+        self.assertIn("待确认", await self.send("昨天打车补记三十五元"))
+        await self.send("确认")
+        self.assertIn("35.00", await self.send("/查账 昨天"))
+        self.assertIn("待确认", await self.send("刚才那条只留日记"))
+        await self.send("确认")
+        self.assertEqual("event", self.records()[0]["kind"])
+        self.assertEqual(1, len(self.records()))
+
+    async def test_book_receipt_is_not_homework(self):
+        with patch.object(wx, "download_media", return_value=b"image"), patch.object(
+            LocalMedia, "extract", new=AsyncMock(return_value=("图1文字：数学练习册\n实付金额 25.80", []))):
+            answer = await self.send("", kind="image")
+            self.assertIn("教育", answer)
+            self.assertIn("25.80", answer)
+            self.assertFalse(self.records())
+            self.assertIn("已记", await self.send("确认"))
+            self.assertFalse(self.rows("study_receipts"))
+
+    async def test_ai_study(self):
+        await self.send("孩子每天读绘本十分钟", kind="voice")
+        self.assertIn("目标", await self.send("确认", kind="voice"))
+        result = SimpleNamespace(data={"suggestions": ["选一个角色讲故事"]})
+        with patch.object(self.family.ai, "plan_candidates", new=AsyncMock(return_value=result)) as proposal:
+            answer = await self.send("让AI安排今天的阅读学习活动", kind="voice")
+            self.assertIn("待确认", answer)
+            self.assertIn("角色", answer)
+            proposal.assert_awaited_once_with("study", subject="阅读", minutes=15)
+            self.assertIn("可选", await self.send("确认", kind="voice"))
+            await self.send("不要让AI安排今天的阅读学习活动")
+            proposal.assert_awaited_once()
 
     async def test_wecom(self):
         self.cfg.channel = "wecom"

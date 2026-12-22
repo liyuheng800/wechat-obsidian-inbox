@@ -473,8 +473,8 @@ class WeixinBot(core.Bot):
             if code != 0:
                 failures += 1
                 wait = min(2 ** failures, 60)
-                log.warning("拉取消息出错：%s，%d 秒后重试", resp, wait)
-                self.set_status("error", f"拉取消息出错：{resp}"[:300])
+                log.warning("拉取错误码 %s，%d 秒后重试", code, wait)
+                self.set_status("error", f"拉取错误码 {code}")
                 await asyncio.sleep(wait)
                 continue
 
