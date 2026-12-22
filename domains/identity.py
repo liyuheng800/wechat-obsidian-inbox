@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -353,7 +354,7 @@ class IdentityService:
         """
         将微信/企业微信发送者 userid 映射为真实的家庭角色 ('admin' | 'member' | 'guest')：
         1. 扫码绑定该机器人的主账号 (bot_owner_uid) 始终拥有 'admin' 权限；
-        2. 匹配 members 表中的 weixin_uid 或显式成员 id，返回对应成员的 role（profile_only 视为 guest 不可执行管理写操作）；
+        2. 匹配 members 表中唯一的 weixin_uid，返回对应成员的 role（profile_only 视为 guest 不可执行管理写操作）；
         3. 其他未在家庭成员表中绑定的外部 allowed_users 一律为 'guest'，拒绝敏感管理指令。
         """
         uid = (userid or "").strip()
@@ -361,9 +362,9 @@ class IdentityService:
             return "guest"
         if bot_owner_uid and uid == bot_owner_uid:
             return "admin"
-        for m in self.list_members():
-            if (m.weixin_uid and m.weixin_uid == uid) or m.id == uid:
-                return m.role if m.role in ("admin", "member") else "guest"
+        matches = [m for m in self.list_members() if m.weixin_uid == uid]
+        if len(matches) == 1 and matches[0].role in ("admin", "member") and matches[0].age_group != "child":
+            return matches[0].role
         return "guest"
 
     def get_share_token(self) -> str:
@@ -465,9 +466,13 @@ class IdentityService:
                 prefer_soft=prefer_soft,
             )
             conn.execute(
-                """INSERT OR REPLACE INTO members(id, household_id, display_name, age_group, role,
+                """INSERT INTO members(id, household_id, display_name, age_group, role,
                    child_age_years, weixin_uid, wxpusher_uid, dietary_prefs, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(household_id,id) DO UPDATE SET
+                     display_name=excluded.display_name, age_group=excluded.age_group,
+                     child_age_years=excluded.child_age_years, dietary_prefs=excluded.dietary_prefs,
+                     updated_at=excluded.updated_at""",
                 (
                     prof.id,
                     self.household_id,
@@ -490,11 +495,12 @@ class IdentityService:
             return False, f"未找到成员：{identifier}"
         if target.role == "admin":
             return False, "不能移除管理员成员。"
-        with self.db.tx() as conn:
-            conn.execute(
-                "DELETE FROM members WHERE household_id = ? AND id = ?",
-                (self.household_id, target.id),
-            )
+        try:
+            with self.db.tx() as conn:
+                conn.execute("DELETE FROM members WHERE household_id = ? AND id = ?",
+                             (self.household_id, target.id))
+        except sqlite3.IntegrityError:
+            return False, "该成员已绑定账号或仍有关联记录，为保护历史数据已取消移除。"
         tpl = self.get_default_schedule()
         m_map = self.members_map()
         for wk in WEEKDAYS:

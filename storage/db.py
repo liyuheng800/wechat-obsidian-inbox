@@ -274,7 +274,7 @@ class Database:
                 self._ensure_column(conn, "ai_provider_health", "config_hash", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(conn, "ai_provider_health", "state_epoch", "INTEGER NOT NULL DEFAULT 0")
                 conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                    "INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)",
                     ("schema_version", "2.2"),
                 )
                 conn.commit()
