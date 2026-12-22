@@ -174,6 +174,14 @@ async def main():
     print("✓ 备份、校验、按天数清理；大文件只单独存一份")
 
     # ── 3. 巡检：机器人掉线 → 告警；恢复 → 恢复通知；不重复告警；日报只发一次 ──
+    # 本机不要求安装 launchd 服务。绝不在离线测试里探测或重启真实同步服务。
+    from unittest.mock import patch
+    def check_fixture(cfg, fix=False):
+        with patch.object(monitor, "_run", return_value=(0, monitor.LABEL_BOT)):
+            return [monitor.check_bot(cfg), monitor.check_backup(cfg)]
+    with patch.object(monitor, "_run", return_value=(0, "")):
+        assert not monitor.check_bot(cfg).ok
+    monitor.run_checks = check_fixture
     status = tmp / "status.json"
     status.write_text(json.dumps({"state": "error", "last_ok": time.time() - 3600, "detail": "网络不通"}))
     MAILS.clear()
