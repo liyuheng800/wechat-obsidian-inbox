@@ -13,6 +13,7 @@ from ai_gateway.router import AdaptiveAIRouter
 from domains.identity import WEEKDAYS, IdentityService
 from domains.kitchen import KitchenService
 from domains.projector import VaultProjector
+from elder_delivery.delivery import MenuDelivery
 from elder_delivery.media_pipeline import ElderMediaPipeline
 from elder_delivery.web_server import ElderMenuWebServer
 from elder_delivery.wx_broadcaster import FamilyBroadcaster
@@ -36,7 +37,7 @@ KITCHEN_COMMANDS: Set[str] = {
     "今日菜单", "吃什么", "今天吃什么",
     "采购单", "备货", "备货单", "买菜",
     "换菜", "替换菜",
-    "定稿", "确认菜单", "发布菜单",
+    "定稿", "确认菜单", "发布菜单", "推送状态", "补发菜单",
     "ai状态", "路由状态", "ai", "ai重置", "路由重置",
 }
 
@@ -63,6 +64,8 @@ KITCHEN_HELP = """🍲 家庭智能厨房与适老化有声菜单指南
 /换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜
 /采购单 [页码]　查看按超市分区聚合的差额备货单
 /定稿　正式发布：归档 Obsidian + 生成老人大字有声轮播页与短视频 + 全家自动推送
+/推送状态 [下周]　查看逐个订阅的通道受理状态
+/补发菜单 [下周]　只补发该版本中明确失败的订阅
 /今日菜单（或 /吃什么）查看今日实际三餐与语音播报链接
 /AI状态　查看自适应 AI 路由器各节点健康与成本保护状态"""
 
@@ -94,9 +97,11 @@ class KitchenHubController:
         )
         self.kitchen = KitchenService(self.db, self.identity, self.ai, self.vault_root)
         self.projector = VaultProjector(self.vault_root, household_id=self.identity.household_id)
-        self.media = ElderMediaPipeline(self.db.media_cache_dir, cfg=menu_push_cfg)
         self.broadcaster = FamilyBroadcaster(menu_push_cfg, ssl_ctx=ssl_ctx, use_proxy=use_proxy)
 
+        self.deliveries = MenuDelivery(self.kitchen, self.broadcaster)
+        self.media = ElderMediaPipeline(self.db.media_cache_dir, cfg=menu_push_cfg,
+                                        audit_tts=self.deliveries.audit_tts)
         self.menu_push_cfg = menu_push_cfg or {}
         web_host = str(self.menu_push_cfg.get("web_host", "127.0.0.1")).strip() or "127.0.0.1"
         web_port = int(self.menu_push_cfg.get("web_port", 8765))
@@ -113,6 +118,7 @@ class KitchenHubController:
             household_name_getter=lambda: self.identity.household_name,
             allowed_media_getter=self.get_allowed_published_media,
             public_base_url=pub_url,
+            delivery_getter=self.deliveries.resolve_link,
         )
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -479,6 +485,16 @@ class KitchenHubController:
             async with self._get_write_lock():
                 return await self.kitchen.swap_single_meal(sp[0], sp[1])
 
+        if cmd in ("推送状态", "补发菜单"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            if deny:
+                return deny
+            if rest not in ("", "本周", "今天", "下周"):
+                return f"用法：/{cmd} [本周/下周]"
+            day = self.kitchen.target_monday(week_hint="下周") if rest == "下周" else date.today()
+            handler = self.delivery_report if cmd == "推送状态" else self.retry_failed_deliveries
+            return await asyncio.to_thread(handler, day)
+
         if cmd in ("定稿", "确认菜单", "发布菜单"):
             deny = self._require_role(userid, bot_owner_uid, min_role="admin")
             if deny:
@@ -551,6 +567,8 @@ class KitchenHubController:
 
         week_key = bundle["week_key"]
         source_uid = bundle["id"]
+        if bundle["status"] == "published":
+            return "该版本已定稿发布，无需重复推送。\n" + self.deliveries.report(bundle, None)
 
         # 若定稿源是草稿，先同步最新排班与最新库存差额
         if bundle["status"] == "draft":
@@ -566,6 +584,12 @@ class KitchenHubController:
         if not bundle["items"]:
             return "当前菜单没有任何有效餐次，请检查排班后重新 `/生成菜单`。"
 
+        problem = self.kitchen.validate_bundle(bundle)
+        if problem:
+            return f"无法定稿，{problem}。请核对并重新排菜。"
+        if bundle["week_end"] < date.today().isoformat():
+            return "该周已结束，请重新生成本周或下周菜单。"
+
         assets = await self.media.build_plan_media_assets(
             bundle,
             household_id=self.identity.household_id,
@@ -575,6 +599,15 @@ class KitchenHubController:
         now_iso = self.db.now_iso()
 
         with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self.kitchen.get_plan_bundle(source_uid)
+            if not current or current["status"] != "draft" or current["items"] != bundle["items"] or (
+                current["revision"] != bundle["revision"] or current["week_end"] < date.today().isoformat()
+            ):
+                return "草稿已变化或过期，未发布。请核对最新版。"
+            problem = self.kitchen.validate_bundle(current)
+            if problem:
+                return f"无法定稿，{problem}。请核对并重新排菜。"
             conn.execute(
                 """INSERT OR REPLACE INTO meal_plans(
                    id, household_id, week_key, week_start, week_end, status, revision,
@@ -646,19 +679,7 @@ class KitchenHubController:
                 (md_path.relative_to(self.projector.vault_root).as_posix(), pub_uid),
             )
 
-        summary_lines = [f"📅 {week_key} 本周家庭菜单已定稿！"]
-        for it in pub_bundle["items"][:6]:
-            d_str = " + ".join(d["name"] for d in it["dishes"])
-            summary_lines.append(f"{it['weekday_cn']}{it['meal_cn']}：{d_str}")
-        member_uids = [m.wxpusher_uid for m in self.identity.list_members() if m.wxpusher_uid]
-
-        push_res = await self.broadcaster.broadcast_menu_card_async(
-            title=f"🍲 {self.identity.household_name} {week_key} 一周菜单",
-            summary_lines=summary_lines,
-            elder_url=mobile_url,
-            video_url=mobile_video_url,
-            member_wxpusher_uids=member_uids,
-        )
+        await asyncio.to_thread(self.deliveries.dispatch, pub_bundle, None, mobile_url)
 
         rel_md = md_path.relative_to(self.projector.vault_root).as_posix()
         lines = [
@@ -675,7 +696,7 @@ class KitchenHubController:
 
         if assets.get("tts_degraded_count", 0) > 0:
             lines.append(
-                f"ℹ️ 语音提示：{assets['tts_degraded_count']} 顿餐次离线/在线 TTS 均不可用，网页已自动启用手机浏览器原生真人朗读。"
+                f"ℹ️ 语音提示：{assets['tts_degraded_count']} 顿餐次未生成音频，手机若有本地中文语音可直接朗读，否则显示文字。"
             )
 
         if assets.get("video_rel") and assets.get("video_abs"):
@@ -687,44 +708,43 @@ class KitchenHubController:
         elif assets.get("video_failed"):
             lines.append("⚠️ 短视频合成未完成（请检查 FFmpeg 或语音环境），大字轮播网页与文字卡片不受影响。")
 
-        if push_res.get("sent"):
-            lines.append("📲 已通过微信推送通道全自动广播至家人手机！")
-        else:
-            lines.append("💡 提示：配置 `[menu_push] wxpusher_app_token` 与 `wxpusher_topic_ids` 后即可向家人微信全自动定时弹窗。")
+        lines.append(self.deliveries.report(pub_bundle, None))
+        lines.append("通道受理不代表已阅读或收听。明确失败可用 /补发菜单，状态未知请先核实。")
         return "\n".join(lines)
 
     def push_daily_meal_card(self, target_date: Optional[date] = None) -> bool:
-        """供 monitor.py 每天早上定时调用：严格按实际自然日查找已定稿（published）菜单推送今日三餐。"""
-        t_date = target_date or date.today()
-        d_str = t_date.isoformat()
-        bundle = self.kitchen.get_published_bundle_for_date(t_date)
+        """The scheduler supplies its current local day for lookup, content and deduplication."""
+        day = target_date or date.today()
+        bundle = self.kitchen.get_published_bundle_for_date(day)
         if not bundle:
             return False
-        todays = [it for it in bundle["items"] if it["meal_date"] == d_str]
-        if not todays:
-            return False
+        self.deliveries.dispatch(bundle, day, self.mobile_reachable_elder_url())
+        rows = self.deliveries.results(bundle, day)
+        return bool(rows) and all(status == "accepted" for _, status, _ in rows)
 
-        wk_cn = todays[0]["weekday_cn"]
-        summary_lines = [f"☀️ 今天是 {d_str}（{wk_cn}），今日三餐安排："]
-        for m in todays:
-            who = "、".join(m["diners"])
-            d_names = " + ".join(x["name"] for x in m["dishes"])
-            summary_lines.append(f"【{m['meal_cn']} · {who}】{d_names}")
-            if m.get("elder_kid_tip"):
-                summary_lines.append(f"  ↳ 提醒：{m['elder_kid_tip']}")
+    def delivery_report(self, target_date: Optional[date] = None) -> str:
+        day = target_date or date.today()
+        bundle = self.kitchen.get_published_bundle_for_date(day)
+        if not bundle:
+            return f"{day} 暂无已定稿菜单。"
+        audio = sum(bool(m.get("audio_path")) for m in bundle["items"])
+        reports = [self.deliveries.report(bundle, None)]
+        if day <= date.today():
+            reports.append(self.deliveries.report(bundle, day))
+        reports.append(f"全周已生成音频 {audio}/{len(bundle['items'])} 餐。通道受理不代表已阅读或收听。")
+        reports.append("状态未知不会自动补发。主题仅有整体结果。")
+        return "\n".join(reports)
 
-        mobile_url = self.mobile_reachable_elder_url()
-        mobile_vid = (
-            self.web_server.public_or_local_video_url(bundle["video_path"])
-            if (mobile_url and bundle.get("video_path"))
-            else ""
-        )
-        member_uids = [m.wxpusher_uid for m in self.identity.list_members() if m.wxpusher_uid]
-        res = self.broadcaster.broadcast_menu_card(
-            title=f"🍲 今日菜单（{wk_cn}）：点开直接听语音播报",
-            summary_lines=summary_lines,
-            elder_url=mobile_url,
-            video_url=mobile_vid,
-            member_wxpusher_uids=member_uids,
-        )
-        return bool(res.get("sent"))
+    def retry_failed_deliveries(self, target_date: Optional[date] = None) -> str:
+        day = target_date or date.today()
+        bundle = self.kitchen.get_published_bundle_for_date(day)
+        if not bundle or day < date.today():
+            return "没有可补发的有效菜单。"
+        problem = self.kitchen.validate_bundle(bundle)
+        if problem:
+            return f"暂缓补发，{problem}。请先核对菜单。"
+        url = self.mobile_reachable_elder_url()
+        attempts = self.deliveries.dispatch(bundle, None, url, retry_only=True)
+        if day == date.today():
+            attempts += self.deliveries.dispatch(bundle, day, url, retry_only=True)
+        return f"本次补发 {attempts} 条。\n" + self.delivery_report(day)

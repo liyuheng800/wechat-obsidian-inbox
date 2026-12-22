@@ -6,10 +6,11 @@ import json
 import logging
 import ssl
 import urllib.request
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 log = logging.getLogger("kb-bot")
+Target = Tuple[str, str]
 
 
 def _is_reachable_mobile_url(url: str) -> bool:
@@ -75,39 +76,43 @@ class FamilyBroadcaster:
             raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw.strip() else {}
 
-    @staticmethod
-    def _evaluate_wxpusher_response(resp: Dict[str, Any]) -> Tuple[bool, List[str]]:
-        """校验 WxPusher 顶层响应码与逐接收目标（Topic / UID）实际投递状态。"""
-        if resp.get("code") != 1000:
-            return False, [str(resp.get("msg") or resp)]
-        target_list = resp.get("data")
-        if not isinstance(target_list, list) or not target_list:
-            # 兼容未携带逐项明细的简化成功响应
-            return bool(resp.get("success", True)), []
-        ok_cnt = 0
-        failed_targets: List[str] = []
-        for item in target_list:
-            if isinstance(item, dict) and item.get("code") == 1000:
-                ok_cnt += 1
-            elif isinstance(item, dict):
-                who = str(item.get("uid") or item.get("topicId") or "unknown")
-                failed_targets.append(f"{who}:{item.get('status') or item.get('code')}")
-        return (ok_cnt > 0), failed_targets
+    def targets(self, uids: Optional[Sequence[str]] = None) -> List[Target]:
+        """Each topic counts as one destination. The provider does not identify its subscribers."""
+        result: List[Target] = []
+        if self.wxpusher_configured:
+            result.extend(("uid", uid.strip()) for uid in uids or [] if uid and uid.strip().startswith("UID_"))
+            result.extend(("topic", str(i)) for i in self.wxpusher_topic_ids if i > 0)
+        if self.pushplus_configured:
+            result.append(("pushplus", self.pushplus_topic or "default"))
+        return list(dict.fromkeys(result))
 
-    def broadcast_menu_card(
+    @staticmethod
+    def _wx_status(resp: Dict[str, Any], target: Target) -> str:
+        """A missing, mismatched or ambiguous per-target acknowledgement is unsafe to retry."""
+        if type(resp.get("code")) is not int:
+            return "unknown"
+        if resp["code"] != 1000:
+            return "failed"
+        details = resp.get("data")
+        if not isinstance(details, list) or not details or resp.get("success") is False:
+            return "unknown"
+        field = "uid" if target[0] == "uid" else "topicId"
+        if len(details) != 1 or not isinstance(details[0], dict) or str(details[0].get(field)) != target[1]:
+            return "unknown"
+        code = details[0].get("code")
+        if type(code) is not int:
+            return "unknown"
+        return "accepted" if code == 1000 else "failed"
+
+    def send_target(
         self,
+        target: Target,
         title: str,
         summary_lines: Sequence[str],
         elder_url: str = "",
         video_url: str = "",
-        member_wxpusher_uids: Optional[Sequence[str]] = None,
-    ) -> Dict[str, Any]:
-        uids = [u.strip() for u in (member_wxpusher_uids or []) if u and u.strip() and "UID_" in u]
-        results: Dict[str, Any] = {"sent": False, "channels": [], "public_link_included": False}
-
+    ) -> str:
         has_mobile_link = _is_reachable_mobile_url(elder_url)
-        results["public_link_included"] = has_mobile_link
-
         items_html = "".join(
             f'<p style="font-size:24px;line-height:1.65;margin:10px 0;color:#111;"><b>{html.escape(line)}</b></p>'
             for line in summary_lines
@@ -127,58 +132,50 @@ class FamilyBroadcaster:
 
         card_html = f'<div style="background:#FFFDF5;padding:16px;border-radius:12px;">{btn_html}{items_html}</div>'
 
-        if self.wxpusher_configured and (self.wxpusher_topic_ids or uids):
-            payload: Dict[str, Any] = {
-                "appToken": self.wxpusher_token,
-                "content": card_html,
-                "summary": title[:95],
-                "contentType": 2,
+        try:
+            channel, key = target
+            if channel == "pushplus":
+                payload = {"token": self.pushplus_token, "title": title[:95],
+                           "content": card_html, "template": "html"}
+                if self.pushplus_topic:
+                    payload["topic"] = self.pushplus_topic
+                code = self._post_json(self.pushplus_api_url, payload).get("code")
+                if type(code) is not int:
+                    return "unknown"
+                return "accepted" if code == 200 else "failed"
+            wx_payload: Dict[str, Any] = {
+                "appToken": self.wxpusher_token, "content": card_html,
+                "summary": title[:95], "contentType": 2,
             }
             if has_mobile_link:
-                payload["url"] = elder_url
-            if self.wxpusher_topic_ids:
-                payload["topicIds"] = self.wxpusher_topic_ids
-            if uids:
-                payload["uids"] = uids
-            try:
-                resp = self._post_json(self.wxpusher_api_url, payload)
-                ok, failed_targets = self._evaluate_wxpusher_response(resp)
-                if failed_targets:
-                    log.warning("WxPusher 部分接收目标投递失败：%s", ", ".join(failed_targets))
-                results["channels"].append({
-                    "channel": "wxpusher",
-                    "ok": ok,
-                    "failed_targets": failed_targets,
-                    "resp": resp,
-                })
-                if ok:
-                    results["sent"] = True
-                    log.info("已通过 WxPusher 自动广播菜单卡片：%s", title)
-            except Exception as e:
-                log.warning("WxPusher 菜单推送失败：%s", e)
-                results["channels"].append({"channel": "wxpusher", "ok": False, "error": str(e)})
+                wx_payload["url"] = elder_url
+            if channel == "uid":
+                wx_payload["uids"] = [key]
+            elif channel == "topic":
+                wx_payload["topicIds"] = [int(key)]
+            else:
+                raise ValueError("Unsupported notification destination")
+            return self._wx_status(self._post_json(self.wxpusher_api_url, wx_payload), target)
+        except Exception as exc:
+            # A timeout can occur after the provider accepted a message.
+            log.warning("菜单推送状态未知 (%s)", type(exc).__name__)
+            return "unknown"
 
-        if self.pushplus_configured:
-            pp_payload: Dict[str, Any] = {
-                "token": self.pushplus_token,
-                "title": title[:95],
-                "content": card_html,
-                "template": "html",
-            }
-            if self.pushplus_topic:
-                pp_payload["topic"] = self.pushplus_topic
-            try:
-                resp = self._post_json(self.pushplus_api_url, pp_payload)
-                ok = resp.get("code") == 200
-                results["channels"].append({"channel": "pushplus", "ok": ok, "resp": resp})
-                if ok:
-                    results["sent"] = True
-                    log.info("已通过 PushPlus 自动广播菜单卡片：%s", title)
-            except Exception as e:
-                log.warning("PushPlus 菜单推送失败：%s", e)
-                results["channels"].append({"channel": "pushplus", "ok": False, "error": str(e)})
-
-        return results
+    def broadcast_menu_card(
+        self,
+        title: str,
+        summary_lines: Sequence[str],
+        elder_url: str = "",
+        video_url: str = "",
+        member_wxpusher_uids: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        channels = []
+        for target in self.targets(member_wxpusher_uids):
+            status = self.send_target(target, title, summary_lines, elder_url, video_url)
+            channels.append({"channel": "pushplus" if target[0] == "pushplus" else "wxpusher",
+                             "ok": status == "accepted", "status": status})
+        return {"sent": bool(channels) and all(c["ok"] for c in channels),
+                "channels": channels, "public_link_included": _is_reachable_mobile_url(elder_url)}
 
     async def broadcast_menu_card_async(
         self,

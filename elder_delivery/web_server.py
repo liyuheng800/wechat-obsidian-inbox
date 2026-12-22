@@ -295,7 +295,14 @@ function fallbackBrowserSpeak(text, sessionTok) {{
     return;
   }}
   window.speechSynthesis.cancel();
+  const voice = window.speechSynthesis.getVoices().find(v => v.localService && /^zh/i.test(v.lang));
+  if (!voice) {{
+    stopAudio();
+    alert(text);
+    return;
+  }}
   const u = new SpeechSynthesisUtterance(text);
+  u.voice = voice;
   u.lang = "zh-CN";
   u.rate = 0.88;
   u.onend = () => {{ if (sessionTok === playSessionId) stopAudio(); }};
@@ -337,6 +344,7 @@ function renderCurrentMeal() {{
     htmlStr += `<details style="font-size:26px;margin-top:8px;"><summary style="padding:10px 0;font-weight:700;color:#176B45;">🖼 点此查看/长按保存大字菜谱海报图</summary><img class="poster-img" src="${{escapeHtml(m.image_url)}}" alt="大字菜谱图"></details>`;
   }}
   document.getElementById("mealContainer").innerHTML = htmlStr;
+  if (!m.diners.length) document.querySelector(".meal-who").hidden = true;
   window.scrollTo(0, 0);
 }}
 
@@ -414,6 +422,7 @@ class ElderMenuWebServer:
         household_name_getter: Callable[[], str],
         allowed_media_getter: Optional[Callable[[], Set[str]]] = None,
         public_base_url: str = "",
+        delivery_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ):
         clean_host = (host or "127.0.0.1").strip().lower()
         if clean_host not in LOOPBACK_HOSTS:
@@ -425,6 +434,7 @@ class ElderMenuWebServer:
         self.media_cache_root = Path(media_cache_root).expanduser().resolve()
         self.token_getter = token_getter
         self.bundle_getter = bundle_getter
+        self.delivery_getter = delivery_getter
         self.household_name_getter = household_name_getter
         self.allowed_media_getter = allowed_media_getter
         self.public_base_url = public_base_url.rstrip("/")
@@ -466,10 +476,10 @@ class ElderMenuWebServer:
         base_m = self.elder_menu_url()
         return f"{base_m}/media/{video_rel}"
 
-    def _collect_allowed_rel_paths(self) -> Set[str]:
-        if self.allowed_media_getter is not None:
+    def _collect_allowed_rel_paths(self, scoped: Optional[Dict[str, Any]] = None) -> Set[str]:
+        if scoped is None and self.allowed_media_getter is not None:
             return self.allowed_media_getter()
-        b = self.bundle_getter()
+        b = scoped if scoped is not None else self.bundle_getter()
         allowed: Set[str] = set()
         if b:
             if b.get("video_path"):
@@ -524,19 +534,24 @@ class ElderMenuWebServer:
 
                 req_token = m.group(1)
                 expected_token = outer.token_getter()
+                scoped = None
                 if not expected_token or not hmac.compare_digest(req_token, expected_token):
-                    return self._send_404()
+                    scoped = outer.delivery_getter(req_token) if outer.delivery_getter else None
+                    if not scoped:
+                        return self._send_404()
+                title = "家庭菜单" if scoped else outer.household_name_getter()
 
                 subpath = (m.group(2) or "/").lstrip("/")
                 if subpath in ("", "today", "index.html"):
                     html_doc = render_elder_menu_html(
-                        outer.household_name_getter(),
-                        expected_token,
-                        outer.bundle_getter(),
+                        title,
+                        req_token,
+                        scoped if scoped is not None else outer.bundle_getter(),
                     ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
                     self.send_header("Content-Length", str(len(html_doc)))
                     self.end_headers()
                     self._safe_write(html_doc)
@@ -545,9 +560,9 @@ class ElderMenuWebServer:
                 if subpath == "manifest.json":
                     manifest = json.dumps(
                         {
-                            "name": f"{outer.household_name_getter()} · 今日做饭",
+                            "name": f"{title} · 今日做饭",
                             "short_name": "今日做饭",
-                            "start_url": f"/m/{expected_token}",
+                            "start_url": f"/m/{req_token}",
                             "display": "standalone",
                             "background_color": "#FFFDF5",
                             "theme_color": "#176B45",
@@ -563,7 +578,7 @@ class ElderMenuWebServer:
 
                 if subpath.startswith("media/"):
                     rel_media = subpath[len("media/"):].strip("/")
-                    allowed = outer._collect_allowed_rel_paths()
+                    allowed = outer._collect_allowed_rel_paths(scoped)
                     if rel_media not in allowed:
                         return self._send_404()
                     target = (outer.media_cache_root / rel_media).resolve()
@@ -614,6 +629,7 @@ class ElderMenuWebServer:
                         self.send_response(status)
                         self.send_header("Content-Type", ctype)
                         self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Cache-Control", "no-store")
                         if status == 206:
                             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                         self.send_header("Content-Length", str(length))

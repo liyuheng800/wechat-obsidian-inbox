@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -120,7 +120,7 @@ def build_meal_spoken_script(meal_item: Dict[str, Any]) -> str:
     diners = meal_item.get("diners") or []
     who = "、".join(diners)
     dishes = meal_item.get("dishes") or []
-    parts = [f"{wk}{mc}，家里{who}一共{len(diners)}个人吃饭。"]
+    parts = [f"{wk}{mc}，家里{who}一共{len(diners)}个人吃饭。" if diners else f"{wk}{mc}。"]
     if len(dishes) == 1:
         parts.append(f"这顿做一道营养餐：{dishes[0].get('name', '')}。")
     elif len(dishes) > 1:
@@ -151,10 +151,13 @@ class ElderMediaPipeline:
     - 按 (household_id / week_key_revN) 独立子目录存放，杜绝并发定稿与多家庭文件覆盖。
     """
 
-    def __init__(self, media_cache_root: Path, cfg: Optional[Dict[str, Any]] = None):
+    def __init__(self, media_cache_root: Path, cfg: Optional[Dict[str, Any]] = None,
+                 audit_tts: Optional[Callable] = None):
         self.cache_root = Path(media_cache_root).expanduser().resolve()
         self.cache_root.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or {}
+        self.audit_tts = audit_tts
+        self.allow_online_tts = self.cfg.get("allow_online_tts") is True
         self.tts_voice = str(self.cfg.get("tts_voice", "zh-CN-XiaoxiaoNeural")).strip()
         self.tts_rate = str(self.cfg.get("tts_rate", "-10%")).strip()
         self.prefer_offline_tts = bool(self.cfg.get("prefer_offline_tts", False))
@@ -313,29 +316,25 @@ class ElderMediaPipeline:
         img.save(str(tmp), format="PNG")
         tmp.replace(out_path)
 
-    async def synthesize_speech_audio(self, text: str, out_base: Path) -> Optional[Path]:
-        """
-        双引擎真实语音合成：
-        1. 优先尝试 `edge-tts` 在线温暖中文语音；
-        2. 失败时自动降级至 macOS 本地离线 `/usr/bin/say` + `ffmpeg -c:a aac`；
-        3. 若两者均不可用，诚实返回 `None`（绝不生成 1.5s 提示音冒充菜谱音频，从而让网页 100% 启用手机浏览器 `speechSynthesis` 真人朗读！）。
-        """
+    async def synthesize_speech_audio(self, text: str, out_base: Path, *, online_text: str = "") -> Optional[Path]:
+        """Only an explicit opt-in and an available audit log permit network synthesis."""
         out_base.parent.mkdir(parents=True, exist_ok=True)
-
-        if not self.prefer_offline_tts:
+        if self.allow_online_tts and not self.prefer_offline_tts and self.audit_tts:
             out_mp3 = out_base.with_suffix(".mp3")
             tmp_mp3 = out_base.with_suffix(".tmp.mp3")
             try:
                 import edge_tts  # type: ignore
 
-                comm = edge_tts.Communicate(text=text, voice=self.tts_voice, rate=self.tts_rate)
-                await asyncio.wait_for(comm.save(str(tmp_mp3)), timeout=20.0)
-                if tmp_mp3.exists() and tmp_mp3.stat().st_size > 256:
+                with self.audit_tts():
+                    comm = edge_tts.Communicate(text=online_text or text, voice=self.tts_voice, rate=self.tts_rate)
+                    await asyncio.wait_for(comm.save(str(tmp_mp3)), timeout=20.0)
+                    if not tmp_mp3.exists() or tmp_mp3.stat().st_size <= 256:
+                        raise ValueError("No audio")
                     tmp_mp3.replace(out_mp3)
-                    return out_mp3
-            except Exception as e:
+                return out_mp3
+            except Exception as exc:
                 tmp_mp3.unlink(missing_ok=True)
-                log.info("edge-tts 在线语音不可用，自动切换至 macOS 本地离线语音：%s", e)
+                log.info("在线语音不可用，切换至本地语音 (%s)", type(exc).__name__)
 
         if self._mac_voice and self.ffmpeg_bin:
             out_m4a = out_base.with_suffix(".m4a")
@@ -376,7 +375,7 @@ class ElderMediaPipeline:
                         return out_m4a
             except Exception as e:
                 tmp_m4a.unlink(missing_ok=True)
-                log.warning("macOS say 离线语音合成也未能完成，该餐次将交由浏览器原生朗读：%s", e)
+                log.warning("本地语音合成未完成 (%s)", type(e).__name__)
 
         return None
 
@@ -547,7 +546,8 @@ class ElderMediaPipeline:
                     f"{week_key} 家庭大字菜单 · {it['meal_date']}",
                 )
                 script = build_meal_spoken_script(it)
-                aud_p = await self.synthesize_speech_audio(script, aud_base)
+                online_text = build_meal_spoken_script(dict(it, diners=[], elder_kid_tip=""))
+                aud_p = await self.synthesize_speech_audio(script, aud_base, online_text=online_text)
             return int(it["id"]), pages, aud_p
 
         rendered = await asyncio.gather(*(_build_one(it) for it in items))
