@@ -33,6 +33,22 @@ _ASK = re.compile(r"(?:有什么|还有什么|哪些|查一下|查看|还有多�
 _COMMAND = re.compile(r"^/(?:学习计划|学习复盘|学习|作业)\s*")
 _GOAL = re.compile(r"学习目标|设(?:定|置)?目标|每天|每日|工作日|每晚|每周末|养成")
 _MONEY = re.compile(r"(?:花了|花费|元钱?|块钱|支出|开销|支付|买了|报销|退款)")
+_RECEIPT = re.compile(
+    r"小票|收据|发票|书店|书城|购书|收银|价税合计|实付|应付金额|付款金额|支付成功|交易单号|订单号|"
+    r"商品(?:名称|编号)|单价[:\d]|(?:总计|合计|金额|售价|定价|小计):?[¥\d]|¥\d|\d+(?:\.\d+)?元"
+)
+_NOT_ASSIGNED = re.compile(
+    r"没有|(?:无|不布置|未布置|取消|免做)[^，,。；;\n]{0,12}作业|作业[:：]?(?:无|取消|免做)|"
+    r"无需|不必|不用|不需要|不要做|暂不|不做|免写|暂停|未完成|没做完|已(?:经)?(?:全部|按时)?"
+    r"(?:取消|完成|提交|上交|打卡|写完|做完|读完|背完)|(?:完成|写完|做完|读完|背完|交)(?:了|啦|完毕)|"
+    r"作业完成情况|完成进度|已打卡|已批改|(?:朗读|读|做|写|听|背|练)了[一二两三四五六七八九十\d]"
+)
+
+
+def ocr_receipt(text: str) -> bool:
+    """Product names such as 数学练习册 should not override receipt evidence."""
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    return bool(_RECEIPT.search(compact))
 
 
 def number(s: str) -> int:
@@ -181,6 +197,13 @@ def extract(text: str, today: date, source: str, notice_date: Optional[date],
     text = re.sub(r"[ \t]+", "", text)
     if len(text) > 3000:
         raise ValueError("材料较长，请按单日作业分段发送。")
+    if source == "ocr":
+        if ocr_receipt(text):
+            raise ValueError("图片中有购物凭证信息，请单独提供作业通知。")
+        # Do not treat reports, cancellations or a no-homework notice as a
+        # required task. Bare 完成 also appears in instructions such as 请完成.
+        if _NOT_ASSIGNED.search(text):
+            raise ValueError("图片包含免做、取消或完成情况。请单独说明仍要安排的作业。")
     if source == "ocr" and notice_date is None and (_RELATIVE.search(text) or _WEEK.search(text)):
         raise ValueError("通知里的相对日期需要原始日期，请补充老师发通知的日期。")
     deadline, due, due_min = _deadline(text, notice_date or today)

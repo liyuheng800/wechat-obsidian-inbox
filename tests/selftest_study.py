@@ -74,6 +74,61 @@ class StudyTest(unittest.TestCase):
         self.assertEqual([], self.study.parse("孩子去公园买冰淇淋花了18元", self.now))
         self.assertEqual([], self.study.parse("今天只有十个鸡蛋", self.now))
 
+    def test_receipt_fingerprint_and_migration(self):
+        # Construct a separate, pre-fingerprint receipt table as on an upgrade.
+        with self.db.tx() as conn:
+            conn.execute("ALTER TABLE study_receipts RENAME TO unused_receipts")
+            conn.execute("""CREATE TABLE study_receipts (
+                household_id TEXT,actor_id TEXT,source_id TEXT,child_id TEXT,
+                day TEXT,kind TEXT,reply TEXT,created_at TEXT,
+                PRIMARY KEY(household_id,actor_id,source_id))""")
+            conn.execute("""INSERT INTO study_receipts VALUES
+                ('house','me','legacy','kid','2026-12-15','study_plan','old reply','2026-12-15')""")
+        self.study = StudyService(self.db, "house")
+        action = self.parse("孩子课文朗读三遍")
+        with self.assertRaisesRegex(ValueError, "旧版学习记录"):
+            self.apply(action, "legacy")
+        result = self.apply(action, "new")
+        self.study = StudyService(self.db, "house")
+        reordered = dict(reversed(list(action.items())))
+        self.assertEqual(result, self.apply(reordered, "new"))
+        changed = json.loads(json.dumps(action))
+        changed["items"][0]["minutes"] += 10
+        with self.assertRaisesRegex(ValueError, "同一来源"):
+            self.apply(changed, "new")
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT reply,action_hash FROM study_receipts ORDER BY source_id").fetchall()
+            self.assertEqual("old reply", rows[0]["reply"])
+            self.assertRegex(rows[1]["action_hash"], "^[a-f0-9]{64}$")
+            self.assertEqual(1, conn.execute("SELECT COUNT(*) FROM study_versions").fetchone()[0])
+
+    def test_ocr_requires_homework_instruction(self):
+        for text in ("图书小票 数学练习册 单价 18.80", "语文作业本\n实付金额 ￥16.80", "口算练习册 15 元",
+                     "今天没有作业", "数学老师说今天无书面作业", "英语作业已取消", "已完成数学作业",
+                     "今日作业已经全部完成", "数学作业做完了", "课文朗读了两遍"):
+            with self.subTest(text=text):
+                action = self.parse(text, source="ocr", notice_date=self.now.date())
+                self.assertEqual("study_clarify", action["kind"])
+        self.assertIn("没有学习任务", self.tell("/学习"))
+        action = self.parse("请完成数学练习册第12页", source="ocr")
+        self.assertEqual("study_plan", action["kind"])
+        self.assertTrue(action["items"][0]["required"])
+        self.assertTrue(action["needs_confirmation"])
+        self.assertIn("数学练习册第12页", self.apply(action))
+
+    def test_partial_progress_survives_changes(self):
+        self.tell("孩子课文朗读三遍")
+        self.assertIn("1/3遍", self.tell("课文只读了一遍"))
+        result = self.tell("今晚八点开始，最多半小时")
+        self.assertIn("20:00–20:10 课文朗读三遍 1/3遍", result)
+        self.assertIn("20:15–20:25 课文朗读三遍 1/3遍", self.tell("课文改到20:15"))
+        self.assertIn("未排（已暂缓，必做仍保留） 课文朗读三遍 1/3遍", self.tell("今天先停"))
+        self.assertIn("20:00–20:10 课文朗读三遍 1/3遍", self.tell("今天恢复学习"))
+        self.assertIn("未排（已暂缓，必做仍保留） 课文朗读三遍 1/3遍", self.tell("课文先不做"))
+        self.assertIn("未排（已暂缓，必做仍保留） 课文朗读三遍 2/3遍", self.tell("课文又读了一遍"))
+        self.assertIn("已完成 1/1", self.tell("课文读完了"))
+        self.assertIn("已完成 课文朗读三遍 3/3遍", self.tell("今天先停"))
+
     def test_priority_and_move(self):
         self.tell("孩子选做英语听读十分钟")
         self.tell("孩子今天口算十分钟")

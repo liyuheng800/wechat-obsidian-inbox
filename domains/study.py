@@ -5,6 +5,7 @@ confirmation. Only parsed candidates and reviewed suggestions enter this service
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS study_goals (
 CREATE TABLE IF NOT EXISTS study_receipts (
     household_id TEXT NOT NULL, actor_id TEXT NOT NULL, source_id TEXT NOT NULL,
     child_id TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL,
-    reply TEXT NOT NULL, created_at TEXT NOT NULL,
+    reply TEXT NOT NULL, created_at TEXT NOT NULL, action_hash TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(household_id, actor_id, source_id),
     FOREIGN KEY(household_id, child_id) REFERENCES members(household_id,id),
     FOREIGN KEY(household_id, actor_id) REFERENCES members(household_id,id)
@@ -81,6 +82,11 @@ class StudyService:
         self.defaults = dict(start=start_minute, end=end_minute, latest=end_minute, rest=rest_minutes, paused=False)
         with db.tx() as conn:
             conn.executescript(_SCHEMA)
+            _lock(conn)
+            if "action_hash" not in {r["name"] for r in conn.execute("PRAGMA table_info(study_receipts)")}:
+                # Historical replies do not include the full action. Never infer
+                # a fingerprint from a replay supplied after the migration.
+                conn.execute("ALTER TABLE study_receipts ADD COLUMN action_hash TEXT NOT NULL DEFAULT ''")
 
     def _members(self, conn):
         rows = conn.execute("""SELECT id,display_name,age_group,role FROM members
@@ -258,7 +264,7 @@ class StudyService:
             schedule.add(state, item)
         for target in action["skip"]:
             for task in state["tasks"]:
-                if target in task["title"] and not task["done"]:
+                if target in task["title"] and task["done"] < task["target"]:
                     task["skip"] = True
         schedule.allocate(state, day, child, now, self._busy(conn, child, day))
 
@@ -291,11 +297,15 @@ class StudyService:
             return reply
         if not source_id:
             raise ValueError("学习变更缺少可靠的来源标识。")
+        action_hash = hashlib.sha256(_json(action).encode("utf-8")).hexdigest()
         receipt = conn.execute("""SELECT * FROM study_receipts
             WHERE household_id=? AND actor_id=? AND source_id=?""",
                                (self.hid, member_id, source_id)).fetchone()
         if receipt:
-            if (child, day, kind) != (receipt["child_id"], receipt["day"], receipt["kind"]):
+            if not receipt["action_hash"]:
+                raise ValueError("旧版学习记录缺少原始参数，无法核对重复请求。请查看当天计划。")
+            if (receipt["action_hash"] != action_hash or
+                    (child, day, kind) != (receipt["child_id"], receipt["day"], receipt["kind"])):
                 raise ValueError("同一来源不能用于不同学习安排。")
             return receipt["reply"]
         if version != action.get("version") or goal_ver != action.get("goal_version"):
@@ -321,7 +331,7 @@ class StudyService:
                 self._save(conn, member_id, source_id, child, day, version, state, now)
             reply = schedule.report(state, day, name)
         conn.execute("""INSERT INTO study_receipts
-            (household_id,actor_id,source_id,child_id,day,kind,reply,created_at)
-            VALUES (?,?,?,?,?,?,?,?)""", (self.hid, member_id, source_id, child, day,
-                                          kind, reply, now.isoformat()))
+            (household_id,actor_id,source_id,child_id,day,kind,reply,created_at,action_hash)
+            VALUES (?,?,?,?,?,?,?,?,?)""", (self.hid, member_id, source_id, child, day,
+                                           kind, reply, now.isoformat(), action_hash))
         return reply

@@ -74,7 +74,8 @@ def update_progress(task: dict, report: dict) -> None:
     if not task["done"] <= value <= task["target"]:
         raise ValueError("数量超过目标或少于已确认进度，请先核对累计数量。")
     task["done"] = value
-    task["reason"] = ""
+    if value == task["target"]:
+        task["reason"] = ""
 
 
 def change_window(state: dict, changes: dict) -> None:
@@ -134,8 +135,8 @@ def allocate(state: dict, day: str, child_id: str, now, busy: dict, move: dict |
     end, rest = win["end"], win["rest"]
     if move:
         task = find(tasks, move["target"])
-        if task["done"] or task.get("skip") or win["paused"]:
-            raise ValueError("该任务已开始、完成或暂缓，不能直接调时。")
+        if task["done"] == task["target"] or task.get("skip") or win["paused"]:
+            raise ValueError("该任务已完成或暂缓，不能直接调时。")
         at = move["start"]
         occupied = [_occupied(t) for t in tasks if t is not task and t["start"] is not None]
         if (type(at) is not int or at < start or
@@ -147,22 +148,21 @@ def allocate(state: dict, day: str, child_id: str, now, busy: dict, move: dict |
     occupied = []
     flexible = []
     for t in tasks:
-        if t["done"] or t["locked"]:
+        if t["done"] == t["target"]:
             if t["start"] is not None:
-                if not t["done"] and (win["paused"] or t.get("skip")):
-                    t.update(start=None, locked=False)
-                else:
-                    if (not t["done"] and (t["start"] < win["start"] or
-                            _slot(t, day, t["start"], end, rest, occupied, busy, child_id) != t["start"])):
-                        raise ValueError("新时段与已锁定的任务冲突，请先调整该项时间。")
-                    occupied.append(_occupied(t))
-                    continue
-            elif t["done"]:
-                continue
-        t["start"] = None
+                occupied.append(_occupied(t))
+            continue
         if win["paused"] or t.get("skip"):
+            t.update(start=None, locked=False)
             t["reason"] = "已暂缓，必做仍保留" if t["required"] else "今天跳过"
             continue
+        if t["locked"] and t["start"] is not None:
+            if (t["start"] < win["start"] or
+                    _slot(t, day, t["start"], end, rest, occupied, busy, child_id) != t["start"]):
+                raise ValueError("新时段与已锁定的任务冲突，请先调整该项时间。")
+            occupied.append(_occupied(t))
+            continue
+        t["start"] = None
         flexible.append(t)
     # Python's stable sort preserves the ordering provided by the parent for ties.
     flexible.sort(key=lambda t: (not t["required"], t["due"] or "9999-12-31",
