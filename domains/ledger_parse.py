@@ -10,8 +10,8 @@ MONEY_TYPES = {
     "expense": "支出", "income": "收入", "transfer": "转账",
     "advance": "垫付", "reimbursement": "报销回款", "ledger_refund": "退款",
 }
-MUTATIONS = {"ledger_edit", "ledger_void", "ledger_refund", "ledger_share", "ledger_unshare"}
-LEDGER_KINDS = frozenset(MONEY_TYPES) | MUTATIONS | {"event", "ledger_query", "ledger_clarify"}
+MUTATIONS = {"ledger_edit", "ledger_void", "ledger_refund", "ledger_share", "ledger_unshare", "ledger_complete"}
+LEDGER_KINDS = frozenset(MONEY_TYPES) | MUTATIONS | {"event", "expense_pending", "ledger_query", "ledger_clarify"}
 MAX_CENTS = 99_999_999_999
 CATEGORIES = {
     "交通": "交通|打车|出租车|地铁|公交|停车|滴滴|加油|高铁|车票|机票",
@@ -29,7 +29,7 @@ EVENTS = {
     "运动": "跑步|跑了|骑车|健身|游泳|打球|锻炼|运动了",
     "家务": "打扫|做饭|收拾|拖地|洗衣|洗碗",
     "工作": "加班|开会|开了会|出差|上班|下班",
-    "出行": "去公园|去了|逛了|旅游|旅行|到家",
+    "出行": "去公园|去了|逛了|旅游|旅行|到家|打车|坐车|坐地铁",
     "休闲": "看电影|看了电影|追剧|散步",
     "社交": "见了|聚餐|聚会",
     "心情": "心情|很开心|不开心|很难过",
@@ -63,7 +63,7 @@ _DIRECTIONS = (
     ("transfer", r"转账(?:了)?|转给[^0-9一二三四五六七八九十]{1,6}"),
     ("income", r"收入(?:了)?|赚了|工资到账|收到工资|收款(?:了)?"),
 )
-_UNCERTAIN = re.compile(r"大约|大概|差不多|左右|将近|估计|多块|多元|几十|几百|[0-9一二三四五六七八九十百]多$|约\d")
+_UNCERTAIN = re.compile(r"大约|大概|差不多|左右|将近|估计|多块|多元|几十|几百|十几|[0-9一二三四五六七八九十百]多$|约\d")
 _FOREIGN = re.compile(r"[$€£]|美元|美金|港币|港元|日元|欧元|英镑|外币|USD|EUR|JPY|HKD", re.I)
 _PAYMENT_SUFFIX = r"(?:人民币)?[￥¥]?"
 _PAYMENT_WORDS = re.compile(r"(?:一共|总共|总计|合计|共计|共)(?:花费?了?|支付了?|计)?")
@@ -193,17 +193,21 @@ def _amend(text: str, today: date) -> Optional[dict]:
         return a
     if text.startswith("/"):
         return None
-    correction = re.search(r"(?:改成|改为|实际是|应该是|刚才(?:那笔)?是|刚刚是|多记了?|少记了?)(.+)$", text)
-    undo = re.search(r"(?:撤销|撤回|作废|撤掉|撤账|只留日记|只记日记)", text)
+    correction = re.search(r"(?:改成|改为|实际是|应该是|刚才(?:那笔)?是|刚刚是|多记了?|少记了?|补记(?:金额)?|补上金额)(.+)$", text)
+    undo = re.search(r"(?:撤销|撤回|作废|撤掉|撤账|只留日记|只记日记|只存日记)", text)
     if not (correction or undo):
         return None
-    if not re.search(r"账|那笔|这笔|刚才|刚刚|上笔|上一笔|[元块]|打车|买菜|#\d+", text):
+    if not re.search(r"账|那笔|这笔|刚才|刚刚|上笔|上一笔|[元块]|打车|买菜|补记|补上金额|#\d+", text):
         return None
     if correction and not re.match(rf"^{_PAYMENT_SUFFIX}{_NUM}", correction[1]):
         return None
     if correction and re.search(r"点钟|点半|[点页道个本份斤克]$|分钟|小时", correction[1]):
         return None
     a = _action("ledger_void" if undo else "ledger_edit", today, text, "", True)
+    if undo and undo[0].startswith("只"):
+        a["keep_diary"] = True
+    elif correction and correction[0].startswith("补"):
+        a["kind"] = "ledger_complete"
     if m := re.search(r"#(\d+)", text):
         a["id"] = int(m[1])
     if m := _DATE.search(text):
@@ -274,6 +278,12 @@ def _money_in_clause(clause: str, ctx: str, day: date, command: bool) -> Optiona
                 amount = clause
         elif re.fullmatch(rf"给.{{1,8}}?{_NUM}(?:元|块)?", clause):
             return clarify("这笔是消费、转账还是垫付？暂未计入。", day, clause)
+    # 只在已明确发生消费、币种无疑问时保留事件。时间、数量、假设和转账不得据此补记。
+    if (kind == "expense" and _UNCERTAIN.search(clause) and not _FOREIGN.search(clause)
+            and not re.search(r"小时|分钟|秒|天|公里|斤|公斤|单价|原价|标价|每个|人均|均摊|预计|预估", clause)
+            and (_OUT.search(clause) or re.match(r"^(?:我)?(?:打车|买菜|午饭|晚饭|早餐|车费|停车|加油)", clause))):
+        detail = ctx + "，" + clause if ctx else clause
+        return _action("expense_pending", day, detail, f"{day} {category} · 只记事件，金额待补", category=category)
     if not amount:
         if _UNCERTAIN.search(clause) and (_FINANCE.search(clause) or category != "其他"):
             return clarify("请补充准确的人民币金额，暂未计入。", day, clause)

@@ -98,6 +98,10 @@ class LedgerService:
         self.hid = household_id
         with db.tx() as conn:
             conn.executescript(_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            # 口述金额不精确时只记录事件。未补齐金额前，绝不进入消费汇总。
+            db._ensure_column(conn, "ledger_records_v3", "pending_amount",
+                              "INTEGER NOT NULL DEFAULT 0 CHECK(pending_amount=0 OR (pending_amount=1 AND kind='event'))")
             conn.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES ('ledger_version','3.0')")
 
     def _scope(self, conn: sqlite3.Connection, member_id: str) -> tuple[str, str]:
@@ -127,7 +131,11 @@ class LedgerService:
         ).fetchone()[0]
 
     def _target(self, conn, scope: tuple, a: dict, now: datetime) -> sqlite3.Row:
-        sql = "SELECT * FROM ledger_records_v3 WHERE household_id=? AND member_id=? AND active=1 AND kind!='event'"
+        sql = "SELECT * FROM ledger_records_v3 WHERE household_id=? AND member_id=? AND active=1"
+        if a["kind"] == "ledger_complete":
+            sql += " AND pending_amount=1"
+        else:
+            sql += " AND (kind!='event' OR pending_amount=1)"
         args = list(scope)
         if "id" in a:
             sql += " AND id=?"
@@ -159,6 +167,14 @@ class LedgerService:
         kind = a["kind"]
         amount = old["amount_cents"]
         refunded = self._refunded(conn, scope, old["id"])
+        if old["pending_amount"] and kind not in ("ledger_complete", "ledger_void"):
+            raise ValueError("请先补齐待补金额。")
+        if kind == "ledger_complete":
+            if not old["pending_amount"]:
+                raise ValueError("只能为待补事件补记金额。")
+            _positive(a["amount_cents"])
+        if a.get("keep_diary") and (kind != "ledger_void" or (old["kind"] != "expense" and not old["pending_amount"])):
+            raise ValueError("只能将支出转为日记。")
         if kind in ("ledger_share", "ledger_unshare") and old["kind"] != "expense":
             raise ValueError("仅支持分享本人支出摘要。")
         if kind == "ledger_share" and refunded:
@@ -192,15 +208,21 @@ class LedgerService:
                 old = self._target(conn, scope, a, now)
                 if "version" in a and a["version"] != old["version"]:
                     raise ValueError("原记录已变更，请重新核对。")
+                if old["pending_amount"] and a["kind"] == "ledger_edit":
+                    if a.get("adjust"):
+                        raise ValueError("这笔金额尚待补充，请直接说准确金额。")
+                    a["kind"] = "ledger_complete"
                 a.update(id=old["id"], version=old["version"], category=old["category"], needs_confirmation=True)
                 if adj := a.pop("adjust", None):
                     a["amount_cents"] = old["amount_cents"] + adj * a["amount_cents"]
                 self._validate_change(conn, scope, a, old)
-                label = f"#{old['id']} {old['day']} {old['category']} {money(old['amount_cents'])} 元"
+                label = self._label(old)
                 if a["kind"] == "ledger_edit":
                     message = f"{label} 改为 {money(a['amount_cents'])} 元"
+                elif a["kind"] == "ledger_complete":
+                    message = f"{label}，补记支出 {money(a['amount_cents'])} 元"
                 elif a["kind"] == "ledger_void":
-                    message = f"撤销 {label}"
+                    message = f"撤销 {label}" + ("，只保留私人日记" if a.get("keep_diary") else "")
                 elif a["kind"] == "ledger_refund":
                     message = f"{label} 于 {day} 退回 {money(a['amount_cents'])} 元"
                 elif a["kind"] == "ledger_share":
@@ -213,6 +235,11 @@ class LedgerService:
         except (ValueError, OverflowError) as exc:
             return clarify(str(exc), now.date(), a.get("text", ""))
         return a
+
+    @staticmethod
+    def _label(row):
+        amount = "金额待补" if row["pending_amount"] else f"{money(row['amount_cents'])} 元"
+        return f"#{row['id']} {row['day']} {row['category']} {amount}"
 
     @staticmethod
     def _mark_dirty(conn, scope: tuple, day: str):
@@ -228,21 +255,23 @@ class LedgerService:
         allowed = EVENTS if a["kind"] == "event" else CATEGORIES
         if cat not in allowed and cat != "其他":
             raise ValueError("未知分类，请核对。")
-        amount = None if a["kind"] == "event" else _positive(a["amount_cents"])
+        pending = a["kind"] == "expense_pending"
+        kind = "event" if pending else a["kind"]
+        amount = None if kind == "event" else _positive(a["amount_cents"])
         evidence = a.get("text", "")
         if not isinstance(evidence, str) or not 0 < len(evidence.strip()) <= 4096:
             raise ValueError("缺少可核对的流水原文。")
         # 编号只在自己的记录里递增，不向成员暴露全家的流水数量。
         conn.execute(
             """INSERT INTO ledger_records_v3(household_id,member_id,id,day,kind,category,amount_cents,
-               evidence,original_id,created_at)
-               SELECT ?,?,COALESCE(MAX(id),0)+1,?,?,?,?,?,?,? FROM ledger_records_v3
+               evidence,original_id,created_at,pending_amount)
+               SELECT ?,?,COALESCE(MAX(id),0)+1,?,?,?,?,?,?,?,? FROM ledger_records_v3
                WHERE household_id=? AND member_id=?""",
-            (*scope, a["date"], a["kind"], cat, amount, evidence, original, now.isoformat(), *scope)
+            (*scope, a["date"], kind, cat, amount, evidence, original, now.isoformat(), int(pending), *scope)
         )
         return conn.execute("SELECT id FROM ledger_records_v3 WHERE rowid=last_insert_rowid()").fetchone()[0]
 
-    def _change(self, conn, scope: tuple, a: dict, now: datetime) -> tuple[int, int, int, Optional[int], str]:
+    def _change(self, conn, scope: tuple, a: dict, now: datetime) -> tuple[int, int, Optional[int], Optional[int], str]:
         if "id" not in a or "version" not in a:
             raise ValueError("请先核对目标账目和版本。")
         old = self._target(conn, scope, a, now)
@@ -251,17 +280,23 @@ class LedgerService:
         self._validate_change(conn, scope, a, old)
         kind = a["kind"]
         amount = old["amount_cents"]
-        new_amount = a["amount_cents"] if kind == "ledger_edit" else amount
+        new_amount = a["amount_cents"] if kind in ("ledger_edit", "ledger_complete") else amount
         shared = int(kind == "ledger_share")
+        record_type = "expense" if kind == "ledger_complete" else old["kind"]
+        active, category = kind != "ledger_void", old["category"]
+        if a.get("keep_diary"):
+            record_type, new_amount, active = "event", None, True
+            category = {"交通": "出行", "买菜": "家务"}.get(category, "其他")
         updated = conn.execute(
-            """UPDATE ledger_records_v3 SET active=?, shared=?, amount_cents=?, version=version+1
+            """UPDATE ledger_records_v3 SET active=?, shared=?, amount_cents=?, version=version+1,
+               pending_amount=0, kind=?, category=?
                WHERE household_id=? AND member_id=? AND id=? AND version=? AND active=1""",
-            (int(kind != "ledger_void"), shared, new_amount, *scope, old["id"], old["version"])
+            (int(active), shared, new_amount, record_type, category, *scope, old["id"], old["version"])
         )
         if updated.rowcount != 1:
             raise ValueError("账目版本已变化，请重新核对。")
         self._mark_dirty(conn, scope, old["day"])
-        label = f"#{old['id']} {old['category']} {money(amount)} 元"
+        label = self._label(old)
         if kind == "ledger_refund":
             refund = dict(a, category=old["category"])
             rid = self._insert(conn, scope, refund, now, original=old["id"])
@@ -270,8 +305,10 @@ class LedgerService:
             return rid, 1, amount, a["amount_cents"], receipt
         if kind == "ledger_edit":
             receipt = f"已将 {label} 改为 {money(new_amount)} 元"
+        elif kind == "ledger_complete":
+            receipt = f"已补记 #{old['id']} {old['day']} {category} · 支出 {money(new_amount)} 元"
         elif kind == "ledger_void":
-            receipt = f"已撤销 {label}"
+            receipt = f"已撤销 {label}" + ("，已保留私人日记" if a.get("keep_diary") else "")
             if old["original_id"]:
                 conn.execute(
                     """UPDATE ledger_records_v3 SET version=version+1
@@ -298,7 +335,8 @@ class LedgerService:
             raise ValueError("需要本人补充，暂不写账。")
         if kind not in LEDGER_KINDS or not isinstance(source_id, str) or not source_id.strip():
             raise ValueError("无效的记录动作或来源。")
-        stable = {k: action[k] for k in ("kind", "date", "id", "category", "amount_cents", "text") if k in action}
+        stable = {k: action[k] for k in ("kind", "date", "id", "category", "amount_cents", "text", "keep_diary")
+                  if k in action}
         fingerprint = hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
@@ -318,8 +356,10 @@ class LedgerService:
                 raise ValueError("有一笔相同金额和分类的近期支出，请确认是否另一笔。")
             rid = self._insert(conn, scope, action, now)
             version, previous = 1, None
-            current = None if kind == "event" else action["amount_cents"]
-            content = action["text"] if kind == "event" else f"{MONEY_TYPES[kind]} {money(current)} 元"
+            current = None if kind in ("event", "expense_pending") else action["amount_cents"]
+            content = action["text"] if current is None else f"{MONEY_TYPES[kind]} {money(current)} 元"
+            if kind == "expense_pending":
+                content += f"（金额待补，未计消费，可说“{action['category']}补记”加金额或用 /改账 {rid} 金额）"
             receipt = f"已记 #{rid} {day} {action['category']} · {content}，仅自己可见"
             self._mark_dirty(conn, scope, day)
         conn.execute(
@@ -342,7 +382,7 @@ class LedgerService:
                      WHERE household_id=? AND shared=1 AND active=1 AND kind='expense'"""
             args = [scope[0]]
         else:
-            sql = """SELECT day,kind,category,amount_cents,id,evidence,original_id FROM ledger_records_v3
+            sql = """SELECT day,kind,category,amount_cents,id,evidence,original_id,pending_amount FROM ledger_records_v3
                      WHERE household_id=? AND member_id=? AND active=1"""
             args = list(scope)
         sql += " AND day BETWEEN ? AND ?"
@@ -371,6 +411,8 @@ class LedgerService:
                 if start != end:
                     prefix += f"{row['day']} "
                 desc = row["evidence"] if kind == "event" else f"{MONEY_TYPES[kind]} {money(cents)} 元"
+                if kind == "event" and row["pending_amount"]:
+                    desc += "（金额待补，未计消费）"
                 if kind == "ledger_refund":
                     desc += f"（原单 #{row['original_id']}）"
                 details.append(f"{prefix}{row['category']} · {desc}")

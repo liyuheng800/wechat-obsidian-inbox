@@ -69,13 +69,51 @@ class LedgerTest(unittest.TestCase):
         for case in ("明天买菜预算 38", "奶奶说今天买菜花了38", "我没花38", "作业题：鸡蛋18元", "工作：午饭18",
                      "小明花了38", "花了两小时", "买了十个鸡蛋", "今天午饭18 #工作", "打车花了38吗？"):
             self.assertEqual(self.ledger.parse(case, self.now), [], case)
-        for case in ("昨天打车三十多", "打车花了十几块", "给小张200", "午饭花了 12 美元", "午饭花了-8", "午饭花了1.003"):
+        for case in ("给小张200", "午饭花了 12 美元", "午饭花了-8", "午饭花了1.003"):
             a = self.candidate(case)
             self.assertEqual(a["kind"], "ledger_clarify", case)
             with self.assertRaises(ValueError):
                 self.commit(a)
         self.assertEqual(self.candidate("上周五买菜花了38")["date"], "2026-12-11")
         self.assertEqual(self.candidate("十二月八日打车花了28")["date"], "2026-12-08")
+
+    def test_complete_pending_amount(self):
+        self.assertEqual(self.candidate("打车花了十几块")["kind"], "expense_pending")
+        self.assertIn("金额待补", self.record("昨天打车三十多"))
+        report = self.record("/流水 昨天")
+        self.assertIn("金额待补", report)
+        self.assertNotIn("净消费", report)
+        self.assertNotIn("打车", self.record("/流水 昨天", "member"))
+        self.assertEqual(self.candidate("/共享账 1")["kind"], "ledger_clarify")
+        self.assertEqual(self.candidate("昨天打车补记三十五元", "member")["kind"], "ledger_clarify")
+        spoken = self.candidate("昨天打车补记三十五元")
+        typed = self.candidate("/改账 1 35")
+        self.assertEqual(spoken["kind"], "ledger_complete")
+        self.assertEqual(typed["kind"], "ledger_complete")
+        self.assertTrue(spoken["needs_confirmation"])
+        self.assertIn("补记", self.commit(spoken))
+        with self.assertRaises(ValueError):
+            self.commit(typed)
+        report = self.record("/流水 昨天")
+        self.assertIn("净消费 35.00 元", report)
+        self.assertNotIn("金额待补", report)
+        self.assertNotIn("净消费", self.record("/流水 今天"))
+        self.assertEqual(self.candidate("交通补记38元")["kind"], "ledger_clarify")
+
+    def test_diary_only(self):
+        self.record("买菜花了38")
+        self.record("/共享账 1")
+        change = self.candidate("刚才那条只留日记")
+        self.assertTrue(change["needs_confirmation"])
+        self.assertIn("38.00", change["summary"])
+        self.assertIn("保留私人日记", change["summary"])
+        self.assertIn("净消费 38.00", self.record("/流水"))
+        self.assertIn("保留私人日记", self.commit(change))
+        report = self.record("/流水")
+        self.assertIn("买菜花了38", report)
+        self.assertNotIn("净消费", report)
+        self.assertNotIn("买菜", self.record("/家庭账", "member"))
+        self.assertEqual(self.candidate("/共享账 1")["kind"], "ledger_clarify")
 
     def test_group(self):
         text = "昨天带孩子去了公园，打车花了28，回家买菜46块8。他第一次自己骑完了一圈。"
