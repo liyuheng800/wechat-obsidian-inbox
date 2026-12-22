@@ -161,23 +161,29 @@ def validate_against_schema(data: Any, schema: Optional[Dict[str, Any]], path: s
     if not isinstance(schema, dict):
         return None
 
+    if "enum" in schema and not any(
+        data == value and isinstance(data, bool) == isinstance(value, bool)
+        for value in schema["enum"]
+    ):
+        return f"{path} 不在允许的选项中"
     expected_type = schema.get("type")
     if isinstance(expected_type, list):
-        if data is None and "null" in expected_type:
+        if any(validate_against_schema(data, dict(schema, type=t), path) is None for t in expected_type):
             return None
-        non_null = [t for t in expected_type if t != "null"]
-        expected_type = non_null[0] if len(non_null) == 1 else non_null
+        return f"{path} 不属于允许的类型"
+    if expected_type == "null":
+        return None if data is None else f"{path} 应为 null"
 
     if expected_type == "object" or "properties" in schema:
         if not isinstance(data, dict):
             return f"{path} 必须是 JSON Object"
         required = schema.get("required") or []
         for req_key in required:
-            if req_key not in data or data[req_key] is None:
+            if req_key not in data:
                 return f"{path} 缺少必填字段: {req_key}"
         props = schema.get("properties") or {}
         for key, sub_spec in props.items():
-            if key not in data or data[key] is None:
+            if key not in data:
                 continue
             err = validate_against_schema(data[key], sub_spec, path=f"{path}.{key}")
             if err:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -75,9 +76,14 @@ class MockAIServers(BaseHTTPRequestHandler):
 
 
 def _make_fake_cli(path: Path, script_body: str) -> Path:
-    path.write_text("#!/usr/bin/env python3\n" + script_body, "utf-8")
+    path.write_text("#!/usr/bin/env python3\nimport sys\nassert sys.argv.pop(1) == '--family-isolated-v1'\n" + script_body, "utf-8")
     os.chmod(path, 0o755)
     return path
+
+
+def wrapper(path):
+    return {"enabled": True, "command": str(path), "isolated_subscription": True,
+            "wrapper_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def test_python39_cross_loop_semaphore(tmp: Path) -> None:
@@ -93,7 +99,7 @@ pathlib.Path(out).write_text('{"ok": true, "confidence": 0.99}', "utf-8")
 """,
     )
     # 在无运行 loop 的同步上下文中先构造（max_concurrency=1 强制第 2、3 个请求进入 Semaphore 等待队列）
-    provider = CodexCLIProvider({"enabled": True, "command": str(fast_cli), "max_concurrency": 1})
+    provider = CodexCLIProvider(dict(wrapper(fast_cli), max_concurrency=1))
 
     async def _burst():
         results = await asyncio.gather(
@@ -205,8 +211,8 @@ else:
 
     ai_cfg = {
         "local_ollama": {"enabled": True, "endpoint": f"{base_http}/ollama/api/chat", "model": "qwen3:4b"},
-        "gemini_cli": {"enabled": True, "command": str(fake_gemini)},
-        "codex_cli": {"enabled": True, "command": str(fake_codex)},
+        "gemini_cli": wrapper(fake_gemini),
+        "codex_cli": wrapper(fake_codex),
         "deepseek_api": {
             "enabled": True,
             "base_url": f"{base_http}/deepseek/v1",

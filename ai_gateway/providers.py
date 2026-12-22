@@ -28,30 +28,33 @@ from .types import (
 )
 
 
-def _build_cli_env() -> Dict[str, str]:
-    """为 launchd 后台守护进程补齐 Homebrew / ~/.local/bin / nvm / npm 全局路径，防止 `env: node` 找不到可执行文件。"""
-    # 模型子进程只接收运行所需的最少环境，不能继承机器人、邮箱或 API 的密钥。
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
-    extra_dirs: List[str] = [
-        str(Path.home() / ".local/bin"),
-        "/opt/homebrew/bin",
-        "/opt/homebrew/sbin",
-        "/usr/local/bin",
-        str(Path.home() / ".npm-global/bin"),
-        str(Path.home() / ".bun/bin"),
-        str(Path.home() / "Library/pnpm"),
-    ]
-    nvm_dir = Path.home() / ".nvm/versions/node"
-    if nvm_dir.is_dir():
-        for p in sorted(nvm_dir.glob("*/bin"), reverse=True):
-            extra_dirs.append(str(p))
-    cur_paths = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    merged: List[str] = []
-    for d in extra_dirs + cur_paths:
-        if d not in merged and Path(d).is_dir():
-            merged.append(d)
-    env["PATH"] = os.pathsep.join(merged)
-    return env
+def _verified_wrapper(command: str, digest: str) -> Optional[bytes]:
+    """只接受运维核验并固定摘要的独立包装程序，禁止原生 CLI 和符号链接。"""
+    path = Path(command)
+    if (not path.is_absolute() or path.stem.lower() in {"codex", "gemini"}
+            or not re.fullmatch("[a-f0-9]{64}", digest)):
+        return None
+    try:
+        if not path.is_file() or not os.access(path, os.X_OK) or path.is_symlink():
+            return None
+        with path.open("rb") as stream:
+            body = stream.read(1024 * 1024 + 1)
+    except OSError:
+        return None
+    if not body or len(body) > 1024 * 1024 or hashlib.sha256(body).hexdigest() != digest:
+        return None
+    return body
+
+
+def _stage_wrapper(command: str, digest: str, directory: Path) -> List[str]:
+    # 只运行刚核验过的字节，避免核验后原路径被替换。具体契约见 CLI_WRAPPER.md。
+    body = _verified_wrapper(command, digest)
+    if not body:
+        raise ProviderTemporaryError("未配置或未通过校验的隔离 CLI 包装程序")
+    executable = directory / "wrapper"
+    executable.write_bytes(body)
+    executable.chmod(0o500)
+    return [str(executable), "--family-isolated-v1"]
 
 
 _RE_CLI_RATE_LIMIT = re.compile(
@@ -137,7 +140,8 @@ async def _run_cli_subprocess(
     cwd: Optional[Path] = None,
 ) -> Tuple[int, str, str]:
     """在独立进程会话中运行 CLI，支持超时与协程取消时的进程组完整清理回收。"""
-    env = _build_cli_env()
+    # 不继承宿主账号的 PATH、登录目录、代理或其他应用凭证。
+    env = {"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
     if cwd is not None:
         env.update(HOME=str(cwd), TMPDIR=str(cwd), CODEX_HOME=str(cwd / ".codex"))
     proc = await asyncio.create_subprocess_exec(
@@ -336,26 +340,21 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
 
     def __init__(self, cfg: Dict[str, Any]):
         self.enabled = bool(cfg.get("enabled", True))
-        raw_cmd = str(cfg.get("command", "codex")).strip()
-        self.isolated_subscription = cfg.get("isolated_subscription") is True and os.path.isabs(raw_cmd)
-        self.command = self._resolve_bin(raw_cmd)
+        self.command = str(cfg.get("command", "")).strip()
+        self.isolated_subscription = cfg.get("isolated_subscription") is True
+        self.wrapper_sha256 = str(cfg.get("wrapper_sha256", "")).strip().lower()
         self.model = str(cfg.get("model", "")).strip()
+        self.extra_args = [str(a) for a in (cfg.get("args") or [])]
         self.timeout = float(cfg.get("timeout_seconds", 180))
         self._init_concurrency(cfg.get("max_concurrency", 2))
 
-    @staticmethod
-    def _resolve_bin(cmd: str) -> str:
-        if os.path.isabs(cmd) and os.access(cmd, os.X_OK):
-            return cmd
-        cli_env = _build_cli_env()
-        found = shutil.which(cmd, path=cli_env.get("PATH"))
-        return found or ""
-
     def is_configured(self) -> bool:
-        return self.enabled and bool(self.command)
+        return (self.enabled and self.isolated_subscription and not self.extra_args
+                and re.fullmatch(r"[A-Za-z0-9_.:/-]*", self.model) is not None
+                and _verified_wrapper(self.command, self.wrapper_sha256) is not None)
 
     def config_fingerprint(self) -> str:
-        raw = f"codex|{self.enabled}|{self.command}|{self.model}"
+        raw = f"codex|{self.enabled}|{self.command}|{self.model}|{self.wrapper_sha256}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
@@ -376,15 +375,14 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
         timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if not self.is_configured():
-            raise ProviderTemporaryError("未检测到可用的 codex CLI")
+            raise ProviderTemporaryError("未检测到隔离的 codex 包装程序")
 
         eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         async with self._get_semaphore():
             with tempfile.TemporaryDirectory(prefix="kb_codex_") as tmpdir:
                 tmp_p = Path(tmpdir)
                 out_file = tmp_p / "last_msg.json"
-                args = [
-                    self.command,
+                args = _stage_wrapper(self.command, self.wrapper_sha256, tmp_p) + [
                     "exec",
                     "-",
                     "-s",
@@ -444,19 +442,21 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
 
     def __init__(self, cfg: Dict[str, Any]):
         self.enabled = bool(cfg.get("enabled", True))
-        raw_cmd = str(cfg.get("command", "gemini")).strip()
-        self.isolated_subscription = cfg.get("isolated_subscription") is True and os.path.isabs(raw_cmd)
-        self.command = CodexCLIProvider._resolve_bin(raw_cmd)
+        self.command = str(cfg.get("command", "")).strip()
+        self.isolated_subscription = cfg.get("isolated_subscription") is True
+        self.wrapper_sha256 = str(cfg.get("wrapper_sha256", "")).strip().lower()
         self.model = str(cfg.get("model", "")).strip()
         self.extra_args = [str(a) for a in (cfg.get("args") or [])]
         self.timeout = float(cfg.get("timeout_seconds", 180))
         self._init_concurrency(cfg.get("max_concurrency", 2))
 
     def is_configured(self) -> bool:
-        return self.enabled and bool(self.command)
+        return (self.enabled and self.isolated_subscription and not self.extra_args
+                and re.fullmatch(r"[A-Za-z0-9_.:/-]*", self.model) is not None
+                and _verified_wrapper(self.command, self.wrapper_sha256) is not None)
 
     def config_fingerprint(self) -> str:
-        raw = f"gemini|{self.enabled}|{self.command}|{self.model}"
+        raw = f"gemini|{self.enabled}|{self.command}|{self.model}|{self.wrapper_sha256}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
@@ -477,19 +477,16 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
         timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         if not self.is_configured():
-            raise ProviderTemporaryError("未检测到可用的 gemini CLI")
+            raise ProviderTemporaryError("未检测到隔离的 gemini 包装程序")
 
         eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         async with self._get_semaphore():
             with tempfile.TemporaryDirectory(prefix="kb_gemini_") as tmpdir:
                 tmp_p = Path(tmpdir)
-                args = [self.command, "--output-format", "json"]
+                args = _stage_wrapper(self.command, self.wrapper_sha256, tmp_p) + ["--output-format", "json"]
                 if self.model:
                     args.extend(["-m", self.model])
-                if self.extra_args:
-                    args.extend(self.extra_args)
-                else:
-                    args.extend(["-p", "请根据标准输入中的指令与 JSON Schema 输出纯 JSON 对象。"])
+                args.extend(["-p", "请根据标准输入中的指令与 JSON Schema 输出纯 JSON 对象。"])
 
                 staged_refs: List[str] = []
                 for idx, img in enumerate(image_paths or []):

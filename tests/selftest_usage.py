@@ -1,6 +1,7 @@
 """离线回归测试。所有 HTTP 响应、CLI 和计量均来自临时目录或内存。"""
 import asyncio
 import base64
+import hashlib
 import json
 import sys
 import tempfile
@@ -10,7 +11,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ai_gateway import AdaptiveAIRouter, TaskProfile, request_scope
-from ai_gateway.providers import LocalOllamaProvider, OpenAICompatibleAPIProvider
+from ai_gateway.providers import CodexCLIProvider, GeminiCLIProvider, LocalOllamaProvider, OpenAICompatibleAPIProvider
+from ai_gateway.types import validate_against_schema
 from ai_gateway.usage import Tokens, codex_usage, gemini_usage
 from storage.db import Database
 
@@ -52,6 +54,14 @@ async def main(tmp):
               "output_cny_per_million": 8}
     policy = {"allow_cli": True, "allow_api": True, "monthly_budget_cny": "0.0104",
               "per_call_budget_cny": "0.0104"}
+    schema = {"type": "object", "properties": {
+        "doc": {"type": "string", "enum": ["receipt", "pantry"]},
+        "items": {"type": "array"}, "text": {"type": "string"},
+        "optional": {"type": ["string", "null"]},
+    }}
+    assert validate_against_schema({"optional": None}, schema) is None
+    for bad in ({"items": None}, {"text": None}, {"doc": "other"}, {"optional": 4}):
+        assert validate_against_schema(bad, schema)
     assert not LocalOllamaProvider({"endpoint": "https://example.invalid"}).is_configured()
     assert not LocalOllamaProvider({"model": "x:cloud"}).is_configured()
     router = AdaptiveAIRouter(db, {"local_ollama": vision, "deepseek_api": remote, "policy": policy})
@@ -105,14 +115,30 @@ async def main(tmp):
     cli = tmp / "mock-cli"
     cli.write_text("""#!/usr/bin/env python3
 import sys, os, json
+assert sys.argv.pop(1) == '--family-isolated-v1'
+assert os.environ["HOME"] == os.getcwd() or os.path.samefile(os.environ["HOME"], os.getcwd())
+assert os.environ["PATH"] == "/usr/bin:/bin"
 assert '--output-format' in sys.argv and 'PRIVATE' not in sys.stdin.read()
 assert 'PRIVATE_TOKEN' not in os.environ
 print(json.dumps({'response':'{"suggestions":["口算练习"]}', 'stats': {'models': {'model-a': {
  'tokens': {'prompt': 12, 'cached': 4, 'candidates': 5, 'thoughts': 3, 'total': 20}}}}}))
 """, encoding="utf-8")
     cli.chmod(0o700)
+    wrapper = {"enabled": True, "isolated_subscription": True, "command": str(cli),
+               "wrapper_sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+    for cmd, provider_cls in (("codex", CodexCLIProvider), ("gemini", GeminiCLIProvider)):
+        native = tmp / cmd
+        native.write_bytes(cli.read_bytes())
+        native.chmod(0o700)
+        link = tmp / ("wrapped-" + cmd)
+        link.symlink_to(native)
+        for bad in (dict(wrapper, command=str(native)), dict(wrapper, command=str(link)),
+                    dict(wrapper, wrapper_sha256=""), dict(wrapper, wrapper_sha256="0" * 64),
+                    dict(wrapper, args=["--tools"]), dict(wrapper, model="x y"),
+                    dict(wrapper, isolated_subscription=False), dict(wrapper, command="~/my-wrapper")):
+            assert not provider_cls(bad).is_configured(), bad
     cfg = {"local_ollama": {"enabled": False}, "codex_cli": {"enabled": False}, "policy": policy,
-           "gemini_cli": {"enabled": True, "isolated_subscription": True, "command": str(cli)}}
+           "gemini_cli": wrapper}
     cli_router = AdaptiveAIRouter(db, cfg)
     with patch.dict("os.environ", PRIVATE_TOKEN="PRIVATE"):
         await rejected(cli_router.execute(TaskProfile("personal"), "", "PRIVATE"))
@@ -123,6 +149,37 @@ print(json.dumps({'response':'{"suggestions":["口算练习"]}', 'stats': {'mode
     assert gemini_usage({}).total is None
     assert Tokens.parse(1, 2, 12).state == "conflict"
     print("✓ 隔离 CLI、结构化用量、重放去重和用量未知")
+
+    # 用真实路由策略及两种适配器触发前三次结构化校验失败，第四次才允许按量 API。
+    cli.write_text("""#!/usr/bin/env python3
+import sys, os, json
+assert sys.argv.pop(1) == '--family-isolated-v1'
+assert os.path.samefile(os.environ['HOME'], os.getcwd())
+assert 'PRIVATE' not in sys.stdin.read()
+if '-o' in sys.argv:
+    with open(sys.argv[sys.argv.index('-o') + 1], 'w') as out:
+        out.write('{"suggestions": []}')
+else:
+    print(json.dumps({'response':'{"suggestions": []}'}))
+""")
+    assert not GeminiCLIProvider(wrapper).is_configured(), "封装变更后旧摘要必须失效"
+    wrapper = dict(wrapper, wrapper_sha256=hashlib.sha256(cli.read_bytes()).hexdigest())
+    chain_db = Database(tmp / "fallback")
+    chain = AdaptiveAIRouter(chain_db, {"local_ollama": vision, "codex_cli": wrapper,
+                                        "gemini_cli": wrapper, "deepseek_api": remote, "policy": policy})
+    with patch.object(LocalOllamaProvider, "_sync_call", return_value={"suggestions": []}), \
+            patch("urllib.request.build_opener", return_value=mock), request_scope("chain"):
+        prior_calls = len(mock.calls)
+        final = await chain.plan_candidates("meals", ingredients=["番茄", "鸡蛋"])
+        assert final.provider_id == "deepseek_api" and len(final.escalated_from) == 3
+        await rejected(chain.plan_candidates("meals", ingredients=["鸡蛋"]))
+        assert len(mock.calls) == prior_calls + 1
+    with chain_db.read() as conn:
+        attempts = conn.execute("SELECT seq,channel,status FROM ai_attempts ORDER BY rowid").fetchall()
+        assert len(attempts) == 7 and tuple(attempts[3]) == (4, "api", "ok")
+        assert all(r["status"] == "schema_fail" for r in attempts if r["channel"] != "api")
+        assert conn.execute("SELECT count(*) FROM ai_route_decisions WHERE reason='budget_block'").fetchone()[0] == 1
+    print("✓ 三个非按量节点失败后按量 API 可用，第二次被余额检查拦截")
 
     class Slow(OpenAICompatibleAPIProvider):
         calls = 0

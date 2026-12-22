@@ -400,10 +400,16 @@ class AdaptiveAIRouter:
             raise RuntimeError("当前没有可用且已授权的 AI 节点，请检查本地模型或 /AI状态。")
         deadline = time.monotonic() + max(1.0, float(task.total_timeout_seconds or 240))
         escalated = []
+        attempted = set()
+        api_attempted = False
         last = "no_candidate"
         for _, _, provider in candidates:
-            if len(escalated) >= 3:
+            # 三个非按量节点都失败后，仍给最后的按量兜底保留一次机会。
+            if len(attempted) >= 4:
                 break
+            channel = self._channel(provider)
+            if provider.provider_id in attempted or (channel == "api" and api_attempted):
+                continue
             remaining = deadline - time.monotonic()
             if remaining < 0.5:
                 last = "timeout"
@@ -412,7 +418,6 @@ class AdaptiveAIRouter:
             if start_epoch is None or not self._permitted(provider, task, planning):
                 continue
 
-            channel = self._channel(provider)
             price = provider.price if channel == "api" else None
             model = getattr(provider, "model", "") or getattr(provider, "text_model", "")
             ref = self.usage.start(request_id, task_id, task.task_name, len(escalated) + 1,
@@ -421,6 +426,9 @@ class AdaptiveAIRouter:
                 last = "budget_block"
                 self.usage.decision(request_id, task.task_name, provider.provider_id, last)
                 continue
+            attempted.add(provider.provider_id)
+            if channel == "api":
+                api_attempted = True
             start = time.monotonic()
             status = code = "cancelled"
 
