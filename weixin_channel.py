@@ -136,7 +136,11 @@ def download_media(item_type: int, item: dict, cdn_base: str) -> bytes:
     key = _parse_key(item_type, item)
     req = urllib.request.Request(_media_url(item, cdn_base), headers={"User-Agent": "kb-inbox-bot/1.0"})
     with _opener().open(req, timeout=60) as resp:
-        return _decrypt_ecb(resp.read(), key)
+        limit = (4 if item_type == VOICE else 16) * (1 << 20) + 16
+        encrypted = resp.read(limit + 1)
+        if len(encrypted) > limit:
+            raise ValueError("媒体超出处理上限")
+        return _decrypt_ecb(encrypted, key)
 
 
 CHUNK = 1 << 20          # 边下边解密，每次 1 MB，几百 MB 的视频也不会占满内存
@@ -145,7 +149,7 @@ DOWNLOAD_TRIES = 3
 
 
 def download_media_to_file(item_type: int, item: dict, cdn_base: str, part: Path,
-                           size_hint: int = 0) -> int:
+                           size_hint: int = 0, *, max_bytes: int = 0) -> int:
     """大文件（视频、文件）：流式下载并解密到 part 文件，返回明文字节数。
     中途断开会整段重试（最多 3 次）；下载地址只有几分钟有效，所以不做断点续传。"""
     key = _parse_key(item_type, item)
@@ -163,6 +167,8 @@ def download_media_to_file(item_type: int, item: dict, cdn_base: str, part: Path
                     if not chunk:
                         break
                     got += len(chunk)
+                    if max_bytes and got > max_bytes + 16:
+                        raise OverflowError("视频超出处理上限")
                     plain = tail + dec.update(chunk)
                     # 留最后一个块不写：等确认是不是填充以后再处理
                     keep = len(plain) - 16 if len(plain) >= 16 else 0
@@ -181,9 +187,11 @@ def download_media_to_file(item_type: int, item: dict, cdn_base: str, part: Path
             if size_hint and abs(total - size_hint) > 16:
                 raise IOError(f"文件大小不对（收到 {total} 字节，应为 {size_hint}）")
             return total
+        except OverflowError:
+            raise
         except Exception as e:
             last = e
-            log.warning("下载第 %d 次失败：%s", attempt, e)
+            log.warning("下载第 %d 次失败 %s", attempt, type(e).__name__)
             if attempt < DOWNLOAD_TRIES:
                 time.sleep(3)
     part.unlink(missing_ok=True)
@@ -379,6 +387,7 @@ class WeixinBot(core.Bot):
         self.token = tok["bot_token"]
         self.base = self.cfg.weixin_api_base or tok.get("baseurl") or DEFAULT_API_BASE
         self.owner = tok.get("ilink_user_id", "")
+        self.instance = tok.get("ilink_bot_id", "")
         self._token_mtime = f.stat().st_mtime_ns
 
     def _token_changed(self) -> bool:
@@ -478,12 +487,29 @@ class WeixinBot(core.Bot):
                 self.set_status("ok", ok=True)
             if resp.get("longpolling_timeout_ms"):
                 self.poll_timeout = max(5.0, resp["longpolling_timeout_ms"] / 1000)
-            for m in resp.get("msgs") or []:
+            try:
+                await self.accept_batch(resp)
+            except Exception as exc:
+                # 收件或落盘故障，保留旧游标。重放由持久化收件日志去重。
+                log.warning("微信批次尚未提交，稍后重试 %s", type(exc).__name__)
+                self.set_status("error", "批次尚未提交")
+                await asyncio.sleep(3)
+
+    async def accept_batch(self, resp):
+        for m in resp.get("msgs") or []:
+            if self.family:
+                await self.on_weixin_message(m)
+            else:
                 asyncio.create_task(self.safe(self.on_weixin_message(m)))
-            new_cursor = resp.get("get_updates_buf")
-            if new_cursor is not None and new_cursor != self.cursor:
-                self.cursor = new_cursor
-                self.cursor_file.write_text(new_cursor, "utf-8")
+        cursor = resp.get("get_updates_buf")
+        if cursor is not None and cursor != self.cursor:
+            tmp = self.cursor_file.with_suffix(".tmp")
+            with tmp.open("w", encoding="utf-8") as out:
+                out.write(cursor)
+                out.flush()
+                os.fsync(out.fileno())
+            tmp.replace(self.cursor_file)
+            self.cursor = cursor
 
     # ---------- 会话失效后重新登录 ----------
     async def _session_ok(self) -> bool:
@@ -567,7 +593,7 @@ class WeixinBot(core.Bot):
 
     # ---------- 发消息 ----------
     async def reply_to(self, to_user: str, context_token: str, text: str):
-        await self.call("ilink/bot/sendmessage", {"msg": {
+        response = await self.call("ilink/bot/sendmessage", {"msg": {
             "from_user_id": "",
             "to_user_id": to_user,
             "client_id": f"kb-{uuid.uuid4().hex}",
@@ -576,14 +602,107 @@ class WeixinBot(core.Bot):
             "context_token": context_token,
             "item_list": [{"type": TEXT, "text_item": {"text": _plain(text)[:4000]}}],
         }})
+        return bool(isinstance(response, dict) and not (response.get("ret") or response.get("errcode")))
 
     # ---------- 处理 ----------
+    async def family_weixin(self, m, mid):
+        from domains.family_assistant import Incoming
+        from domains.local_media import LocalMedia
+
+        user = m.get("from_user_id", "")
+        if not self.owner or user not in {self.owner, *self.cfg.weixin_allowed}:
+            self.family.store.audit("chat_denied")
+            return
+        now = datetime.now()
+        items = m.get("item_list") or []
+        types = {i.get("type") for i in items}
+        modality = next((name for t, name in [(VIDEO, "video"), (IMAGE, "image"), (VOICE, "voice"),
+                                             (FILE, "file"), (TEXT, "text")] if t in types), "other")
+
+        async def load(work):
+            msg = Incoming()
+            if FILE in types or not types or types - {IMAGE, VIDEO, VOICE, TEXT}:
+                msg.legacy = True
+                return msg
+            media = LocalMedia(self.cfg.family_assistant, work)
+            texts = []
+            if len(items) > 8:
+                raise ValueError("单条消息最多处理八份材料")
+            for index, it in enumerate(items):
+                t = it.get("type")
+                if t == TEXT:
+                    texts.append((it.get("text_item") or {}).get("text") or "")
+                elif t == VOICE:
+                    voice = it.get("voice_item") or {}
+                    transcript = (voice.get("text") or "").strip()
+                    if (re.search(r"[一-鿿A-Za-z0-9]", transcript)
+                            and not re.search(r"�|听不清|无法识别|未能识别|\[语音\]|\[噪音\]", transcript)):
+                        texts.append(transcript)
+                        msg.origin = msg.origin or "weixin"
+                        continue
+                    msg.uncertain = bool(transcript)
+                    data = b""
+                    try:
+                        data = await asyncio.to_thread(download_media, VOICE, voice, self.cdn)
+                        local = await media.transcribe(data)
+                    except Exception:
+                        local = ""
+                    if not local:
+                        if data:
+                            path = work / f"{index}.silk"
+                            path.write_bytes(data)
+                            msg.files.append(path)
+                        msg.origin = "failed"
+                        return msg
+                    texts.append(local)
+                    msg.origin = "local"
+                elif t == IMAGE:
+                    data = await asyncio.to_thread(download_media, t, it.get("image_item") or {}, self.cdn)
+                    path = work / (str(index) + core.guess_ext(data))
+                    path.write_bytes(data)
+                    msg.files.append(path)
+                elif t == VIDEO:
+                    video = it.get("video_item") or {}
+                    path = work / f"{index}.mp4"
+                    limit = 64 << 20
+                    if _size_hint(VIDEO, video) > limit:
+                        raise ValueError("视频超出处理上限")
+                    await asyncio.to_thread(download_media_to_file, t, video, self.cdn, path,
+                                            _size_hint(t, video), max_bytes=limit)
+                    msg.files.append(path)
+            msg.text = "\n".join(texts).strip()
+            msg.legacy = self.family_legacy_input(user, msg.text)
+            if msg.files:
+                msg.media = True
+                msg.ocr, msg.frames = await media.extract(msg.files, work)
+                if self.kitchen_hub and self.kitchen_hub.has_pending(user):
+                    self.kitchen_hub.claim_pending(user)
+            return msg
+
+        async def original(msg, command):
+            if command:
+                return await self.handle_items([{"type": TEXT, "text_item": {"text": command}}], user, now)
+            if msg.files:
+                return await self.family_attachment_note(msg, user, now, modality)
+            if msg.origin == "local":
+                return await self.handle_items([{"type": VOICE, "voice_item": {"text": msg.text}}], user, now)
+            return await self.handle_items(items, user, now)
+
+        async def answer(text):
+            if not m.get("context_token"):
+                return False
+            return await self.reply_to(user, m["context_token"], text)
+
+        await self.family.dispatch(user, self.owner, self.instance, mid, modality, now, load, original, answer)
+
     async def on_weixin_message(self, m: dict):
         if m.get("message_type") != MSG_FROM_USER:
             return
         if m.get("group_id"):
             return  # 只处理和机器人的单聊
         mid = str(m.get("message_id") or m.get("client_id") or "")
+        if self.family:
+            return await self.family_weixin(m, mid)
         if mid and mid in self.state.seen:
             return
         if mid:

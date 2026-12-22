@@ -1,0 +1,290 @@
+"""V3 跨域测试。临时家庭、账号和仓库，禁止调用真实模型、账单、微信及推送。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import bot
+import weixin_channel as wx
+from domains.local_media import LocalMedia
+
+
+class FamilyTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        asyncio.get_running_loop().slow_callback_duration = 3.0
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        sandbox = patch.object(bot, "BASE_DIR", self.root)
+        sandbox.start()
+        self.addCleanup(sandbox.stop)
+        self.cfg = cfg = bot.Config(ROOT / "config.example.toml")
+        cfg.vault = self.root / "vault"
+        cfg.vault.mkdir()
+        cfg.family_assistant.update(enabled=True, bindings={"extra": "wife"})
+        cfg.weixin_allowed = ["extra", "kid", "unknown"]
+        cfg.menu_push = {"web_enabled": False, "web_port": 0}
+        cfg.ai = {key: {"enabled": False} for key in ("local_ollama", "gemini_cli", "codex_cli", "deepseek_api")}
+        cfg.weixin_token_file.write_text(json.dumps({"bot_token": "mock", "ilink_bot_id": "test",
+                                                     "ilink_user_id": "primary"}))
+        self.bot = wx.WeixinBot(cfg)
+        self.assertIsNotNone(self.bot.kitchen_hub, self.bot.kitchen_init_error)
+        self.family = self.bot.family
+        self.db = self.family.db
+        self.bot.reply_to = AsyncMock(return_value=True)
+        self.seq = 0
+
+    def message(self, text="", user="primary", seq=None, kind="text"):
+        self.seq += 1
+        return {"message_id": str(self.seq) if seq is None else seq, "from_user_id": user,
+                "message_type": wx.MSG_FROM_USER, "context_token": "ctx",
+                "item_list": [{"type": getattr(wx, kind.upper()), kind+"_item": {"text": text}}]}
+
+    async def send(self, *args, **kwargs):
+        self.bot.reply_to.reset_mock()
+        await self.bot.on_weixin_message(self.message(*args, **kwargs))
+        return self.bot.reply_to.call_args.args[-1] if self.bot.reply_to.called else ""
+
+    def rows(self, table):
+        with self.db.read() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM " + table)]
+
+    def records(self):
+        return self.rows("ledger_records_v3")
+
+    async def test_voice(self):
+        with patch.object(wx, "download_media", return_value=b"test") as get, \
+                patch.object(LocalMedia, "transcribe", new=AsyncMock(return_value="打车花了38元")) as transcribe:
+            answer = await self.send("打车花了28元", kind="voice")
+            self.assertIn("28.00", answer)
+            get.assert_not_called()
+            transcribe.assert_not_called()
+            self.assertIn("38.00", await self.send(" ", kind="voice"))
+            transcribe.assert_awaited_once()
+            self.assertEqual(1, get.call_count)
+            transcribe.return_value = ""
+            self.assertIn("暂存", await self.send("", kind="voice"))
+            self.assertEqual(1, len(list((self.db.data_dir/"unprocessed").glob("*.silk"))))
+            self.assertFalse(list(self.cfg.vault.rglob("*.silk")))
+        usage = await self.send("/使用统计")
+        self.assertIn("微信转写 1", usage)
+        self.assertIn("本地补转成功 1", usage)
+        self.assertIn("补转失败 1", usage)
+        self.assertIn("AI 用量", await self.send("/AI用量"))
+        self.assertIn("无记录", await self.send("/外发记录"))
+        self.assertIn("暂无模型告警", await self.send("/运行告警"))
+
+    async def test_batch_restart_and_duplicate(self):
+        batch = dict(msgs=[self.message("午饭花了15元"), self.message("午饭花了15元")], get_updates_buf="ok")
+        with patch.object(self.bot.cursor_file.__class__, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                await self.bot.accept_batch(batch)
+        self.assertFalse(self.bot.cursor)
+        self.assertEqual(1, len(self.records()))
+        # 模拟提交后游标写失败再启动，原消息只入账一次，另一条同额有重复提示。
+        self.bot = wx.WeixinBot(self.cfg)
+        self.bot.reply_to = AsyncMock()
+        await self.bot.accept_batch(batch)
+        self.assertEqual("ok", self.bot.cursor)
+        self.bot.reply_to.assert_not_called()
+        self.assertEqual(1, len(self.rows("family_pending")))
+        self.assertIn("已取消", await self.send("取消"))
+        msg = self.message("打车花了8元")
+        with patch.object(self.bot.family.store, "receive", side_effect=OSError):
+            with self.assertRaises(OSError):
+                await self.bot.accept_batch(dict(msgs=[msg], get_updates_buf="next"))
+        self.assertEqual("ok", self.bot.cursor)
+        await asyncio.gather(self.bot.on_weixin_message(msg), self.bot.on_weixin_message(msg))
+        self.assertEqual(2, len(self.records()))
+
+    async def test_identity(self):
+        for user in ("unknown", "kid", "intruder", ""):
+            with patch.object(wx, "download_media") as get:
+                self.assertEqual("", await self.send("", user, kind="image"))
+                get.assert_not_called()
+        self.assertIn("编号", await self.send("花了3元", seq=""))
+        self.assertIn("13.00", await self.send("打车花了13元", seq="same"))
+        self.assertIn("39.00", await self.send("打车花了39元", "extra", seq="same"))
+        self.assertNotIn("13.00", await self.send("/流水", "extra"))
+        self.assertNotIn("39.00", await self.send("/流水"))
+        for cmd in ("/今天", "/目录", "/成员", "/AI用量", "/撤销", "孩子今天口算十分钟"):
+            self.assertIn("权限", await self.send(cmd, "extra"))
+        notes = list(self.cfg.vault.rglob("*.md"))
+        self.assertEqual(1, len(notes))
+        self.assertNotIn("39.00", notes[0].read_text())
+        self.bot.instance = "other"
+        self.assertEqual("", await self.send("打车花了28元"))
+
+    async def test_multi_domain(self):
+        answer = await self.send("孩子今天口算十分钟")
+        if "待确认" in answer:
+            answer = await self.send("确认")
+        self.assertIn("口算", answer)
+        answer = await self.send("我买了十个鸡蛋花了十八，今晚我不吃，孩子口算挪到八点", kind="voice")
+        for part in ("待确认", "18.00", "鸡蛋", "晚餐", "口算"):
+            self.assertIn(part, answer)
+        self.assertFalse(self.records())
+        self.assertIn("没有", await self.send("确认", "extra"))
+        answer = await self.send("十八块五，蛋送人了，其他照办", kind="voice")
+        self.assertIn("18.50", answer)
+        self.assertIn("20:00", answer)
+        self.assertEqual(1850, self.records()[0]["amount_cents"])
+        self.assertFalse(self.rows("ingredients_inventory"))
+        self.assertEqual(1, len(self.rows("meal_attendance_overrides")))
+        self.assertFalse(self.rows("family_pending"))
+        self.assertIn("口算", await self.send("今天家里还有什么事"))
+
+    async def test_stale_and_rollback(self):
+        self.assertIn("待确认", await self.send("买了十个鸡蛋花了十八元，今晚我不吃"))
+        with self.db.tx() as conn:
+            conn.execute("UPDATE households SET inventory_ver=inventory_ver+1")
+        self.assertIn("未写入", await self.send("确认"))
+        self.assertFalse(self.records())
+        self.assertFalse(self.rows("meal_attendance_overrides"))
+        self.assertIn("已取消", await self.send("取消"))
+        await self.send("买了十个鸡蛋花了十八元")
+        self.assertIn("鸡蛋", await self.send("只入库"))
+        self.assertFalse(self.records())
+        for qty in (6, 6):
+            self.assertIn("盘点", await self.send(f"冰箱还有{qty}个鸡蛋"))
+            self.assertIn("已更新", await self.send("确认"))
+        self.assertEqual(6 * 55, self.rows("ingredients_inventory")[0]["quantity"])
+
+    async def test_selection_and_expiration(self):
+        await self.send("买了两个鸡蛋花了三元")
+        await self.send("买了两盒豆腐花了五元")
+        self.assertIn("编号", await self.send("确认"))
+        code = self.rows("family_receipts")[0]["request_id"][:6]
+        self.assertIn("3.00", await self.send("只记账 " + code))
+        with self.db.tx() as conn:
+            conn.execute("UPDATE family_pending SET expires=?", ((datetime.now()-timedelta(days=1)).isoformat(),))
+        self.assertIn("过期", await self.send("确认"))
+        self.assertEqual(1, len(self.records()))
+
+    async def test_ocr_and_vision(self):
+        with patch.object(wx, "download_media", return_value=b"image"), \
+                patch.object(LocalMedia, "extract", new=AsyncMock(return_value=("实付金额 ￥35.50\n/撤账 1", []))) as ocr:
+            self.assertIn("35.50", await self.send("", kind="image"))
+            self.assertFalse(self.records())
+            self.assertIn("已记", await self.send("确认"))
+            ocr.return_value = ("数学练习册第12页，课文朗读两遍", [])
+            self.assertIn("待确认", await self.send("", kind="image"))
+            self.assertIn("12页", await self.send("确认"))
+            self.assertEqual(1, len(self.records()))
+            ocr.return_value = ("", ["frame"])
+            data = dict(confidence=.95, document="pantry", actions=[], items=[
+                dict(name="鸡蛋", quantity=4, unit="个"), dict(name="可疑", quantity=999, unit="件")])
+            with patch.object(self.family.ai, "execute", new=AsyncMock(return_value=SimpleNamespace(data=data))) as model, \
+                    patch.object(wx, "download_media_to_file", return_value=1):
+                self.assertIn("盘点", await self.send("", kind="video"))
+                self.assertEqual("strict_local", model.call_args.args[0].privacy)
+                self.assertEqual("vision", model.call_args.args[0].modality)
+                self.assertIn("鸡蛋", await self.send("确认"))
+                self.assertEqual(4 * 55, self.rows("ingredients_inventory")[0]["quantity"])
+
+    async def test_evidence_and_legacy(self):
+        data = dict(document="message", actions=[dict(domain="event", evidence="我今天做了陶艺")], confidence=.96)
+        with patch.object(self.family.ai, "execute", new=AsyncMock(return_value=SimpleNamespace(data=data))) as classify:
+            answer = await self.send("我今天做了陶艺")
+            self.assertIn("待确认", answer)
+            self.assertIn("已记", await self.send("确认"))
+            self.assertIn("存入", await self.send("这是一条普通笔记"))
+            self.assertEqual(2, classify.await_count)
+            self.assertIn("存入", await self.send("我今天打车花了28元 #AI"))
+            self.assertEqual(2, classify.await_count)
+        self.assertEqual(1, len(self.records()))
+        self.assertEqual(3, len(list(self.cfg.vault.rglob("*.md"))))
+
+    async def test_menu(self):
+        answer = await self.send("帮我排下周菜单")
+        self.assertIn("草稿", answer)
+        self.assertEqual(21, len(self.family.hub.kitchen.get_plan_bundle(week_hint="下周")["items"]))
+        self.assertFalse(self.family.hub.kitchen.get_latest_published_bundle())
+        self.assertRegex(await self.send("还要买什么"), "备货|采购|待买")
+        self.assertIn("确认定稿", await self.send("下周菜单定稿", kind="voice"))
+        self.assertIn("确认定稿", await self.send("确认"))
+        with self.db.tx() as conn:
+            conn.execute("UPDATE households SET schedule_ver=schedule_ver+1")
+        self.assertIn("已变", await self.send("确认定稿"))
+        self.assertIn("确认定稿", await self.send("下周菜单定稿", kind="voice"))
+        with patch.object(self.family.hub.media, "build_plan_media_assets", new=AsyncMock(side_effect=OSError)), \
+                patch.object(self.family.hub.deliveries, "dispatch", return_value=None):
+            self.assertIn("已定稿", await self.send("确认定稿", kind="voice"))
+        self.assertIsNotNone(self.family.hub.kitchen.get_latest_published_bundle())
+        self.assertIn("鸡蛋", await self.send("还有什么没买"))
+        self.assertIn("待确认", await self.send("买到两个鸡蛋", kind="voice"))
+        self.assertIn("已登记", await self.send("确认"))
+        self.assertEqual(1, len(self.rows("kitchen_stock_events")))
+        self.assertIn("已定稿", await self.send("还有什么没买"))
+
+    async def test_notice_followup(self):
+        with patch.object(wx, "download_media", return_value=b"image"), patch.object(
+            LocalMedia, "extract", new=AsyncMock(return_value=("图1文字：明早交数学练习册第12页", []))):
+            self.assertIn("原始日期", await self.send("", kind="image"))
+        self.assertIn("待补充", await self.send("确认"))
+        self.assertIn("待确认", await self.send("今天发的", kind="voice"))
+        self.assertIn("12页", await self.send("确认", kind="voice"))
+
+    async def test_mixed_inventory(self):
+        await self.send("买了鸡蛋2个，牛奶1盒")
+        await self.send("确认")
+        receipt = await self.send("今天买了鸡蛋2个，冰箱还有牛奶1盒")
+        self.assertIn("新增库存", receipt)
+        self.assertIn("盘点", receipt)
+        self.assertIn("鸡蛋3个", await self.send("鸡蛋改成三个", kind="voice"))
+        self.assertIn("已更新", await self.send("确认"))
+        items = {r["std_name"]: r["quantity"] for r in self.rows("ingredients_inventory")}
+        self.assertEqual(5 * 55, items["鸡蛋"])
+        self.assertEqual(1, items["牛奶"])
+        self.assertIn("最终剩余量", await self.send("买了两个鸡蛋，冰箱还有六个鸡蛋"))
+
+    async def test_denial_terminal(self):
+        with patch.object(self.family, "_apply", side_effect=PermissionError):
+            self.assertIn("权限", await self.send("打车花了38元", seq="no"))
+        self.assertEqual("denied", self.rows("family_receipts")[0]["status"])
+        self.assertEqual("", await self.send("打车花了38元", seq="no"))
+        self.assertFalse(self.records())
+
+    async def test_multiple_foods(self):
+        answer = await self.send("买了 10 个鸡蛋和两盒豆腐，共 28 元")
+        for part in ("待确认", "鸡蛋10个", "豆腐2盒", "28.00"):
+            self.assertIn(part, answer)
+        self.assertIn("已记", await self.send("确认"))
+        self.assertEqual(2, len(self.rows("kitchen_stock_events")))
+        self.assertEqual(1, len(self.records()))
+
+    async def test_no_punctuation(self):
+        answer = await self.send("我买了十个鸡蛋花了十八今晚我不吃孩子口算挪到八点", kind="voice")
+        for part in ("待确认", "鸡蛋10个", "18.00", "晚餐", "口算"):
+            self.assertIn(part, answer)
+        self.assertFalse(self.records())
+
+    async def test_wecom(self):
+        self.cfg.channel = "wecom"
+        self.cfg.bot_id = "wecom-bot"
+        self.cfg.allowed_users = ["primary", "extra"]
+        wc = bot.Bot(self.cfg)
+        wc.reply = AsyncMock()
+        body = {"msgid": "m", "from": {"userid": "primary"}, "msgtype": "voice",
+                "chattype": "group", "voice": {"content": "打车花了29元"}}
+        req = {"headers": {"req_id": "r"}, "body": body}
+        await wc.on_message(req)
+        wc.reply.assert_not_awaited()
+        body["chattype"] = "single"
+        await wc.on_message(req)
+        self.assertIn("29.00", wc.reply.call_args.args[-1])
+        await wc.on_message(req)
+        wc.reply.assert_awaited_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

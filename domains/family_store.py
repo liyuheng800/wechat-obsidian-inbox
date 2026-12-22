@@ -1,0 +1,158 @@
+"""V3 收件日志和确认单。身份、来源、过期时间与原始动作在提交时再次核验。"""
+from __future__ import annotations
+
+import json
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+
+from domains.family_identity import Actor, FamilyIdentity
+from storage import Database
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS family_receipts(
+    source TEXT PRIMARY KEY, household TEXT NOT NULL, member TEXT NOT NULL,
+    request_id TEXT NOT NULL, received TEXT NOT NULL, status TEXT NOT NULL,
+    modality TEXT NOT NULL, transcription TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL, action_count INTEGER NOT NULL DEFAULT 0,
+    reply_status TEXT NOT NULL DEFAULT 'none'
+);
+CREATE INDEX IF NOT EXISTS family_receipts_by_member ON family_receipts(household,member,received);
+CREATE TABLE IF NOT EXISTS family_pending(
+    source TEXT PRIMARY KEY REFERENCES family_receipts(source), household TEXT NOT NULL,
+    member TEXT NOT NULL, account TEXT NOT NULL, actions TEXT NOT NULL, expires TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS family_audit(
+    id INTEGER PRIMARY KEY, household TEXT NOT NULL, created TEXT NOT NULL,
+    decision TEXT NOT NULL, request_id TEXT NOT NULL
+);
+"""
+
+
+class FamilyStore:
+    def __init__(self, db: Database, identity: FamilyIdentity):
+        self.db = db
+        self.identity = identity
+        with db.tx() as conn:
+            conn.executescript(_SCHEMA)
+
+    @contextmanager
+    def write(self, actor: Actor):
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self.identity.valid(conn, actor):
+                raise PermissionError("账号未绑定或权限已经变更")
+            yield conn
+
+    def audit(self, decision: str, trace: str = ""):
+        with self.db.tx() as conn:
+            conn.execute("INSERT INTO family_audit(household,created,decision,request_id) VALUES (?,?,?,?)",
+                         (self.identity.hid, self.db.now_iso(), decision, trace))
+
+    def receive(self, actor, source, modality, now):
+        stamp = now.isoformat(timespec="seconds")
+        with self.write(actor) as conn:
+            conn.execute("""INSERT OR IGNORE INTO family_receipts
+                (source, household, member, request_id, received, status, modality, updated)
+                VALUES(?,?,?,?,?,'received',?,?)""",
+                         (source, actor.household, actor.member, uuid.uuid4().hex, stamp, modality, stamp))
+            row = conn.execute("SELECT * FROM family_receipts WHERE source=?", (source,)).fetchone()
+            if row["household"] != actor.household or row["member"] != actor.member:
+                raise PermissionError("收件来源不匹配")
+            expired = conn.execute("SELECT source FROM family_pending WHERE expires<=?", (stamp,)).fetchall()
+            conn.executemany("UPDATE family_receipts SET status='expired' WHERE source=?", expired)
+            conn.execute("DELETE FROM family_pending WHERE expires<=?", (stamp,))
+            return dict(row)
+
+    def status(self, conn, source, status, count=0, trace=None):
+        conn.execute("""UPDATE family_receipts SET status=?, updated=?, action_count=?,
+                     request_id=COALESCE(?,request_id) WHERE source=?""",
+                     (status, self.db.now_iso(), count, trace, source))
+
+    def mark(self, actor, source, status):
+        with self.write(actor) as conn:
+            self.require_received(conn, actor, source)
+            self.status(conn, source, status)
+
+    def update_voice(self, source, origin):
+        with self.db.tx() as conn:
+            conn.execute("UPDATE family_receipts SET transcription=? WHERE source=?", (origin, source))
+
+    def delivery(self, source, status):
+        with self.db.tx() as conn:
+            conn.execute("UPDATE family_receipts SET reply_status=? WHERE source=?", (status, source))
+
+    def draft(self, actor, source, actions, now):
+        with self.write(actor) as conn:
+            self.require_received(conn, actor, source)
+            self.status(conn, source, "pending")
+            conn.execute("""INSERT INTO family_pending VALUES(?,?,?,?,?,?)""",
+                         (source, actor.household, actor.member, actor.account,
+                          json.dumps(actions, ensure_ascii=False),
+                          (now + timedelta(minutes=15)).isoformat(timespec="seconds")))
+
+    def pending(self, actor, now):
+        with self.db.read() as conn:
+            return [dict(r) for r in conn.execute("""SELECT p.*,r.request_id
+                FROM family_pending p JOIN family_receipts r USING(source)
+                WHERE p.household=? AND p.member=? AND p.account=? AND p.expires>?
+                ORDER BY p.rowid DESC""",
+                (actor.household, actor.member, actor.account, now.isoformat(timespec="seconds")))]
+
+    def consume(self, conn, actor, draft, now):
+        n = conn.execute("""DELETE FROM family_pending WHERE source=? AND household=? AND
+            member=? AND account=? AND actions=? AND expires>?""",
+            (draft["source"], actor.household, actor.member, actor.account,
+             draft["actions"], now.isoformat(timespec="seconds"))).rowcount
+        if n != 1:
+            raise ValueError("确认单已处理、被修改或已过期，请核对后重发。")
+
+    def revise(self, actor, source, draft, actions, now):
+        with self.write(actor) as conn:
+            self.require_received(conn, actor, source)
+            self.consume(conn, actor, draft, now)
+            conn.execute("INSERT INTO family_pending VALUES(?,?,?,?,?,?)",
+                         (draft["source"], actor.household, actor.member, actor.account,
+                          json.dumps(actions, ensure_ascii=False), draft["expires"]))
+            self.status(conn, source, "followup", trace=draft["request_id"])
+
+    def report(self, actor, now, days):
+        since = (now.date() - timedelta(days=days-1)).isoformat()
+        with self.db.read() as conn:
+            rows = conn.execute("""SELECT request_id,status,modality,transcription,action_count,reply_status
+              FROM family_receipts WHERE household=? AND member=? AND received>=?
+              AND status NOT IN ('stats','followup') ORDER BY rowid""",
+              (actor.household, actor.member, since)).fetchall()
+        if not rows:
+            return "当前时段还没有可统计的使用记录。"
+        requests = {r["request_id"] for r in rows}
+        voice = [r["transcription"] for r in rows if r["modality"] == "voice"]
+        return (f"最近{days}天本人发起 {len(requests)} 次，生效动作 {sum(r['action_count'] for r in rows)} 项，"
+                f"待确认 {sum(r['status']=='pending' for r in rows)} 次，"
+                f"待核对 {sum(r['status'] in ('failed','legacy_started') for r in rows)} 次。\n"
+                f"语音 {len(voice)} 条，微信转写 {voice.count('weixin')}，"
+                f"本地补转成功 {voice.count('local')}，补转失败 {voice.count('failed')}。"
+                f"图片 {sum(r['modality']=='image' for r in rows)}，视频 {sum(r['modality']=='video' for r in rows)}。\n"
+                f"回复状态未知 {sum(r['reply_status']=='unknown' for r in rows)} 次。")
+
+    def require_received(self, conn, actor, source):
+        if not conn.execute("""SELECT 1 FROM family_receipts
+                WHERE household=? AND member=? AND source=? AND status='received'""",
+                (actor.household, actor.member, source)).fetchone():
+            raise ValueError("这条消息已被处理。")
+
+    def external_report(self, actor, now, days):
+        since = (now.date() - timedelta(days=days - 1)).isoformat()
+        lines = [f"最近 {days} 天本机外部模型调用尝试和本家庭通知记录"]
+        with self.db.read() as conn:
+            for r in conn.execute("""SELECT channel,provider,task_name,status,count(*) n FROM ai_attempts
+                    WHERE usage_day>=? AND channel IN ('cli','api')
+                    GROUP BY channel,provider,task_name,status""", (since,)):
+                lines.append(f"{r['channel']} {r['provider']} {r['task_name']} {r['status']} × {r['n']}")
+            for table, label in [("menu_push_attempts", "菜单通知"), ("menu_tts_attempts", "在线语音")]:
+                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+                if {"household_id", "status", "created_at"} <= cols:
+                    for r in conn.execute(f"""SELECT status,count(*) n FROM {table}
+                            WHERE household_id=? AND created_at>=? GROUP BY status""", (actor.household, since)):
+                        lines.append(f"{label} {r['status']} × {r['n']}")
+        return "\n".join(lines if len(lines) > 1 else lines + ["无记录。"])

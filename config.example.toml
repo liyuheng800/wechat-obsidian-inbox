@@ -91,6 +91,23 @@ dir = "01-学习/AI"
 data_dir = "~/.kb-data"
 media_keep_days = 14
 
+# V3 在新分支显式开启，原部署保持关闭。微信以扫码账号为主人，企业微信以白名单首人为主人。
+[family_assistant]
+enabled = false
+owner_member_id = "me"
+vision_ocr = true
+whisper_cli = "whisper-cli"
+whisper_model = ""  # 本地模型路径，留空时只用微信现成转写
+ffmpeg = "ffmpeg"
+video_seconds = 30
+media_timeout = 30
+telemetry_keep_days = 30
+unprocessed_keep_days = 7
+
+[family_assistant.bindings]
+# 其他成人须同时进入当前渠道的 allowed_users，不能绑定主人或孩子。仅能访问本人流水和已共享摘要。
+# "渠道账号" = "wife"
+
 [household]
 id = "home_default"
 name = "幸福小家"
@@ -135,22 +152,33 @@ age_group = "child"
 child_age_years = 3
 dietary_notes = "免辣、鱼肉必须无刺去骨、每周安排补钙补铁高蛋白食材"
 
-# ── 多因子自适应智能 AI 路由网关（优先消耗 0 成本本地小模型与包月 CLI，死保按量 API 现金余额） ──
+# 信息原文只交本地，外部规划仅接受白名单字段。启用 API 还需配置价表与两个正数预算。
+[ai.policy]
+allow_cli = false
+allow_api = false
+meal_candidates = false
+monthly_budget_cny = 0
+per_call_budget_cny = 0
+
 [ai.local_ollama]
 enabled = true
 endpoint = "http://127.0.0.1:11434/api/chat"
-model = "qwen3:4b"
+model = "qwen3-vl:4b"
 keep_alive = "5m"   # 空闲 5 分钟自动释放 Mac mini 统一内存
 
 [ai.gemini_cli]
 enabled = true
 command = "gemini"
 timeout_seconds = 180
+wrapper_sha256 = ""
+isolated_subscription = false  # 仅为隔离账号和工具权限的独立包装程序启用
 
 [ai.codex_cli]
 enabled = true
 command = "codex"
 timeout_seconds = 180
+wrapper_sha256 = ""
+isolated_subscription = false  # 仅为隔离账号和工具权限的独立包装程序启用
 
 [ai.deepseek_api]
 enabled = true
@@ -159,9 +187,17 @@ api_key = "填你的 DeepSeek 或 OpenAI 兼容 API Key（仅作高速兜底与�
 text_model = "deepseek-chat"
 vision_model = ""
 marginal_cost = 0.65
+input_cny_per_million = 0
+output_cny_per_million = 0
+price_version = ""
+context_tokens = 0
+max_tokens = 512
 
 # ── 适老化有声大字轮播网页、短视频合成与全家自动微信推送 ──
 [menu_push]
+shopping_member_ids = []  # 如 ["me"]，仅提醒已绑定 WxPusher UID 的成人负责人
+shopping_reminder_time = "08:00"
+allow_online_tts = false  # 默认仅本机合成语音
 web_enabled = true
 web_host = "127.0.0.1"
 web_port = 8765
@@ -172,6 +208,6 @@ tts_voice = "zh-CN-XiaoxiaoNeural"
 tts_rate = "-10%"
 generate_mp4_video = true
 morning_push_hour = 7
-# WxPusher 免费微信服务号主动推送（全家扫码订阅同一个 Topic 即可 100% 全自动同时收到有声菜单卡片）
+# WxPusher 主题仅发菜名摘要。个人 UID 可接收受限的有声菜单链接，受理状态不代表已收听。
 wxpusher_app_token = "填你的 WxPusher AT_xxx（未填则仅在微信回复菜单链接与本地合成视频）"
 wxpusher_topic_ids = []

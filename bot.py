@@ -101,6 +101,7 @@ class Config:
         self.household = dict(raw.get("household") or {})
         self.members = list(raw.get("members") or [])
         self.ai = dict(raw.get("ai") or {})
+        self.family_assistant = dict(raw.get("family_assistant") or {})
         self.menu_push = dict(raw.get("menu_push") or {})
         self.kitchen_enabled = bool(raw.get("kitchen_enabled", True))
         if BASE_DIR != _CODE_ROOT and "web_port" not in (raw.get("menu_push") or {}):
@@ -114,6 +115,8 @@ class Config:
             if not self.weixin_token_file.exists():
                 errors.append("还没有绑定微信。请在终端运行：.venv/bin/python bot.py --login ，用微信扫码")
         elif self.channel == "wecom":
+            if self.family_assistant.get("enabled") and not self.allowed_users:
+                errors.append("家庭助手需要以 wecom.allowed_users 第一项绑定主人")
             if not self.bot_id or "填" in self.bot_id:
                 errors.append("config.toml 里的 wecom.bot_id 还没填")
             if not self.secret or "填" in self.secret:
@@ -398,6 +401,10 @@ class Bot:
             except Exception as e:
                 self.kitchen_init_error = str(e)
                 log.error("智能厨房扩展模块初始化失败，已降级保持 v1 核心收件箱运行：%s", e)
+        self.family = None
+        if getattr(cfg, "family_assistant", {}).get("enabled") is True:
+            from domains.family_assistant import FamilyAssistant
+            self.family = FamilyAssistant(cfg, self.kitchen_hub)
         self.ws = None
         self.last_pong = time.monotonic()
 
@@ -421,7 +428,9 @@ class Bot:
             keys = r["tags"][:1] + r["prefixes"][:1]
             if keys:
                 lines.append(f"{' 或 '.join(keys)} → {r['dir']}")
-        return HELP.format(routes="\n".join(lines) if lines else "（还没有配置归档规则）")
+        extra = ("家庭助手已启用。可直接说“打车花了28元”“孩子今天口算十分钟”“帮我排下周菜单”。\n"
+                 "/待确认  /流水  /学习  /使用统计  /AI用量  /运行告警  /外发记录\n\n") if self.family else ""
+        return extra + HELP.format(routes="\n".join(lines) if lines else "（还没有配置归档规则）")
 
     # ---------- 连接 ----------
     async def run_forever(self):
@@ -521,9 +530,61 @@ class Bot:
                                       "你好！直接发文字或语音给我，就会存进知识库。发 /帮助 查看用法。"}}})
 
     # ---------- 消息处理 ----------
+    def family_legacy_input(self, user, text):
+        # 沿用明确的归档标签、编辑会话和手动厨房输入。
+        return bool(self.vault.route(text)[1] != "收件箱"
+                    or (self.browser.sessions.get(user) or {}).get("pending")
+                    or (self.kitchen_hub and self.kitchen_hub.has_pending(user))
+                    or re.match(r"^(?:食材|库存|加菜)[：:]", text))
+
+    async def family_attachment_note(self, msg, user, now, modality):
+        rel, name, content = self.vault.route(msg.text)
+        for path in msg.files:
+            saved = self.vault.save_attachment(path.read_bytes(), f"{now:%Y%m%d-%H%M%S}{path.suffix}", now)
+            content += f"\n![[{saved}]]"
+        meta = {"type": modality, "source": self.cfg.channel, "author": self.cfg.names.get(user, user)}
+        await self.vault.create_note(rel, content, now, meta, slug=msg.text or "附件")
+        return f"已存入 {name}。"
+
+    async def family_wecom(self, req_id, body):
+        from domains.family_assistant import Incoming
+        from domains.local_media import LocalMedia
+        user = body.get("from", {}).get("userid", "")
+        if body.get("chattype") != "single" or user not in self.cfg.allowed_users:
+            self.family.store.audit("chat_denied")
+            return
+        kind = body.get("msgtype", "")
+        now = datetime.now()
+
+        async def load(work):
+            item = body.get(kind) or {}
+            if kind in ("voice", "text"):
+                text = (item.get("content") or "").strip()
+                origin = ("weixin" if text else "failed") if kind == "voice" else ""
+                return Incoming(text, origin, legacy=self.family_legacy_input(user, text))
+            if kind in ("image", "video"):
+                data, _ = await fetch_media(item, kind)
+                path = work / ("input.mp4" if kind == "video" else "input" + guess_ext(data))
+                path.write_bytes(data)
+                ocr, frames = await LocalMedia(self.cfg.family_assistant, work).extract([path], work)
+                return Incoming(media=True, files=[path], ocr=ocr, frames=frames)
+            return Incoming(legacy=True)
+
+        async def original(incoming, command):
+            if command:
+                return await self.handle("text", {"text": {"content": command}}, user, now)
+            if incoming.files:
+                return await self.family_attachment_note(incoming, user, now, kind)
+            return await self.handle(kind, body, user, now)
+
+        await self.family.dispatch(user, self.cfg.allowed_users[0], self.cfg.bot_id, body.get("msgid"),
+                                   kind, now, load, original, lambda answer: self.reply(req_id, answer))
+
     async def on_message(self, msg):
         req_id = msg["headers"]["req_id"]
         body = msg.get("body", {})
+        if self.family:
+            return await self.family_wecom(req_id, body)
         msgid = body.get("msgid")
         if msgid and msgid in self.state.seen:
             return
@@ -780,7 +841,7 @@ def merge_config(cfg_path: Path, example: Path) -> int:
     mergeable_keys = {
         "alert", "backup", "monitor", "weixin",
         "storage", "household", "household.schedule_defaults",
-        "members",
+        "members", "family_assistant", "family_assistant.bindings", "ai.policy",
         "ai", "ai.local_ollama", "ai.gemini_cli", "ai.codex_cli", "ai.deepseek_api",
         "menu_push",
     }
