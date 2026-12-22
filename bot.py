@@ -427,15 +427,37 @@ class Bot:
                      "stream": {"id": uuid.uuid4().hex, "finish": True, "content": content}},
         })
 
-    def help_text(self):
+    def help_text(self, *, notes=False):
+        if self.family and not notes:
+            label = str(self.cfg.family_assistant.get("help_label") or "").strip()
+            tag = f" · {label}" if label else ""
+            kitchen = ("厨房  “库存”“帮我排下周菜单”\n/厨房  /采购单 下周\n"
+                       if self.kitchen_hub else "")
+            return (f"【家庭助手 V3{tag}】\n"
+                    "文字或语音都可以。\n"
+                    "记账  “打车花了28元”“今天花了多少钱”\n"
+                    "学习  “孩子明天口算十分钟”\n"
+                    f"{kitchen}"
+                    "收到待确认单，请核对后说“确认”或“取消”。\n"
+                    "/待确认  /流水  /学习\n\n"
+                    "普通随手记进收件箱，带归档标签的笔记进对应目录。\n"
+                    "/帮助 笔记  /帮助 浏览\n"
+                    "/使用统计  /AI用量  /运行告警  /外发记录")
         lines = []
         for r in self.cfg.routes:
             keys = r["tags"][:1] + r["prefixes"][:1]
             if keys:
                 lines.append(f"{' 或 '.join(keys)} → {r['dir']}")
-        extra = ("家庭助手已启用。可直接说“打车花了28元”“孩子今天口算十分钟”“帮我排下周菜单”。\n"
-                 "/待确认  /流水  /学习  /使用统计  /AI用量  /运行告警  /外发记录\n\n") if self.family else ""
-        return extra + HELP.format(routes="\n".join(lines) if lines else "（还没有配置归档规则）")
+        routes = "\n".join(lines) if lines else "（还没有配置归档规则）"
+        if self.family:
+            return ("📒 知识库笔记\n"
+                    "记账、学习和厨房请求由家庭助手处理。普通随手记会单独存成笔记。\n"
+                    "按标签或开头的前缀归档\n" + routes + "\n"
+                    "引用之前的消息可把原文一起保存。\n"
+                    "/今天  /最近  /目录  /搜 关键词\n"
+                    "/撤销 删除刚保存且尚未修改的笔记\n"
+                    "/帮助 浏览 查看修改方法")
+        return HELP.format(routes=routes)
 
     # ---------- 连接 ----------
     async def run_forever(self):
@@ -529,10 +551,11 @@ class Bot:
         if etype == "disconnected_event":
             raise KickedError()
         if etype == "enter_chat":
+            welcome = ("你好！发 /帮助 查看家庭助手和笔记用法。" if self.family else
+                       "你好！直接发文字或语音给我，就会存进知识库。发 /帮助 查看用法。")
             await self.send({"cmd": "aibot_respond_welcome_msg",
                              "headers": {"req_id": msg["headers"]["req_id"]},
-                             "body": {"msgtype": "text", "text": {"content":
-                                      "你好！直接发文字或语音给我，就会存进知识库。发 /帮助 查看用法。"}}})
+                             "body": {"msgtype": "text", "text": {"content": welcome}}})
 
     # ---------- 消息处理 ----------
     def family_legacy_input(self, user, text):
@@ -715,6 +738,8 @@ class Bot:
             return None  # 单个 "/" 或 "/   " 安全交还普通笔记归档，绝不抛 IndexError
         if c in ("帮助", "help", "h", "?"):
             return self.help_text()
+        if self.family and c in ("帮助 笔记", "帮助 知识库", "help notes"):
+            return self.help_text(notes=True)
         if c in ("今天", "today"):
             return self.vault.today_summary(now)
         if c in ("撤销", "undo"):

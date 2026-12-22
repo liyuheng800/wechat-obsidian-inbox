@@ -64,10 +64,11 @@ KITCHEN_HELP = """🍲 家庭智能厨房与适老化有声菜单指南
 【3. 一周菜单、换菜、备货与老人有声推送】
 /生成菜单 [本周/下周 特殊嘱咐]　生成草稿 + 精确差额采购单
 /换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜
-/采购单 [页码]　查看按超市分区聚合的差额备货单
+/菜单 [本周/下周]　查看整周菜单
+/采购单 [本周/下周] [页码]　按超市分区查看差额备货单
 /待买 [本周/下周]　查看已定稿菜单还有哪些缺口
 /已购 鸡蛋两个，土豆500克　按实际到货数量入库并重算缺口
-/定稿　正式发布：归档 Obsidian + 生成老人大字有声轮播页与短视频 + 全家自动推送
+/定稿 [本周/下周]　发布并归档菜单，媒体生成和通知取决于家庭设置
 /推送状态 [下周]　查看逐个订阅的通道受理状态
 /补发菜单 [下周]　只补发该版本中明确失败的订阅
 /今日菜单（或 /吃什么）查看今日实际三餐与语音播报链接
@@ -504,7 +505,8 @@ class KitchenHubController:
             bundle = self.kitchen.get_plan_bundle(week_hint=week_hint)
             if not bundle:
                 return "还没有菜单草稿，请先发 `/生成菜单`。"
-            return self.kitchen.format_shopping_list(bundle["shopping"], page=page_num)
+            return self.kitchen.format_shopping_list(bundle["shopping"], page=page_num,
+                                                     week_start=bundle["week_start"])
 
         if cmd in ("换菜", "替换菜"):
             deny = self._require_role(userid, bot_owner_uid, min_role="member")

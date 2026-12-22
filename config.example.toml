@@ -93,6 +93,8 @@ media_keep_days = 14
 
 # V3 在新分支显式开启，原部署保持关闭。微信以扫码账号为主人，企业微信以白名单首人为主人。
 [family_assistant]
+# 可选的帮助页标记，例如“复测 02”。仅用于识别接收消息的版本，不切换服务或数据库。
+help_label = ""
 enabled = false
 owner_member_id = "me"
 vision_ocr = true
@@ -157,6 +159,8 @@ dietary_notes = "免辣、鱼肉必须无刺去骨、每周安排补钙补铁高
 allow_cli = false
 allow_api = false
 meal_candidates = false
+# 整周菜单直接使用本地家常模板，避免长推理占用语音处理的模型。默认仍优先使用模型。
+template_weekly_menu = false
 monthly_budget_cny = 0
 per_call_budget_cny = 0
 

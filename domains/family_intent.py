@@ -10,7 +10,7 @@ from domains.identity import infer_meal_spec
 from domains.family_identity import digest
 from domains.kitchen import normalize_ingredient_name, try_fast_parse_inventory_text
 from domains.ledger import LEDGER_KINDS
-from domains.study_language import ocr_receipt
+from domains.study_language import is_move_clause, ocr_receipt
 
 _SCHEMA = {
     "type": "object", "required": ["document", "actions", "confidence"],
@@ -37,11 +37,26 @@ pantry 时 items 只列可见且能数清的食材 name、数字 quantity、实�
 confidence 是 0 到 1 的数字。"""
 _FOOD = MEAL_INGREDIENTS | {"鸡翅", "鱼", "鸡", "排骨", "苹果", "猪里脊", "小葱", "小米", "米", "虾仁"}
 _NEGATIVE = re.compile("不要|还没|没买|没花|不是|计划买|准备买|要是|如果|打算|想买|有没有|会不会|[?？]|吗$")
+_STOCK_QUANTITY = re.compile(r"[半一二两三四五六七八九十0-9]\s*(?:个|只|枚|颗|盒|袋|包|块|条|把|斤|克|升|瓶|罐|捆)")
 _PURCHASE = re.compile(r"(?:今天|刚才|刚刚|我|又|刚|去超市|在超市|新)*(买了|买回了|补了|买回|新买|买|冰箱(?:里)?还有|家里还有|盘点|冰箱(?:里)?有)[：: ]*(.*)")
 _DINE = re.compile(r"^(我)?(今晚|明晚|明天|今天|后天|今早|明早|明天晚上|今天晚上)?(我)?(早餐|早饭|午餐|午饭|中午|晚饭|晚餐|晚上)?(?:就)?(?:不吃(?:了|饭)?|不回家吃(?:饭)?|不在家吃(?:饭)?|在外面吃)$")
 _PRICE = re.compile(r"(?:实付(?:金额)?|支付金额|实际支付|已支付|付款金额|支付成功)\s*[:：]?\s*[¥￥]?\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)(?![0-9.])")
 _HOMEWORK = re.compile("作业|练习册|口算|老师|家长|课文|背诵|抄写|朗读|听写")
 _SPLIT = re.compile("[，,；;。！!\n]+")
+_FUTURE = re.compile("明天|明晚|后天")
+
+
+def _purchase_before_schedule(parts):
+    """仅剥离已购叙述之后完整的排班、调课短句。未来日期留在消费分句里时照常拒绝。"""
+    if not parts or not (purchase := _PURCHASE.fullmatch(parts[0])) or purchase[1] not in ("买了", "买回了", "补了"):
+        return ""
+    end = len(parts)
+    while end > 1 and (_DINE.fullmatch(parts[end - 1]) or is_move_clause(parts[end - 1])):
+        end -= 1
+    if end == len(parts):
+        return ""
+    paid = "，".join(parts[:end])
+    return paid if re.search("花了|付了|实付", paid) else ""
 
 
 def _photo_items(hints):
@@ -89,7 +104,7 @@ class FamilyIntent:
             version = conn.execute("SELECT inventory_ver FROM households WHERE id=?",
                                    (self.hub.identity.household_id,)).fetchone()[0]
         return dict(kind="inventory", items=items, snapshot=snapshot, version=version, signature=signature,
-                    needs_confirmation=True, summary=("盘点覆盖可见项 " if snapshot else "新增库存 ") +
+                    needs_confirmation=True, summary=("盘点库存（只更新以下食材） " if snapshot else "新增库存 ") +
                     "、".join(f"{i['name']}{i['quantity']:g}{i['unit']}" for i in items))
 
     def _attendance(self, member, match, now):
@@ -130,12 +145,18 @@ class FamilyIntent:
             if snapshot is None or _NEGATIVE.search(part):
                 continue
             part = re.split(r"(?:共计|一共|总共|花了?|用了|付了?|[0-9.]+元)", part)[0].strip()
-            part = re.sub(r"(?:以及|还有|和|跟|加上)(?=[半一二两三四五六七八九十0-9])", "、", part)
-            parsed = try_fast_parse_inventory_text(part) if re.search("[半一二两三四五六七八九十0-9]", part) else None
-            if parsed and all(x["name"] in _FOOD and x["quantity"] > 0 for x in parsed):
+            part = re.sub(r"(?:以及|还有|和|跟|加上)\s*(?=[半一二两三四五六七八九十0-9])", "、", part)
+            numbered = all(re.search("[半一二两三四五六七八九十0-9]", piece) for piece in part.split("、"))
+            parsed = try_fast_parse_inventory_text(part) if numbered else None
+            if parsed and all((x["name"] in _FOOD or normalize_ingredient_name(x["name"]) in _FOOD)
+                              and x["quantity"] > 0 for x in parsed):
                 groups[snapshot].extend(parsed)
                 used.add(i)
             else:
+                if snapshot and (_STOCK_QUANTITY.search(part) or (purchase and purchase[1] != "家里还有")
+                                 or normalize_ingredient_name(part) in _FOOD):
+                    return [dict(kind="inventory_clarify",
+                                 summary="盘点中有食材或数量没听清，请重新说完整清单，例如“冰箱有六个鸡蛋和两盒豆腐”。")], used
                 snapshot = None
         if not re.search("送人|不入库|没买|打算买|准备买|想买|要买|如果|[?？]", "".join(parts)):
             names = [{normalize_ingredient_name(i["name"]) for i in items} for items in groups.values()]
@@ -191,6 +212,9 @@ class FamilyIntent:
                 text = re.sub(r"(?<=不吃)(?=孩子|宝宝|小孩)", "，", text)
             parts = [p.strip() for p in _SPLIT.split(text) if p.strip()]
             actions = self.ledger.parse(text, now)
+            if actor.owner and not actions and _FUTURE.search(text):
+                if paid := _purchase_before_schedule(parts):
+                    actions = self.ledger.parse(paid, now)
             used = set()
             if actor.owner and not text.startswith(("/", "／")):
                 purchase = self.hub.shopping.parse_purchase(text, now.date()) if hasattr(self.hub, "shopping") else None
@@ -212,14 +236,17 @@ class FamilyIntent:
                 if (not evidence or evidence not in text or _NEGATIVE.search(text)
                         or re.search(r"[/#]|撤销|取消|例子|例如|比如|别记|不要记|转发", text)):
                     continue
+                # 模型截取的证据可能漏掉原话中的未来日期，不得据此重新生成消费。
+                if domain == "expense" and _FUTURE.search(text):
+                    continue
                 if domain in ("event", "expense") and not any(a["kind"] in LEDGER_KINDS for a in actions):
                     suggestion = self.ledger.parse(("/日记 " if domain == "event" else "/记账 ") + evidence, now)
                 elif domain == "study" and actor.owner and not any(a["kind"].startswith("study") for a in actions):
                     suggestion = self.study.parse("/作业 " + evidence, now)
                 elif domain == "inventory" and actor.owner and self.hub and not any(a["kind"] in ("inventory", "shopping", "shopping_clarify", "inventory_clarify") for a in actions):
-                    if not re.search("买|带了|带回|购入|补货|盘点|剩|还有|现有|冰箱里有", text):
+                    if not re.search("买|带了|带回|购入|补货|盘点|剩|还有|现有|冰箱里?有", text):
                         continue
-                    mode = "盘点" if re.search("盘点|剩|还有|现有|冰箱里有", text) else "买了"
+                    mode = "盘点" if re.search("盘点|剩|还有|现有|冰箱里?有", text) else "买了"
                     suggestion, _ = self.kitchen_actions(actor, [mode + evidence], now)
                 else:
                     continue

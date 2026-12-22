@@ -168,6 +168,38 @@ async def check_templates(k, monday):
     assert k.get_plan_bundle()["items"] == updated["items"], "无解时不可覆盖原菜单"
 
 
+async def check_trial_week(db, root, monday):
+    # 手机复测的两人排班。工作日午餐只有孩子，其余餐次两人。
+    identity = IdentityService(db, {"id": "trial"}, [
+        dict(id="me", name="甲", role="admin", age_group="adult"),
+        dict(id="kid", name="乙", role="profile_only", age_group="child"),
+    ])
+    ai = AdaptiveAIRouter(db, providers=[])
+    ai.policy.update(template_weekly_menu=True)
+    k = KitchenService(db, identity, ai, root / "trial")
+    k.upsert_inventory_items([item("鸡蛋", 6, "个"), item("豆腐", 2, "盒")], snapshot=True)
+    preview = await k.generate_weekly_menu(ref_monday=monday)
+    plan = k.get_plan_bundle()
+    assert k.validate_bundle(plan) is None and len(plan["items"]) == 21
+    previous = set()
+    for meal in plan["items"]:
+        names = [i["name"] for dish in meal["dishes"] for i in dish["ingredients"]]
+        assert len(set(names)) == len(names), (meal["meal_date"], names)
+        assert not previous.intersection(names), (meal["meal_date"], previous, names)
+        previous = set(names)
+    rows = plan["shopping"]
+    assert len(rows) == 22 and "待买 21 项，另有 1 项待核重" in preview, preview
+    tofu = next(r for r in rows if r["std_name"] == "豆腐")
+    assert "2盒未换算" in tofu["stock_check"] and tofu["display_buy_qty"] == tofu["to_buy_qty"] == 0
+    assert not tofu["buy_timing"]
+    pages = [k.format_shopping_list(rows, n, week_start=plan["week_start"]) for n in (1, 2)]
+    assert [p.count("\n· ") for p in pages] == [11, 11], pages
+    assert "/采购单 下周 2" in pages[0] and "下一页" not in pages[1]
+    assert "待核重" in pages[0] and "已抵6个" in pages[0]
+    assert all(sum(p.count("\n· " + r["std_name"] + " ") for p in pages) == 1 for r in rows)
+    assert balances(k) == {("鸡蛋", "克"): 330, ("豆腐", "盒"): 2}
+
+
 async def main():
     with TemporaryDirectory(prefix="kitchen_recipes_") as raw:
         root = Path(raw)
@@ -178,6 +210,7 @@ async def main():
         monday = k.target_monday(week_hint="下周")
         check_inventory(k)
         check_reservations(k, monday)
+        await check_trial_week(db, root, monday)
         second = KitchenService(db, IdentityService(db, {"id": "second"}), router, root / "other")
         assert not second.list_inventory()
         assert k.validate_bundle({"household_id": "second"})

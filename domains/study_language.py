@@ -170,6 +170,13 @@ def ai_item(text: str) -> dict:
     return _item(text.strip(), source="ai", optional=True)
 
 
+def is_move_clause(text: str) -> bool:
+    """只匹配完整的单项调时短句，不能夹带金额、否定、引用或其他要求。"""
+    return bool(re.fullmatch(
+        rf"(?:孩子|宝宝|小孩|明天|明晚|后天|今天|今晚)*(?:{_SUBJECT.pattern})"
+        rf"(?:{_MOVE.pattern}|到){_TIME.pattern}(?:开始)?", text))
+
+
 def matches_study(text: str, source: str, child_named: bool) -> bool:
     if _COMMAND.search(text) or re.search(r"只做第\s*[0-9一二两三四五六七八九十]+\s*页", text):
         return True
@@ -240,6 +247,19 @@ def extract(text: str, today: date, source: str, notice_date: Optional[date],
         if re.search(r"(?:按目标|根据目标|AI|自动|帮我|生成|安排|制定).*?(?:学习计划|学习安排|学习任务|今天的学习|明天的学习)$", text, re.I):
             return dict(base, kind="study_plan", needs_confirmation=True, items=[], skip=[], window={},
                         generate=True, summary="根据已启用的目标安排学习")
+        # 微信可能把“挪到”转成“到”。限定整句仅有一个任务和一个时刻，保留确认环节。
+        short = _clean(_WEEK.sub("", _ISO.sub("", clean))).rstrip("。!！")
+        if (not deadline and not _MOVE.search(short) and _SUBJECT.search(short)
+                and "到" in short and len(list(_TIME.finditer(short))) == 1):
+            name, sep, time = short.partition("到")
+            if sep and (stamp := _TIME.fullmatch(time.removesuffix("开始"))):
+                if not _SUBJECT.fullmatch(name):
+                    raise ValueError("请说明开始还是结束时间，例如“口算挪到晚上八点”。")
+                start = _minute(stamp)
+                return dict(base, kind="study_move", target=name, start=start, needs_confirmation=True,
+                            summary=f"{name}改到 {clock(start)} 开始")
+            if _TIME.match(time):
+                raise ValueError("请明确任务和开始时间，例如“口算挪到晚上八点”。")
         if _MOVE.search(clean):
             moves = [part for part in _SPLIT.split(clean) if _MOVE.search(part) and _SUBJECT.search(part)]
             if len(moves) != 1:

@@ -159,7 +159,9 @@ class StudyService:
                 if not action:
                     return []
                 day = action["day"]
-                version, _ = self._snapshot(conn, child_id, day)
+                version, state = self._snapshot(conn, child_id, day)
+                if action["kind"] == "study_move" and action["needs_confirmation"]:
+                    schedule.find(state["tasks"], action["target"])
                 goal_ver, goal = self._goal(conn, child_id)
                 if (source == "ai" or action.get("generate")) and not self._applies(goal, day):
                     raise ValueError("这一天没有已启用的目标。可以说“孩子每天读绘本十分钟”。")

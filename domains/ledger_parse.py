@@ -224,15 +224,21 @@ def _amend(text: str, today: date) -> Optional[dict]:
     return a
 
 
-def correct_pending(actions: list[dict], text: str) -> Optional[list[dict]]:
+def correct_pending(actions: list[dict], text: str, *, strict: bool = False) -> Optional[list[dict]]:
     """仅替换未提交候选的一个金额，多项同名时不作猜测。"""
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
     if re.search(r"别改|不要改|不改|没花|没买|撤销|取消", text):
         return None
     first = _SPLIT.split(text)[0]
-    m = re.fullmatch(r"(?:(.*?)(?:改成|改为|实际是|应该是|是))?(.+)", first)
+    m = re.fullmatch(r"(?:(.*?)(?:改成|改为|实际是|应该是|刚才是|是))?(.+)", first)
     if not m:
         return None
+    if strict:
+        # 整句可能直接触发确认。金额前只接受明确的笔序或类别，不能吞掉否定和转述。
+        prefix = m[1] or ""
+        if first != text or (prefix and not re.fullmatch(r"第[一二三四五六七八九1-9]笔", prefix)
+                             and not any(re.fullmatch(expr, prefix) for expr in CATEGORIES.values())):
+            return None
     try:
         cents = parse_cents(m[2])
     except ValueError:

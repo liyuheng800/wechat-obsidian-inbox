@@ -116,6 +116,30 @@ class ShoppingTest(unittest.TestCase):
             self.assertEqual(1, conn.execute("SELECT count(*) FROM shopping_receipts").fetchone()[0])
             self.assertEqual(1, conn.execute("SELECT count(*) FROM kitchen_stock_events").fetchone()[0])
 
+    def test_unweighed_stock_is_not_a_buy_suggestion(self):
+        # 复测中的豆腐需求以克计，实物以盒计。保留已知克重抵扣，不猜测每盒重量。
+        dish = [dict(name="豆腐", steps=["煮熟"], ingredients=[dict(name="豆腐", quantity=100, unit="克")])]
+        with self.db.tx() as conn:
+            conn.execute("UPDATE meal_plan_items SET dishes_json=? WHERE plan_id=?", (json.dumps(dish), self.pid))
+        self.k.upsert_inventory_items([dict(name="豆腐", quantity=2, unit="盒"),
+                                       dict(name="豆腐", quantity=50, unit="克")])
+        plan = self.k.get_plan_bundle(self.pid)
+        row, = plan["shopping"]
+        self.assertIn("已抵50克", row["stock_check"])
+        self.assertEqual(0, row["display_buy_qty"])
+        self.assertTrue(self.hub.push_shopping_reminder())
+        text = self.hub.projector.project_weekly_menu(plan).read_text("utf-8")
+        for output in (self.shop.waiting(self.today), str(self.calls), text):
+            self.assertIn("待核重", output)
+            self.assertIn("2盒未换算", output)
+            self.assertNotIn("建议买", output)
+            self.assertNotIn("周三补", output)
+            self.assertNotIn("无需额外采购", output)
+        self.k.deduct_inventory("豆腐2盒")
+        self.assertIn("豆腐 建议买", self.shop.waiting(self.today))
+        self.assertNotIn("待核重", self.shop.waiting(self.today))
+        self.assertNotIn("未计入重量", self.k.get_plan_bundle(self.pid)["low_stock_reason"])
+
     def test_targeted_reminders(self):
         self.refused.add("UID_B")
         self.assertFalse(self.hub.push_shopping_reminder())

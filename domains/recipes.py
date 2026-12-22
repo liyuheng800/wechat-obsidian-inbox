@@ -5,6 +5,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
+from itertools import combinations, product
 from typing import Any, Dict, Sequence, Tuple
 
 from domains.identity import MemberProfile, ResolvedMealSlot
@@ -123,6 +124,8 @@ def build_template_menu(slots: Sequence[ResolvedMealSlot], stock: Dict[str, floa
     """按餐次递减模拟可用克重，仅生成待确认草稿。未识别的要求不得悄悄略过。"""
     remaining = dict(stock)
     counts: Counter = Counter()
+    recent = []
+    last_by_type = {}
     meals = []
     wanted = re.sub(r"^(?:请)?(?:帮我)?(?:换成|改成|换为|想吃|换个|换一道|换)", "", swap.strip())
     wanted = {"西红柿炒蛋": "番茄炒蛋", "西红柿炒鸡蛋": "番茄炒蛋", "番茄炒鸡蛋": "番茄炒蛋"}.get(wanted, wanted)
@@ -135,38 +138,60 @@ def build_template_menu(slots: Sequence[ResolvedMealSlot], stock: Dict[str, floa
             continue
         portions = sum(0.6 if d.age_group == "child" else 1.0 for d in slot.diners)
         kinds = _meal_kinds(slot)
-        dishes = []
-        matched = not wanted
-        options = []
+        # 先排除禁用项和换菜时不再保留的菜，再比较整餐组合。避免先选的菜
+        # 占用了后续唯一可选的食材，例如土豆焖鸡配蒸土豆。
+        options = {kind: [] for kind in kinds}
+        scaled = {}
+        requested = set()
+        scores = {}
         for recipe in RECIPES:
+            if recipe.kind not in options:
+                continue
             contents = " ".join((recipe.name, *recipe.grams, *recipe.steps))
-            if not any(forbidden_term(d, contents) for d in slot.diners):
-                options.append(recipe)
-        for kind in kinds:
-            candidates = []
-            for recipe in options:
-                if recipe.kind != kind or any(d["name"] == recipe.name for d in dishes):
-                    continue
-                portions_per_dish = portions / kinds.count(kind)
-                dish = recipe.scaled(portions_per_dish)
-                hit = wanted and (recipe.name == wanted or wanted in recipe.grams)
-                if swap and not hit and recipe.name in previous and kind != "饭":
-                    continue
-                available = [min(1.0, remaining.get(i["name"], 0.0) / i["quantity"]) for i in dish["ingredients"]]
-                score = (bool(hit) and not matched, recipe.name in suggestions and counts[recipe.name] == 0,
-                         sum(available) / len(available) - 0.35 * counts[recipe.name], -counts[recipe.name])
-                candidates.append((score, dish))
-            if not candidates:
+            if any(forbidden_term(d, contents) for d in slot.diners):
+                continue
+            if wanted and (recipe.name == wanted or wanted in recipe.grams):
+                requested.add(recipe.name)
+            elif swap and recipe.name in previous and recipe.kind != "饭":
+                continue
+            options[recipe.kind].append(recipe)
+            dish = scaled[recipe.name] = recipe.scaled(portions / kinds.count(recipe.kind))
+            available = [min(1.0, remaining.get(i["name"], 0.0) / i["quantity"]) for i in dish["ingredients"]]
+            scores[recipe.name] = sum(available) / len(available) - 0.35 * counts[recipe.name]
+
+        choices = []
+        for kind, recipes in options.items():
+            if len(recipes) < kinds.count(kind):
                 raise RecipeGap(f"{slot.weekday_cn}{slot.meal_cn} 缺少符合禁用项和用餐规格的{kind}类菜谱")
-            score, dish = max(candidates, key=lambda p: p[0])
-            matched = matched or score[0]
-            dishes.append(dish)
+            choices.append(combinations(recipes, kinds.count(kind)))
+        if wanted and not requested:
+            raise RecipeGap(f"{slot.weekday_cn}{slot.meal_cn} 没有符合换菜要求及禁用项的本地菜谱")
+
+        last_dishes = last_by_type.get(slot.meal_type, set())
+
+        def rank(menu):
+            ingredients = [name for r in menu for name in r.grams]
+            unique = set(ingredients)
+            # 仅在符合硬约束的组合中择优。菜单受限时允许最少量的重复。
+            return (len(unique) - len(ingredients),
+                    -len(unique & recent[0]) if recent else 0,
+                    -sum(r.name in last_dishes for r in menu),
+                    -len(unique & recent[1]) if len(recent) > 1 else 0,
+                    sum(r.name in suggestions and not counts[r.name] for r in menu),
+                    -sum(counts[r.name] for r in menu if r.kind == "早"),
+                    sum(scores[r.name] for r in menu),
+                    -sum(counts[r.name] for r in menu))
+
+        menus = (tuple(r for group in parts for r in group) for parts in product(*choices))
+        selected = max((m for m in menus if not wanted or any(r.name in requested for r in m)), key=rank)
+        last_by_type[slot.meal_type] = {r.name for r in selected}
+        recent = [{name for r in selected for name in r.grams}, *recent[:1]]
+        dishes = [scaled[r.name] for r in selected]
+        for dish in dishes:
             counts[dish["name"]] += 1
             for ingredient in dish["ingredients"]:
                 name = ingredient["name"]
                 remaining[name] = max(0.0, remaining.get(name, 0.0) - ingredient["quantity"])
-        if not matched:
-            raise RecipeGap(f"{slot.weekday_cn}{slot.meal_cn} 没有符合换菜要求及禁用项的本地菜谱")
         meals.append({"meal_date": slot.meal_date, "meal_type": slot.meal_type,
                       "elder_kid_tip": "少油少盐，切小块，煮软后分盛。", "dishes": dishes})
     return {"meals": meals, "nutrition_note": "本地家常模板估算，定稿前请核对配料、禁用项及人数。", "confidence": 1.0}

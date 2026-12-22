@@ -157,11 +157,15 @@ class VaultProjector:
 
         auto_lines.extend(["## 🛒 一、差额备货采购清单（已扣除现有库存）", ""])
         shopping: Sequence[Dict[str, Any]] = bundle.get("shopping") or []
-        main_buys = [s for s in shopping if not s["is_staple_check"]]
+        checks = [s["stock_check"] for s in shopping if s.get("stock_check")]
+        main_buys = [s for s in shopping if not s["is_staple_check"] and not s.get("stock_check")]
         staples = [s for s in shopping if s["is_staple_check"]]
-        if not main_buys:
+        if checks:
+            auto_lines.append("### 待核重，核对后再决定是否购买")
+            auto_lines.extend(f"- {note}" for note in checks)
+        if not main_buys and not checks:
             auto_lines.append("- [x] 当前冰箱主食材充足，无需额外采购！")
-        else:
+        if main_buys:
             cur_aisle = None
             for s in main_buys:
                 if s["aisle_category"] != cur_aisle:

@@ -28,7 +28,17 @@ _MONITOR = re.compile(r"^/?(使用统计|AI用量|运行告警|外发记录|AI�
 _MENU = {"今天吃什么": "/今日菜单", "今天吃啥": "/今日菜单", "今天的菜单": "/今日菜单",
          "家里还缺什么": "/采购单", "需要买什么": "/采购单", "还要买什么": "/采购单",
          "还有什么没买": "/待买", "待买清单": "/待买", "菜单推送状态": "/推送状态",
-         "家里还有什么菜": "/库存", "冰箱还有什么": "/库存", "这周吃什么": "/菜单"}
+         "家里还有什么菜": "/库存", "冰箱还有什么": "/库存", "冰箱里有什么": "/库存",
+         "冰箱有什么": "/库存", "冰箱里还有什么": "/库存", "看看库存": "/库存",
+         "库存": "/库存", "看库存": "/库存", "查库存": "/库存", "查看库存": "/库存",
+         "库存还有什么": "/库存", "这周吃什么": "/菜单 本周"}
+_WEEK_VIEW = re.compile(r"(?:查一下|查看|看一下|看看)?(?:(下周|本周|这周)的?)?(菜单|采购单|备货单)(?:第?([1-9]\d?|[一二三四五六七八九])页)?")
+_FOLLOWUP_CUE = re.compile(r"其[他它余]照办|不入库|(?:鸡?蛋|单)送人|^(?:改成|改为|刚才是|实际是|应该是|[零一二三四五六七八九十百两\d.]+[块元])")
+# 先拆出完整修订指令，再交给流水解析器核对金额。禁止忽略尾部的否定或未识别操作。
+_REVISION = re.compile(
+    r"(?P<amount>[^，,。；;、!?！？]+?)"
+    r"(?:[，,。；;、]?(?P<omit>(?:鸡?蛋|单)送人了?|(?:鸡?蛋)?不入库))?"
+    r"(?:[，,。；;、]?(?P<apply>其[他它余]照办))?")
 
 
 @dataclass
@@ -130,6 +140,23 @@ class FamilyAssistant:
             result = await legacy(msg, command)
             with self.store.write(actor) as conn:
                 self.store.status(conn, source, "legacy_done")
+            query_stock = len(first) == 1 and first[0] in {"库存", "冰箱", "inventory"}
+            if isinstance(result, str) and first and (query_stock or first[0] in {
+                    "生成菜单", "菜单", "采购单", "备货单", "备货", "买菜", "待买"}):
+                drafts = [json.loads(row["actions"]) for row in self.store.pending(actor, now)]
+                changes = [a for actions in drafts for a in actions if a["kind"] in ("inventory", "shopping")]
+                if changes and query_stock:
+                    details = []
+                    for change in changes:
+                        mode = "盘点" if change.get("snapshot") else "新增"
+                        items = "、".join(f"{i['name']}{i['quantity']:g}{i['unit']}" for i in change["items"])
+                        details.append(f"{mode} {items}")
+                    # 混合操作和多张确认单都要先看全单，避免只看到库存就确认其他操作。
+                    single = len(drafts) == 1 and len(drafts[0]) == 1
+                    hint = "核对后说“确认”或“取消”。" if single else "请说“查看待确认”核对完整内容。"
+                    result += "\n库存变更未确认\n" + "\n".join(details) + "\n" + hint
+                elif changes:
+                    result = "还有库存变更未确认，本次只使用已确认的库存。可说“查看待确认”。\n" + result
             return result
 
         if msg.media and msg.legacy and msg.text and actor.owner and any(
@@ -142,7 +169,8 @@ class FamilyAssistant:
         if not msg.media:
             if msg.uncertain and (simple in _APPROVE | _CANCEL | _PART or re.search("定稿|确认|取消|照办", simple)):
                 return finish("这段语音未听清，请再确认一次。", "clarify")
-            if answer := await self._followup(actor, source, simple, now):
+            if answer := await self._followup(actor, source, simple, now, voice=bool(msg.origin),
+                                              question=text.endswith(("?", "？"))):
                 return answer
             stats_phrase = {"最近七天我用了几次": "使用统计7天", "我今天用了几次": "使用统计",
                             "今天用了多少token": "AI用量", "最近七天用了多少token": "AI用量7天",
@@ -172,6 +200,11 @@ class FamilyAssistant:
             if not text:
                 return finish("未收到有效内容。")
             cmd = _MENU.get(simple)
+            if view := _WEEK_VIEW.fullmatch(simple):
+                page = view[3]
+                if page and not page.isdigit():
+                    page = str("一二三四五六七八九".index(page) + 1)
+                cmd = " ".join(t for t in ("/" + view[2], view[1], page) if t)
             if plan := re.fullmatch(r"(?:请|帮我|麻烦|给我|请帮我)?(?:安排|生成|排|做|规划|制定)(?:一份|个|一下)?(下周|这周|本周|一周|下星期)?(?:的)?(?:菜单|食谱|三餐)", simple):
                 cmd = "/生成菜单 " + ("下周" if (plan[1] or "").startswith("下") else "本周")
             if actor.owner and self.hub and re.fullmatch(
@@ -234,7 +267,7 @@ class FamilyAssistant:
             lines.append(kitchen.format_today_menu(now.date()))
             bundle = kitchen.get_published_bundle_for_date(now.date())
             if bundle and bundle.get("shopping"):
-                lines.append(kitchen.format_shopping_list(bundle["shopping"])[:700])
+                lines.append(kitchen.format_shopping_list(bundle["shopping"], week_start=bundle["week_start"]))
         for child in self.profiles.list_members():
             if child.age_group == "child":
                 for a in self.study.parse("/学习", now, child_id=child.id):
@@ -249,9 +282,12 @@ class FamilyAssistant:
             return "待补充 " + trace[:6] + " " + actions[0]["summary"]
         if actions[0]["kind"] == "publish_menu":
             return f"待确认 {trace[:6]}（15 分钟内有效）\n" + actions[0]["summary"] + "请说“确认定稿”或“取消”。"
+        hint = "可直接说“确认”或“取消”。"
+        if any(a["kind"] in MONEY_TYPES and a["kind"] != "ledger_refund" for a in actions):
+            hint = "可直接说“确认”“取消”或更正金额。"
         return ("待确认 " + trace[:6] + "（15 分钟内有效）\n" +
                 "\n".join(f"{n}. {a['summary']}" for n, a in enumerate(actions, 1)) +
-                "\n可直接说“确认”“取消”或更正金额。")
+                "\n" + hint)
 
     def _menu_version(self, bundle):
         return digest(json.dumps(bundle, ensure_ascii=False, sort_keys=True),
@@ -276,18 +312,21 @@ class FamilyAssistant:
                 self.store.status(conn, draft["source"], "legacy_done")
             return result
 
-    async def _followup(self, actor, source, text, now):
+    async def _followup(self, actor, source, text, now, *, voice=False, question=False):
         code = re.fullmatch(r"(.+?)\s*#?([0-9a-fA-F]{6})", text)
         cmd = (code[1] if code else text).lstrip("/").strip()
         ordinal = re.fullmatch(r"(确认定稿|确认|取消|只记账|只入库)第([一二三四五1-5])(?:个|项|条|张|份)", cmd)
         if ordinal:
             cmd = ordinal[1]
         notice = re.fullmatch(r"(?:老师|通知是|是)?(今天|昨天|前天)(?:发的|发来?的?通知|刚发的)?", cmd)
-        if not notice and cmd not in _APPROVE | _CANCEL | _PART | {"待确认", "查看待确认", "确认定稿"} and not re.search(
-                r"(?:改成|改为|刚才是|实际是|应该是|送人了|其他照办)|^[零一二三四五六七八九十百两\d.]+[块元]", cmd):
+        compact = re.sub(r"\s+", "", cmd)
+        correction = _FOLLOWUP_CUE.search(compact)
+        if not notice and cmd not in _APPROVE | _CANCEL | _PART | {"待确认", "查看待确认", "确认定稿"} and not (
+                correction or re.search(r"改成|改为|刚才是|实际是|应该是", cmd)):
             return None
         rows = self.store.pending(actor, now)
-        if not rows and cmd not in _APPROVE | _PART | {"待确认", "查看待确认", "确认定稿"} and not ordinal:
+        if not rows and cmd not in _APPROVE | _PART | {"待确认", "查看待确认", "确认定稿"} and not ordinal and not re.search(
+                r"其[他它余]照办", compact):
             return None
         order = tuple(r["source"] for r in rows[:5])
         if ordinal and self._listed.get(actor.account) != order:
@@ -310,6 +349,9 @@ class FamilyAssistant:
                 for i, r in enumerate(rows[:5], 1))
         draft = rows[0]
         actions = json.loads(draft["actions"])
+        if question:
+            self.store.mark(actor, source, "followup")
+            return "原确认单已保留，尚未执行。\n" + self._summary(draft["request_id"], actions)
         if cmd in _CANCEL:
             return self._commit(actor, source, [], now, draft)
         if actions[0]["kind"] == "publish_menu":
@@ -362,18 +404,40 @@ class FamilyAssistant:
                     action["summary"] = self.intent.inventory(action["items"], action["snapshot"])["summary"]
                     self.store.revise(actor, source, draft, actions, now)
                     return self._summary(draft["request_id"], actions)
-            revised = self.ledger.correct_pending(actions, cmd)
+
+            def clarify():
+                self.store.mark(actor, source, "followup")
+                return "没能确定要改的金额或食材，原确认单已保留。可说“查看待确认”，或取消后分开录入。"
+
+            edit = _REVISION.fullmatch(compact)
+            if not edit:
+                return clarify() if correction else None
+            revised = self.ledger.correct_pending(actions, edit["amount"], strict=True)
             if not revised:
-                return None
-            if "送人" in cmd or "不入库" in cmd:
+                return clarify() if correction else None
+            omitted = ""
+            if edit["omit"]:
+                # 仅允许从一笔明确的采购中移除唯一的新增食材，不改盘点或其他食材。
+                stock = [a for a in actions if a["kind"] == "inventory"]
+                money = [a for a in actions if a["kind"] in MONEY_TYPES]
+                if (len(stock) != 1 or stock[0]["snapshot"] or len(stock[0]["items"]) != 1
+                        or len(money) != 1 or money[0]["kind"] != "expense"
+                        or any(a["kind"] == "shopping" for a in actions)):
+                    return clarify()
+                omitted = stock[0]["items"][0]["name"]
+                if edit["omit"] != "不入库" and normalize_ingredient_name(omitted) != "鸡蛋":
+                    return clarify()
+                if edit["omit"].startswith("单") and (not voice or money[0].get("category") != "买菜"):
+                    return clarify()
                 revised = [a for a in revised if a["kind"] != "inventory"]
             actions = revised
-            if not re.fullmatch(r"[^，,。]+[，,](?:(?:鸡?蛋送人了|不入库)[，,])?其他照办", cmd):
+            if not edit["apply"]:
                 self.store.revise(actor, source, draft, actions, now)
-                return self._summary(draft["request_id"], actions)
+                return (f"{omitted}不入库。\n" if omitted else "") + self._summary(draft["request_id"], actions)
+            return self._commit(actor, source, actions, now, draft, omitted=omitted)
         return self._commit(actor, source, actions, now, draft)
 
-    def _commit(self, actor, source, actions, now, draft=None):
+    def _commit(self, actor, source, actions, now, draft=None, *, omitted=""):
         base = draft["source"] if draft else source
         try:
             with self.store.write(actor) as conn:
@@ -398,6 +462,8 @@ class FamilyAssistant:
             return f"本次未写入。{exc}" + (" 原确认单未生效。" if draft else "")
         if not actions:
             return "已取消，未写入。"
+        if omitted:
+            replies.append(f"{omitted}不入库。")
         if actor.owner:
             try:
                 if any(a["kind"] in LEDGER_KINDS for a in actions):

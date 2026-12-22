@@ -66,14 +66,18 @@ class ShoppingService:
 
     def _shortages(self, conn, day: date) -> list:
         rows = conn.execute("""SELECT p.id AS plan_id,p.revision,p.week_start,p.week_key,
-            s.std_name,s.to_buy_qty,s.unit,s.display_buy_qty,s.display_unit,s.aisle_category,
+            s.std_name,s.needed_qty,s.in_stock_qty,s.to_buy_qty,s.unit,s.display_buy_qty,s.display_unit,s.aisle_category,
             s.first_shortage_date,s.buy_timing
             FROM shopping_list_items s JOIN meal_plans p ON p.id=s.plan_id
             WHERE p.household_id=? AND p.status='published' AND p.week_end>=?
             AND s.to_buy_qty>0 AND s.is_staple_check=0 AND s.first_shortage_date>=?
             ORDER BY s.first_shortage_date,s.aisle_category,s.std_name,s.unit""",
                             (self.hid, day.isoformat(), day.isoformat()))
-        return [dict(r) for r in rows]
+        by_week = {}
+        for row in rows:
+            by_week.setdefault(row["week_start"], []).append(row)
+        return [item for week, group in by_week.items()
+                for item in self.kitchen.classify_shopping(group, self.kitchen._available_before_week(conn, week))]
 
     def _version(self, conn, rows):
         versions = conn.execute("SELECT inventory_ver,schedule_ver FROM households WHERE id=?",
@@ -94,21 +98,28 @@ class ShoppingService:
             rows = [r for r in rows if r["week_start"] == start]
         if not rows:
             return "已定稿菜单暂无待买食材。"
-        return "\n".join(["已定稿菜单待买清单"] + self._lines(rows)
-                         + ["买到后请说“已购鸡蛋两个”，按实际到货数量入库。"])
+        lines = ["已定稿菜单待买清单"] + self._lines(rows)
+        if any(not r["stock_check"] for r in rows):
+            lines.append("买到后请说“已购鸡蛋两个”，按实际到货数量入库。")
+        return "\n".join(lines)
 
     @staticmethod
     def _lines(rows):
         lines, last = [], None
         for row in rows:
+            if row["stock_check"]:
+                continue
             header = (row["first_shortage_date"], row["aisle_category"])
             if header != last:
                 lines.append(" · ".join(header))
                 last = header
-            timing = row["buy_timing"].split("，")[0]
+            timing = row["buy_timing"]
             amount = row["display_buy_qty"] or row["to_buy_qty"]
             unit = row["display_unit"] or row["unit"]
             lines.append(f"{row['std_name']} 建议买{amount:g}{unit}（净缺{row['to_buy_qty']:g}{row['unit']}，{timing}）")
+        checks = [f"{r['first_shortage_date']} · {r['stock_check']}" for r in rows if r["stock_check"]]
+        if checks:
+            lines.extend(["待核重，核对后再决定是否购买", *checks])
         return lines
 
     def parse_purchase(self, text: str, day: date) -> Optional[dict]:
@@ -228,6 +239,6 @@ class ShoppingService:
             return target in self._targets(conn) and version == self._version(conn, self._shortages(conn, day))
 
         fingerprint = _digest([(r["first_shortage_date"], r["std_name"], r["to_buy_qty"], r["unit"],
-                                r["buy_timing"]) for r in due])
+                                r["buy_timing"], r["stock_check"]) for r in due])
         return self.deliveries.send_shopping(day, fingerprint, targets,
                                              ["已定稿菜单待买清单"] + self._lines(due), current)
