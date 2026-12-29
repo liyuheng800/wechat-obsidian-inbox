@@ -29,6 +29,7 @@ ALLOWED_HELPER_SCOPES = ("shopping", "menu", "study")
 _IDENTITY_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS device_sessions (
     session_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL DEFAULT '',
     household_id TEXT NOT NULL,
     member_id TEXT NOT NULL,
     role TEXT NOT NULL,
@@ -82,6 +83,7 @@ def _hash_secret(raw: str) -> str:
 @dataclass(frozen=True)
 class SessionPrincipal:
     session_id: str
+    device_id: str
     household_id: str
     member_id: str
     role: str
@@ -101,6 +103,13 @@ class SessionManager:
         self.household_id = household_id
         with db.tx() as conn:
             conn.executescript(_IDENTITY_SCHEMA_SQL)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(device_sessions)").fetchall()}
+            if "device_id" not in cols:
+                conn.execute("ALTER TABLE device_sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+            # 为历史记录回填非敏感 device_id（基于 session_id 单向哈希截断，绝不泄漏原凭证）
+            for r in conn.execute("SELECT session_id FROM device_sessions WHERE device_id = ''").fetchall():
+                dev_id = "dev_" + _hash_secret(str(r["session_id"]))[:16]
+                conn.execute("UPDATE device_sessions SET device_id = ? WHERE session_id = ?", (dev_id, r["session_id"]))
 
     def get_helper_scopes(self, household_id: Optional[str] = None) -> List[str]:
         hid = household_id or self.household_id
@@ -206,8 +215,8 @@ class SessionManager:
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT * FROM magic_tickets WHERE ticket_hash = ?",
-                (t_hash,),
+                "SELECT * FROM magic_tickets WHERE ticket_hash = ? AND household_id = ?",
+                (t_hash, self.household_id),
             ).fetchone()
             if not row:
                 return None
@@ -217,8 +226,8 @@ class SessionManager:
                 return None
             # 原子标记票据已使用，彻底防止重放攻击
             cur = conn.execute(
-                "UPDATE magic_tickets SET used_at = ? WHERE ticket_hash = ? AND used_at = ''",
-                (now_iso, t_hash),
+                "UPDATE magic_tickets SET used_at = ? WHERE ticket_hash = ? AND household_id = ? AND used_at = ''",
+                (now_iso, t_hash, self.household_id),
             )
             if cur.rowcount != 1:
                 return None
@@ -227,10 +236,10 @@ class SessionManager:
             ttl_days = 7 if role == "helper" else 30
             sess_expires = (now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
             session_id = secrets.token_urlsafe(32)
+            device_id = "dev_" + secrets.token_hex(8)
             label = (device_label_override or row["device_label"] or f"{row['member_id']} 的设备")[:64]
             scopes_list = json.loads(row["scopes_json"] or "[]")
             if role == "helper":
-                # 帮手以当前最新策略为准
                 pol = conn.execute(
                     "SELECT scopes_json FROM household_helper_policy WHERE household_id = ?",
                     (row["household_id"],),
@@ -240,11 +249,12 @@ class SessionManager:
 
             conn.execute(
                 """INSERT INTO device_sessions(
-                   session_id, household_id, member_id, role, scopes_json,
+                   session_id, device_id, household_id, member_id, role, scopes_json,
                    device_label, expires_at, revoked_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)""",
                 (
                     session_id,
+                    device_id,
                     row["household_id"],
                     row["member_id"],
                     role,
@@ -256,6 +266,7 @@ class SessionManager:
             )
             return SessionPrincipal(
                 session_id=session_id,
+                device_id=device_id,
                 household_id=str(row["household_id"]),
                 member_id=str(row["member_id"]),
                 role=role,
@@ -265,14 +276,14 @@ class SessionManager:
             )
 
     def authenticate_session(self, session_id: str) -> Optional[SessionPrincipal]:
-        """校验设备会话 Cookie：必须存在、未吊销且未过期。"""
+        """校验设备会话 Cookie：必须存在、属于当前家庭、未吊销且未过期。"""
         if not session_id or len(session_id) < 16:
             return None
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self.db.read() as conn:
             row = conn.execute(
-                "SELECT * FROM device_sessions WHERE session_id = ?",
-                (session_id.strip(),),
+                "SELECT * FROM device_sessions WHERE session_id = ? AND household_id = ?",
+                (session_id.strip(), self.household_id),
             ).fetchone()
         if not row:
             return None
@@ -284,6 +295,7 @@ class SessionManager:
         scopes = set(json.loads(row["scopes_json"] or "[]"))
         return SessionPrincipal(
             session_id=str(row["session_id"]),
+            device_id=str(row["device_id"] or ""),
             household_id=str(row["household_id"]),
             member_id=str(row["member_id"]),
             role=role,
@@ -292,24 +304,28 @@ class SessionManager:
             expires_at=str(row["expires_at"]),
         )
 
-    def revoke_session(self, session_id: str, *, household_id: Optional[str] = None) -> bool:
-        """管理员一键秒级吊销指定设备会话。"""
+    def revoke_session(self, device_or_session_id: str, *, household_id: Optional[str] = None) -> bool:
+        """管理员一键秒级吊销指定设备会话（支持传非敏感 device_id 或兼容传 session_id）。"""
         hid = household_id or self.household_id
         now_iso = datetime.now().isoformat(timespec="seconds")
+        key = str(device_or_session_id or "").strip()
+        if not key:
+            return False
         with self.db.tx() as conn:
             cur = conn.execute(
                 """UPDATE device_sessions SET revoked_at = ?
-                   WHERE session_id = ? AND household_id = ? AND revoked_at = ''""",
-                (now_iso, str(session_id), hid),
+                   WHERE (device_id = ? OR session_id = ?) AND household_id = ? AND revoked_at = ''""",
+                (now_iso, key, key, hid),
             )
             return cur.rowcount > 0
 
     def list_sessions(self, *, household_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """返回设备会话列表（绝不暴露活跃 session_id 凭证，仅暴露非敏感 device_id 用于展示与吊销）。"""
         hid = household_id or self.household_id
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self.db.read() as conn:
             rows = conn.execute(
-                """SELECT session_id, household_id, member_id, role, scopes_json,
+                """SELECT device_id, household_id, member_id, role, scopes_json,
                           device_label, expires_at, revoked_at, created_at
                    FROM device_sessions
                    WHERE household_id = ?
@@ -320,8 +336,7 @@ class SessionManager:
         for r in rows:
             active = (not r["revoked_at"]) and (str(r["expires_at"]) >= now_iso)
             out.append({
-                "session_id": str(r["session_id"]),
-                "session_preview": str(r["session_id"])[:8] + "…",
+                "device_id": str(r["device_id"]),
                 "member_id": str(r["member_id"]),
                 "role": str(r["role"]),
                 "scopes": json.loads(r["scopes_json"] or "[]"),

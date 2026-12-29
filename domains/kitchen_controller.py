@@ -96,6 +96,7 @@ class KitchenHubController:
         use_proxy: bool = False,
         alert_callback: Optional[Callable[[str, str], Any]] = None,
         owner_member_id: str = "me",
+        status_file: Optional[Path] = None,
     ):
         self.vault_root = Path(vault_root).expanduser()
         self.db = Database(data_dir, vault_dir=self.vault_root)
@@ -130,6 +131,7 @@ class KitchenHubController:
         if "填" in pub_url or "你的macmini" in pub_url:
             pub_url = ""
         self.web_enabled = bool(self.menu_push_cfg.get("web_enabled", False))
+        self.status_file = Path(status_file).expanduser() if status_file else (self.db.data_dir / "status.json")
         self.web_server = FamilyPWAServer(
             host=web_host,
             port=web_port,
@@ -141,6 +143,7 @@ class KitchenHubController:
             public_base_url=pub_url,
             delivery_getter=self.deliveries.resolve_link,
             db=self.db,
+            status_file=self.status_file,
             sessions=self.sessions,
             controller=self,
             ledger=self.ledger,
@@ -242,16 +245,25 @@ class KitchenHubController:
                 step_title=str(payload.get("step_title") or ""),
                 ingredients=payload.get("ingredients") or [],
                 total_steps=int(payload.get("total_steps") or 3),
+                raise_on_ai_error=True,
             )
+
+        def _handle_ledger_project(payload: Dict[str, Any]) -> None:
+            member_id = str(payload.get("member_id") or self.owner_member_id)
+            v_root = Path(payload.get("vault_root") or str(self.vault_root))
+            self.ledger.project_pending(member_id, v_root, owner_id=self.owner_member_id, raise_on_error=True)
 
         self.jobs.register("kitchen_project", _handle_kitchen_project)
         self.jobs.register("menu_media", _handle_menu_media)
         self.jobs.register("menu_push", _handle_menu_push)
         self.jobs.register("shopping_remind", _handle_shopping_remind)
         self.jobs.register("recipe_step_image", _handle_recipe_step_image)
+        self.jobs.register("ledger_project", _handle_ledger_project)
 
     def start_background_services(self) -> None:
-        if self.async_publish:
+        # 只要开启 Web(PWA定稿强制异步)或 async_publish，即启动后台任务消费循环并恢复意外中断任务
+        if self.async_publish or self.web_enabled:
+            self.jobs.recover_stale_running()
             self.jobs.start()
         if self.web_enabled:
             try:
@@ -291,8 +303,8 @@ class KitchenHubController:
         if state and userid not in self._pending:
             self._pending[userid] = state
 
-    def _require_role(self, userid: str, bot_owner_uid: str, min_role: str) -> Optional[str]:
-        role = self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
+    def _require_role(self, userid: str, bot_owner_uid: str, min_role: str, *, verified_role: str = "") -> Optional[str]:
+        role = verified_role or self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
         if min_role == "admin" and role != "admin":
             return "⛔ 权限不足：该操作仅限家庭管理员执行。"
         if min_role == "co_admin" and role not in ("admin", "co_admin"):
@@ -300,6 +312,27 @@ class KitchenHubController:
         if min_role == "member" and role not in ("admin", "co_admin", "member"):
             return "⛔ 权限不足：您尚未绑定为本家庭成员，无法访问或修改厨房数据。"
         return None
+
+    def issue_magic_ticket_link(self, actor_member: str, actor_role: str, target_hint: str = "") -> str:
+        """
+        签发 60 秒一次性 PWA Magic Ticket 链接：
+        - 成人私密角色（admin / co_admin）仅能为自己签发，严禁通过委托票据冒充其他成人的私密账号；
+        - 管理员可委托签发非私密角色（elder 老人 / helper 帮手）的一次性入口。
+        """
+        target_member = actor_member
+        target_role = actor_role if actor_role in ("admin", "co_admin") else "elder"
+        hint = (target_hint or "").strip()
+        if actor_role == "admin" and hint:
+            if any(k in hint for k in ("奶奶", "爷爷", "老人", "elder")):
+                target_member, target_role = "grandma", "elder"
+            elif any(k in hint for k in ("帮手", "保姆", "阿姨", "helper")):
+                target_member, target_role = "helper", "helper"
+            elif any(k in hint for k in ("老婆", "妻子", "wife")):
+                raise PermissionError("安全策略限制：不可代签其他成人的私密账号入口，请让对方使用本人微信发送 /打开app 获取专属入口。")
+        info = self.sessions.issue_magic_ticket(
+            target_member, target_role, device_label=f"{target_member} 的手机", ticket_ttl_seconds=60
+        )
+        return self.web_server.build_ticket_url(info["ticket"])
 
     async def handle_pending_or_media(
         self,
@@ -347,7 +380,12 @@ class KitchenHubController:
         text: str,
         voice: bool = False,
         bot_owner_uid: str = "",
+        *,
+        verified_member_id: str = "",
+        verified_role: str = "",
     ) -> Optional[str]:
+        def _req_role(min_role: str) -> Optional[str]:
+            return self._require_role(userid, bot_owner_uid, min_role=min_role, verified_role=verified_role)
         raw = (text or "").strip()
         if not raw:
             return None
@@ -364,7 +402,7 @@ class KitchenHubController:
 
         m_inv = re.match(r"^(食材|库存|加菜)[：:]\s*(.+)$", raw, flags=re.S)
         if m_inv:
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             async with self._get_write_lock():
@@ -393,11 +431,11 @@ class KitchenHubController:
         # ── 家庭固定成员管理（查看：家庭成员可读；增删改：仅限 admin） ──
         if cmd in ("成员", "members"):
             if not rest:
-                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+                deny = _req_role("member")
                 if deny:
                     return deny
                 return self.identity.format_members_summary()
-            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            deny = _req_role("admin")
             if deny:
                 return deny
             sub_parts = rest.split()
@@ -436,11 +474,11 @@ class KitchenHubController:
         # ── 三层可调三餐出席长期默认模板（查看：家庭成员可读；修改/重置：仅限 admin） ──
         if cmd in ("排班", "默认排班", "schedule"):
             if not rest:
-                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+                deny = _req_role("member")
                 if deny:
                     return deny
                 return self.identity.format_default_schedule()
-            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            deny = _req_role("admin")
             if deny:
                 return deny
             if rest in ("重置", "恢复默认", "reset"):
@@ -467,7 +505,7 @@ class KitchenHubController:
             return msg
 
         if cmd in ("临时排班", "请假"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             sel, diners_expr, spec = self._split_override_args(rest)
@@ -482,7 +520,7 @@ class KitchenHubController:
 
         # ── 食材库存管理 ──
         if cmd in ("库存", "冰箱", "inventory"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             if not rest:
@@ -497,12 +535,12 @@ class KitchenHubController:
             return reply
 
         if cmd in ("录入食材", "盘点食材"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             replace_flag = rest in ("重置", "覆盖", "replace")
             if replace_flag:
-                deny_admin = self._require_role(userid, bot_owner_uid, min_role="admin")
+                deny_admin = _req_role("admin")
                 if deny_admin:
                     return deny_admin
             self._pending[userid] = {"mode": "ingest_inv", "replace": replace_flag, "ts": time.time()}
@@ -510,7 +548,7 @@ class KitchenHubController:
             return f"🎙 文字或语音按{mode}处理。冰箱照片只校准识别到的食材，未拍到的不会清空。\n发 `/取消` 可放弃。"
 
         if cmd in ("重置库存",):
-            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            deny = _req_role("admin")
             if deny:
                 return deny
             if not rest:
@@ -521,7 +559,7 @@ class KitchenHubController:
             return reply
 
         if cmd in ("扣库存", "核销库存", "核销今日"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             arg = "今日" if cmd == "核销今日" and not rest else rest
@@ -532,9 +570,9 @@ class KitchenHubController:
 
         if cmd in ("清库存",):
             if rest.strip().lower() in ("确认", "全部", "confirm", "all"):
-                deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+                deny = _req_role("admin")
             else:
-                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+                deny = _req_role("member")
             if deny:
                 return deny
             async with self._get_write_lock():
@@ -544,7 +582,7 @@ class KitchenHubController:
 
         # ── 一周菜单生成、换菜、采购单与定稿推送 ──
         if cmd in ("生成菜单", "排菜单", "排菜"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             async with self._get_write_lock():
@@ -552,7 +590,7 @@ class KitchenHubController:
                 return await self.kitchen.generate_weekly_menu(extra_note=rest)
 
         if cmd in ("菜单", "本周菜单", "周菜单"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             if rest.startswith("生成"):
@@ -563,20 +601,22 @@ class KitchenHubController:
             return self.kitchen.format_plan_overview(week_hint=rest)
 
         if cmd in ("今日菜单", "吃什么", "今天吃什么"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             return self.kitchen.format_today_menu(elder_url=self.elder_url() if self.web_enabled else "")
 
         if cmd in ("待买", "已购"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             if cmd == "待买":
                 if rest not in ("", "本周", "这周", "下周"):
                     return "用法：/待买 [本周/下周]"
                 return self.shopping.waiting(date.today(), rest)
-            if userid == bot_owner_uid:
+            if verified_member_id:
+                member = verified_member_id
+            elif userid == bot_owner_uid:
                 member = self.owner_member_id
             else:
                 matched = [m.id for m in self.identity.list_members() if m.weixin_uid == userid]
@@ -593,7 +633,7 @@ class KitchenHubController:
                 return answer
 
         if cmd in ("采购单", "备货", "备货单", "买菜"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             page_num = 1
@@ -611,7 +651,7 @@ class KitchenHubController:
                                                      week_start=bundle["week_start"])
 
         if cmd in ("换菜", "替换菜"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             slot_sel, req_expr = self._split_swap_args(rest)
@@ -621,7 +661,7 @@ class KitchenHubController:
                 return await self.kitchen.swap_single_meal(slot_sel, req_expr)
 
         if cmd in ("推送状态", "补发菜单"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            deny = _req_role("admin")
             if deny:
                 return deny
             if rest not in ("", "本周", "今天", "下周"):
@@ -631,7 +671,7 @@ class KitchenHubController:
             return await asyncio.to_thread(handler, day)
 
         if cmd in ("定稿", "确认菜单", "发布菜单"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            deny = _req_role("admin")
             if deny:
                 return deny
             async with self._get_write_lock():
@@ -639,42 +679,36 @@ class KitchenHubController:
 
         # ── 自适应 AI 路由器状态与熔断复位 ──
         if cmd in ("ai状态", "路由状态", "ai"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
             return self.ai.format_status_report()
 
         if cmd in ("ai重置", "路由重置"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="admin")
+            deny = _req_role("admin")
             if deny:
                 return deny
             self.ai.reset_provider_health(rest or None)
             return "✓ 已重置 AI 路由节点熔断计数。\n\n" + self.ai.format_status_report()
 
         if cmd in ("打开app", "pwa", "家庭app"):
-            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            deny = _req_role("member")
             if deny:
                 return deny
-            role = self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
-            target_member = self.owner_member_id if userid == bot_owner_uid else ""
-            if not target_member:
+            role = verified_role or self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
+            actor_member = verified_member_id or (self.owner_member_id if userid == bot_owner_uid else "")
+            if not actor_member:
                 matched = [m.id for m in self.identity.list_members() if m.weixin_uid == userid]
-                target_member = matched[0] if len(matched) == 1 else "member"
-            # 管理员支持为其他角色签发一次性入口：`/打开app 奶奶` / `/打开app 帮手`
-            target_role = role if role in ("admin", "co_admin") else "elder"
-            if role == "admin" and rest:
-                if any(k in rest for k in ("奶奶", "爷爷", "老人", "elder")):
-                    target_member, target_role = "grandma", "elder"
-                elif any(k in rest for k in ("帮手", "保姆", "阿姨", "helper")):
-                    target_member, target_role = "helper", "helper"
-                elif any(k in rest for k in ("老婆", "妻子", "wife")):
-                    target_member, target_role = "wife", "co_admin"
-            info = self.sessions.issue_magic_ticket(
-                target_member, target_role, device_label=f"{target_member} 的手机", ticket_ttl_seconds=60
+                actor_member = matched[0] if len(matched) == 1 else "member"
+            try:
+                url = self.issue_magic_ticket_link(actor_member, role, target_hint=rest)
+            except PermissionError as exc:
+                return f"⛔ {exc}"
+            target_desc = "elder" if any(k in rest for k in ("奶奶", "爷爷", "老人", "elder")) else (
+                "helper" if any(k in rest for k in ("帮手", "保姆", "阿姨", "helper")) else role
             )
-            url = self.web_server.build_ticket_url(info["ticket"])
             return (
-                f"🔐 已为【{target_member}（{target_role}）】签发一次性 PWA 入口（60 秒内有效、使用后自动失效并转为加密设备会话）：\n"
+                f"🔐 已签发一次性 PWA 入口（角色：{target_desc}，60 秒内有效、使用后自动失效并转为加密设备会话）：\n"
                 f"{url}\n"
                 "提示：打开后可添加到手机主屏幕，随时可在管理员端一键吊销。"
             )

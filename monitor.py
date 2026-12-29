@@ -629,16 +629,11 @@ def _push_meals(cfg, now, st):
                    ORDER BY published_at DESC LIMIT 1""",
                 (hid, day_str, day_str),
             ).fetchone()
-            if not plan:
-                return
-            items = db.execute(
-                "SELECT meal_type, dishes_json FROM meal_plan_items WHERE plan_id=? AND meal_date=?",
-                (plan[0], day_str),
-            ).fetchall()
-            uid_rows = db.execute(
-                "SELECT id, wxpusher_uid FROM members WHERE household_id=? AND wxpusher_uid!=''",
-                (hid,),
-            ).fetchall()
+            has_any_future_plan = bool(plan) or bool(db.execute(
+                """SELECT 1 FROM meal_plans
+                   WHERE household_id=? AND status='published' AND week_end>=? LIMIT 1""",
+                (hid, day_str),
+            ).fetchone())
             has_jobs_tbl = bool(db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_jobs'"
             ).fetchone())
@@ -646,11 +641,14 @@ def _push_meals(cfg, now, st):
         log.warning("只读查询当日菜单失败")
         return
 
-    # 2. 若已开启异步任务队列（async_publish=True）且存在 background_jobs 表，则投递幂等任务由主进程 JobRunner 执行；否则只读轻量广播
+    if not plan and not (shopping and has_any_future_plan):
+        return
+
+    # 2. 若已开启异步任务队列（async_publish=True）且存在 background_jobs 表，则独立投递菜单推送与采购提醒幂等任务
     if has_jobs_tbl and menu.get("async_publish") is True:
         try:
             with _family_db(cfg, write=True) as db:
-                if morning and st.get("last_menu_push") != day_str:
+                if morning and plan and st.get("last_menu_push") != day_str:
                     idem = f"menu_push:{hid}:{plan[0]}:{plan[2]}:{day_str}"
                     db.execute(
                         """INSERT OR IGNORE INTO background_jobs
@@ -660,7 +658,7 @@ def _push_meals(cfg, now, st):
                          now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
                     )
                     st["last_menu_push"] = day_str
-                if shopping and st.get("last_shopping_push") != day_str:
+                if shopping and has_any_future_plan and st.get("last_shopping_push") != day_str:
                     idem = f"shopping_remind:{hid}:{day_str}"
                     db.execute(
                         """INSERT OR IGNORE INTO background_jobs
@@ -675,16 +673,39 @@ def _push_meals(cfg, now, st):
             log.warning("投递菜单推送后台任务失败")
             return
 
-    if morning and items and st.get("last_menu_push") != day_str:
-        meal_cn = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}
-        lines = [f"{day_str} 今日菜单 · 第{plan[2]}版"]
-        for mt, djson in items:
-            dishes = "、".join(d.get("name", "") for d in json.loads(djson or "[]"))
-            lines.append(f"{meal_cn.get(mt, mt)}：{dishes}")
-        uids = [r[1] for r in uid_rows if r[1]]
-        res = broadcaster.broadcast_menu_card(lines[0], lines, member_wxpusher_uids=uids)
-        if res.get("sent"):
-            st["last_menu_push"] = day_str
+    # 3. 同步模式：不实例化 KitchenHubController / AdaptiveAIRouter（零 AI 健康表副作用），
+    #    但完整复用食安/排班重校验、MenuDelivery 逐收件人状态追踪与独立采购提醒。
+    try:
+        from domains.identity import IdentityService
+        from domains.kitchen import KitchenService
+        from domains.shopping import ShoppingService
+        from elder_delivery.delivery import MenuDelivery
+        from storage.db import Database
+
+        db_obj = Database(cfg.data_dir, vault_dir=cfg.vault)
+        ident = IdentityService(db_obj, getattr(cfg, "household", None) or {"id": hid}, getattr(cfg, "members", None) or [])
+        kitchen = KitchenService(db_obj, ident, None, cfg.vault)
+        deliveries = MenuDelivery(kitchen, broadcaster)
+
+        pub_url = str(menu.get("public_base_url", "")).strip().rstrip("/")
+        if "填" in pub_url or "你的macmini" in pub_url:
+            pub_url = ""
+        mobile_url = f"{pub_url}/m/{ident.get_share_token()}" if (pub_url and menu.get("web_enabled")) else ""
+
+        if morning and plan and st.get("last_menu_push") != day_str:
+            bundle = kitchen.get_published_bundle_for_date(now.date())
+            if bundle and not kitchen.validate_bundle(bundle):
+                deliveries.dispatch(bundle, now.date(), mobile_url)
+                rows = deliveries.results(bundle, now.date())
+                if rows and all(status == "accepted" for _, status, _ in rows):
+                    st["last_menu_push"] = day_str
+
+        if shopping and has_any_future_plan and st.get("last_shopping_push") != day_str:
+            shop_svc = ShoppingService(kitchen, deliveries, menu)
+            if shop_svc.remind(now.date()):
+                st["last_shopping_push"] = day_str
+    except Exception:
+        log.warning("同步推送每日菜单或采购提醒失败")
 
 
 def _send_p0_dual_alert(cfg, notifier, subject: str, body: str) -> bool:

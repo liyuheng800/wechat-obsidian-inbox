@@ -239,6 +239,7 @@ class Stage2V31Tests(unittest.IsolatedAsyncioTestCase):
         await self.send("买键盘花了499元", user="owner_wx")
         await self.send("喝咖啡花了28元", user="wife_wx")
         await self.send("家庭公共买菜花了42.5元", user="wife_wx")
+        await self.send("确认", user="wife_wx")
 
         # 丈夫流水看不到妻子私账 28，妻子流水看不到丈夫私账 499
         led_owner = await self.send("/流水", user="owner_wx")

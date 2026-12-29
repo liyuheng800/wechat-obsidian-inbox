@@ -45,9 +45,10 @@ class JobRunner:
         *,
         max_attempts: int = 3,
         delay_seconds: float = 0.0,
+        reopen_done: bool = False,
         conn: Any = None,
     ) -> int:
-        """幂等入队：同 idempotency_key 若已存在（pending/running/done）直接返回原 ID；若为 dead 且显式重入则重置。"""
+        """幂等入队：同 idempotency_key 若已存在（pending/running）直接返回原 ID；reopen_done=True 时允许把已 done/dead 任务重新调度。"""
         now_dt = datetime.now()
         now_iso = now_dt.isoformat(timespec="seconds")
         run_after = (now_dt + timedelta(seconds=max(0.0, delay_seconds))).isoformat(timespec="seconds")
@@ -59,6 +60,14 @@ class JobRunner:
                 (idempotency_key,),
             ).fetchone()
             if existing:
+                if reopen_done and existing["status"] in ("done", "dead"):
+                    c.execute(
+                        """UPDATE background_jobs
+                           SET payload_json = ?, status = 'pending', attempts = 0,
+                               last_error = '', run_after = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (payload_json, run_after, now_iso, existing["id"]),
+                    )
                 return int(existing["id"])
             cur = c.execute(
                 """INSERT INTO background_jobs(
@@ -139,7 +148,31 @@ class JobRunner:
             )
             return int(cur.lastrowid)
 
+    def recover_stale_running(self, *, lease_seconds: int = 300) -> int:
+        """启动恢复或租约超时恢复：将意外中断遗留在 running 状态的任务安全回退为 pending（或超次进 dead）。"""
+        now_dt = datetime.now()
+        now_iso = now_dt.isoformat(timespec="seconds")
+        cutoff = (now_dt - timedelta(seconds=max(0, int(lease_seconds)))).isoformat(timespec="seconds")
+        recovered = 0
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stale = conn.execute(
+                "SELECT id, attempts, max_attempts FROM background_jobs WHERE status = 'running' AND updated_at <= ?",
+                (cutoff,),
+            ).fetchall()
+            for r in stale:
+                new_status = "dead" if int(r["attempts"]) >= int(r["max_attempts"]) else "pending"
+                conn.execute(
+                    """UPDATE background_jobs
+                       SET status = ?, last_error = ?, run_after = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (new_status, "进程重启或执行租约超时，已自动恢复", now_iso, now_iso, r["id"]),
+                )
+                recovered += 1
+        return recovered
+
     def _claim_one(self, *, now_iso: Optional[str] = None, job_types: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+        self.recover_stale_running(lease_seconds=300)
         now_str = now_iso or datetime.now().isoformat(timespec="seconds")
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -237,13 +270,13 @@ class JobRunner:
         return results
 
     def retry_dead_job(self, job_id: int) -> bool:
-        """管理员手动重试死信任务。"""
+        """管理员手动重试死信或卡死任务。"""
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self.db.tx() as conn:
             cur = conn.execute(
                 """UPDATE background_jobs
                    SET status = 'pending', attempts = 0, last_error = '', run_after = ?, updated_at = ?
-                   WHERE id = ? AND status IN ('dead', 'pending')""",
+                   WHERE id = ? AND status IN ('dead', 'pending', 'running')""",
                 (now_iso, now_iso, int(job_id)),
             )
             ok = cur.rowcount > 0

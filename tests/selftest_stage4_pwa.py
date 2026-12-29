@@ -158,10 +158,12 @@ class Stage4PWATest(unittest.TestCase):
         self.assertTrue(any("妻子私人护肤" in e["evidence"] for e in wife_mine))
         self.assertFalse(any("生日惊喜" in e["evidence"] for e in wife_mine))
 
-        # 妻子看 shared 能看到家庭公共买菜
+        # 妻子看 shared 能看到家庭公共买菜汇总（含金额与分类，但不暴露原话隐私文本）
         st, _, raw = self._req("GET", "/api/ledger?view=shared", cookie=c_wife)
         self.assertEqual(st, 200)
-        self.assertTrue(any("全家买菜" in e["evidence"] for e in json.loads(raw.decode())["entries"]))
+        shared_entries = json.loads(raw.decode())["entries"]
+        self.assertTrue(any(e["category"] == "买菜" and e["amount_cents"] == 5250 for e in shared_entries))
+        self.assertFalse(any("全家买菜" in (e.get("evidence") or "") for e in shared_entries))
 
         # 越权探针：妻子查丈夫私账 -> 403；妻子调运维/设备吊销 -> 403
         st_x1, _, _ = self._req("GET", "/api/ledger?view=private&owner=me", cookie=c_wife)
@@ -195,11 +197,13 @@ class Stage4PWATest(unittest.TestCase):
         self.assertEqual(self._req("GET", "/api/elder/menu", cookie=c_helper)[0], 403)
         self.assertEqual(self._req("GET", "/api/kitchen/shopping", cookie=c_helper)[0], 200)
 
-        # 管理员一键吊销帮手设备会话 -> 帮手所有接口立刻 401
+        # 管理员一键吊销帮手设备会话（使用非敏感 device_id，绝不暴露 session_id）-> 帮手所有接口立刻 401
         st, _, raw = self._req("GET", "/api/admin/devices", cookie=c_admin)
         self.assertEqual(st, 200)
-        helper_sess = next(s for s in json.loads(raw.decode())["sessions"] if s["role"] == "helper" and s["active"])
-        st, _, _ = self._req("POST", f"/api/admin/devices/{helper_sess['session_id']}/revoke", cookie=c_admin, body={})
+        sessions_list = json.loads(raw.decode())["sessions"]
+        self.assertTrue(all("session_id" not in s and "device_id" in s for s in sessions_list))
+        helper_sess = next(s for s in sessions_list if s["role"] == "helper" and s["active"])
+        st, _, _ = self._req("POST", f"/api/admin/devices/{helper_sess['device_id']}/revoke", cookie=c_admin, body={})
         self.assertEqual(st, 200)
         self.assertEqual(self._req("GET", "/api/kitchen/shopping", cookie=c_helper)[0], 401)
         self.assertEqual(self._req("GET", "/api/me", cookie=c_helper)[0], 401)

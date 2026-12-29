@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -406,14 +407,20 @@ class FamilyPWAServer:
                     return
                 m_study = re.fullmatch(r"/api/study/(\d+)", path)
                 if m_study:
-                    p = self._require_auth(scope="study", action_name="delete_study")
+                    # 删除学习任务属于破坏性操作，仅限成年管理员/共同管理员，帮手仅允许勾选完成
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="delete_study")
                     if not p:
                         return
                     if not outer.study:
                         return self._send_json(503, {"error": "学习模块未启用"})
-                    ok = outer.study.pwa_delete_task(int(m_study.group(1)))
-                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "delete_study", 200 if ok else 404)
-                    return self._send_json(200 if ok else 404, {"ok": ok})
+                    deleted_day = outer.study.pwa_delete_task(int(m_study.group(1)))
+                    if deleted_day and outer.controller and hasattr(outer.controller, "vault_root"):
+                        try:
+                            outer.study.project_day_to_obsidian(outer.controller.vault_root, deleted_day)
+                        except Exception:
+                            log.warning("PWA 删除学习任务后投影 Obsidian 失败")
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "delete_study", 200 if deleted_day else 404)
+                    return self._send_json(200 if deleted_day else 404, {"ok": bool(deleted_day)})
                 return self._send_json(404, {"error": "Not Found"})
 
             # ────────────────── REST API GET 分发 ──────────────────
@@ -447,8 +454,13 @@ class FamilyPWAServer:
                     if outer.family_store and hasattr(outer.family_store, "pending_for_pwa"):
                         raw_list = outer.family_store.pending_for_pwa(p.member_id, p.role, datetime.now())
                         for r in raw_list:
-                            acts = json.loads(r.get("actions") or "[]")
+                            raw_acts = r.get("actions") or "[]"
+                            acts = json.loads(raw_acts)
+                            # 仅 admin 可见并审批 publish_menu 草稿
+                            if any(a.get("kind") == "publish_menu" for a in acts) and p.role != "admin":
+                                continue
                             summary = "；".join(str(a.get("summary") or a.get("kind") or "") for a in acts) or r.get("source", "")
+                            actions_digest = hashlib.sha256(raw_acts.encode("utf-8")).hexdigest()[:24]
                             drafts.append({
                                 "id": r.get("request_id") or r.get("source"),
                                 "source": r.get("source"),
@@ -456,17 +468,25 @@ class FamilyPWAServer:
                                 "member_name": r.get("member_name") or r.get("member"),
                                 "summary": summary,
                                 "actions": acts,
+                                "actions_digest": actions_digest,
                                 "expires": r.get("expires", ""),
                             })
                     return self._send_json(200, {"drafts": drafts})
 
                 if path == "/api/kitchen/menu":
-                    p = self._require_auth(scope="menu", action_name="get_kitchen_menu")
+                    # 完整菜单草稿/内部数据仅对成年管理角色开放，帮手使用只读今日菜单端点
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="get_kitchen_menu")
                     if not p:
                         return
                     week_hint = (query.get("week") or [""])[0]
                     plan = outer.controller.kitchen.get_plan_bundle(week_hint=week_hint) if outer.controller else outer.bundle_getter()
-                    return self._send_json(200, {"plan": plan})
+                    plan_digest = ""
+                    if plan and outer.controller:
+                        sched_v = outer.controller.identity.get_schedule_version()
+                        plan_digest = hashlib.sha256(
+                            (json.dumps(plan, ensure_ascii=False, sort_keys=True) + f"|{sched_v}").encode("utf-8")
+                        ).hexdigest()[:24]
+                    return self._send_json(200, {"plan": plan, "plan_digest": plan_digest})
 
                 if path == "/api/kitchen/shopping":
                     p = self._require_auth(scope="shopping", action_name="get_shopping")
@@ -497,9 +517,13 @@ class FamilyPWAServer:
                         return self._send_json(403, {"error": "管理员未开放帮手的今日菜单查看权限"})
                     bundle = outer.controller.kitchen.get_elder_web_bundle() if outer.controller else outer.bundle_getter()
                     meals_out = []
+                    today_iso = date.today().isoformat()
                     if bundle:
                         rvis = getattr(outer.controller, "recipe_visuals", None)
                         for it in bundle.get("items") or []:
+                            # 帮手仅允许查看今日已定稿菜单，不暴露整周家庭排班信息
+                            if p.role == "helper" and it.get("meal_date") != today_iso:
+                                continue
                             dishes_out = []
                             for d in it.get("dishes") or []:
                                 d_name = str(d.get("name") or "")
@@ -657,17 +681,23 @@ class FamilyPWAServer:
                     draft_id, act = m_draft.group(1), m_draft.group(2)
                     if not outer.family_store:
                         return self._send_json(503, {"error": "草稿存储未启用"})
+                    expected_digest = str(body.get("expected_digest") or "").strip()
+                    draft = outer.family_store.get_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
+                    if not draft:
+                        return self._send_json(404, {"error": "草稿不存在、已过期或无权操作"})
+                    actual_digest = hashlib.sha256((draft.get("actions") or "[]").encode("utf-8")).hexdigest()[:24]
+                    if expected_digest and expected_digest != actual_digest:
+                        return self._send_json(409, {"error": "草稿内容已在微信端修订，请刷新核对最新内容后再操作"})
                     if act == "cancel":
                         ok = outer.family_store.cancel_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
                         outer.sessions.log_audit(p.member_id, p.role, "pwa", "draft_cancel", 200 if ok else 404, detail=draft_id)
                         return self._send_json(200 if ok else 404, {"ok": ok, "message": "已作废草稿" if ok else "未找到草稿"})
-                    draft = outer.family_store.get_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
-                    if not draft:
-                        return self._send_json(404, {"error": "草稿不存在、已过期或无权确认"})
                     msg = "已确认草稿"
                     if outer.draft_executor:
                         try:
                             msg = outer.draft_executor(draft, p.member_id)
+                        except PermissionError as exc:
+                            return self._send_json(403, {"error": str(exc)})
                         except Exception as exc:
                             return self._send_json(400, {"error": str(exc)})
                     else:
@@ -692,6 +722,25 @@ class FamilyPWAServer:
                     if not p:
                         return
                     week_hint = str(body.get("week_hint") or "").strip()
+                    expected_plan_id = str(body.get("plan_id") or "").strip()
+                    expected_digest = str(body.get("expected_digest") or "").strip()
+                    if expected_plan_id or expected_digest:
+                        cur_plan = outer.controller.kitchen.get_plan_bundle(
+                            plan_uid=expected_plan_id or None, week_hint=week_hint
+                        )
+                        if not cur_plan or cur_plan.get("status") != "draft":
+                            return self._send_json(409, {"error": "目标菜单草稿已不存在或已发布，请刷新页面后重试"})
+                        if expected_plan_id and cur_plan.get("id") != expected_plan_id:
+                            return self._send_json(409, {"error": "当前活跃草稿已变更，请刷新核对后再定稿"})
+                        if expected_digest:
+                            sched_v = outer.controller.identity.get_schedule_version()
+                            cur_dig = hashlib.sha256(
+                                (json.dumps(cur_plan, ensure_ascii=False, sort_keys=True) + f"|{sched_v}").encode("utf-8")
+                            ).hexdigest()[:24]
+                            if cur_dig != expected_digest:
+                                return self._send_json(409, {"error": "菜单内容或家庭排班已在页面加载后变化，请刷新确认后再定稿"})
+                        if not week_hint and cur_plan.get("week_start"):
+                            week_hint = outer.controller.kitchen._week_label(cur_plan["week_start"])
                     # PWA 点击定稿强制异步秒回 (<200ms)
                     msg = outer._run_coro(outer.controller.publish_and_deliver_latest_plan(week_hint=week_hint, async_mode=True))
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "kitchen_publish", 200)
@@ -813,7 +862,8 @@ class FamilyPWAServer:
                     return self._send_json(200, {"ok": True, "receipt": receipt})
 
                 if path == "/api/study":
-                    p = self._require_auth(scope="study", action_name="create_study")
+                    # 新增学习任务限成年管理员/共同管理员，帮手仅允许勾选完成
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="create_study")
                     if not p:
                         return
                     if not outer.study:
@@ -824,6 +874,11 @@ class FamilyPWAServer:
                     if not title:
                         return self._send_json(400, {"error": "作业标题不能为空"})
                     task = outer.study.pwa_add_task(title, subject=subj, due_date=due, created_by=p.member_id)
+                    if outer.controller and hasattr(outer.controller, "vault_root"):
+                        try:
+                            outer.study.project_day_to_obsidian(outer.controller.vault_root, task["task_date"])
+                        except Exception:
+                            log.warning("PWA 新增学习任务后投影 Obsidian 失败")
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "create_study", 200, detail=title[:40])
                     return self._send_json(200, {"ok": True, "task": task})
 
@@ -837,6 +892,11 @@ class FamilyPWAServer:
                     t = outer.study.pwa_toggle_task(int(m_st.group(1)))
                     if not t:
                         return self._send_json(404, {"error": "任务不存在"})
+                    if outer.controller and hasattr(outer.controller, "vault_root"):
+                        try:
+                            outer.study.project_day_to_obsidian(outer.controller.vault_root, str(t["task_date"]))
+                        except Exception:
+                            log.warning("PWA 勾选学习任务后投影 Obsidian 失败")
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "toggle_study", 200, detail=str(t["id"]))
                     return self._send_json(200, {"ok": True, "task": t})
 
@@ -894,6 +954,13 @@ class FamilyPWAServer:
                         return
                     member_id = str(body.get("member_id") or "helper").strip()
                     role = str(body.get("role") or "helper").strip()
+                    # 安全边界：委托票据仅允许签发非私密角色 (elder/helper)，禁止代签其他成人私密账号
+                    if role not in ("elder", "helper"):
+                        outer.sessions.log_audit(
+                            p.member_id, p.role, "pwa", "admin_issue_ticket_denied", 403,
+                            detail=f"禁止代签成人私密账号 {member_id}:{role}",
+                        )
+                        return self._send_json(403, {"error": "安全限制：委托票据仅支持签发 elder/helper 角色，成人请通过本人微信 /打开app 登录"})
                     label = str(body.get("device_label") or f"{member_id} 手机").strip()
                     ttl = int(body.get("ttl_seconds") or 60)
                     info = outer.sessions.issue_magic_ticket(member_id, role, device_label=label, ticket_ttl_seconds=ttl)

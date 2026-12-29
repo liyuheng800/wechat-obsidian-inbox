@@ -206,7 +206,9 @@ _RAW_SPECS: Tuple[IngredientSpec, ...] = (
     _spec("黑胡椒", "常备调料", _SPICE, 3, "常温", {"瓶": 50}, aliases=("白胡椒", "胡椒粉"), staple=True),
     _spec("豆瓣酱", "常备调料", _SPICE, 3, "冷藏", {"瓶": 300, "勺": 15}, aliases=("郫县豆瓣", "老干妈"), allergens=("大豆",), spicy=True, staple=True),
     _spec("榨菜", "常备调料", _GRAIN, 3, "常温", {"袋": 80, "包": 80}, staple=True),
-    _spec("紫菜", "常备调料", _GRAIN, 3, "常温", {"袋": 50, "包": 50, "片": 10}, aliases=("海苔", "海带"), staple=True),
+    _spec("紫菜", "常备调料", _GRAIN, 3, "常温", {"袋": 50, "包": 50, "片": 10}, aliases=("海苔",), staple=True),
+    _spec("海带", "瓜茄菌菇", _VEG, 3, "常温", {"袋": 100, "把": 100, "根": 150, "片": 50}, aliases=("干海带", "海带结", "海带丝")),
+    _spec("银耳", "瓜茄菌菇", _VEG, 3, "常温", {"朵": 30, "袋": 100, "包": 100}, aliases=("白木耳", "雪耳")),
     _spec("虾皮", "常备调料", _GRAIN, 3, "冷冻", {"袋": 100, "把": 15}, allergens=("虾", "海鲜"), staple=True),
     _spec("芝麻酱", "常备调料", _SPICE, 3, "常温", {"瓶": 250, "勺": 15}, staple=True),
 )

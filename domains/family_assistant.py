@@ -94,6 +94,34 @@ class FamilyAssistant:
         if not actions:
             raise ValueError("草稿动作列表为空")
         member_id = str(draft.get("member") or approver_member_id)
+        approver_role = "admin" if approver_member_id == self.identity.owner_id else "co_admin"
+        # 单独路由 publish_menu 草稿：仅 admin 可确认发布，并执行版本校验后的发布流
+        if len(actions) == 1 and actions[0].get("kind") == "publish_menu":
+            if approver_role != "admin":
+                raise PermissionError("仅家庭管理员可确认定稿并发布菜单。")
+            if not self.hub:
+                raise ValueError("厨房模块未启用")
+            act = actions[0]
+            bundle = self.hub.kitchen.get_plan_bundle(week_hint=str(act.get("week") or ""))
+            if not bundle or bundle["status"] != "draft" or self._menu_version(bundle) != act.get("version"):
+                raise ValueError("菜单草稿或家庭排班已变化，请刷新确认最新版后再定稿。")
+            actor = Actor(
+                household=self.identity.hid,
+                member=member_id,
+                channel=self.identity.channel,
+                account=str(draft.get("account") or member_id),
+                owner=(member_id == self.identity.owner_id),
+                role="admin",
+            )
+            now = datetime.now()
+            pwa_source = f"pwa_pub:{draft['source']}:{int(now.timestamp())}"
+            self.store.receive(actor, pwa_source, "pwa", now)
+            with self.store.write(actor) as conn:
+                self.store.consume(conn, actor, draft, now)
+                self.store.status(conn, pwa_source, "followup", trace=draft["request_id"])
+                self.store.status(conn, draft["source"], "legacy_done")
+            return asyncio.run(self.hub.publish_and_deliver_latest_plan(week_hint=str(act.get("week") or ""), async_mode=True))
+
         actor = Actor(
             household=self.identity.hid,
             member=member_id,
@@ -179,7 +207,19 @@ class FamilyAssistant:
 
             self.store.features(source, ["厨房" if kitchen else "知识库"])
             self.store.mark(actor, source, "legacy_started")
-            result = await legacy(msg, command)
+            # 厨房命令直接透传经 family_assistant.bindings 验权后的 actor，避免再查 members.weixin_uid 失配
+            if kitchen and self.hub:
+                effective_cmd = command or text
+                result = await self.hub.handle_text_command(
+                    actor.account,
+                    effective_cmd,
+                    voice=bool(msg.origin) and not effective_cmd.lstrip().startswith("/"),
+                    bot_owner_uid=actor.account if actor.owner else "",
+                    verified_member_id=actor.member,
+                    verified_role=actor.role,
+                )
+            else:
+                result = await legacy(msg, command)
             with self.store.write(actor) as conn:
                 self.store.status(conn, source, "legacy_done")
 
@@ -218,13 +258,15 @@ class FamilyAssistant:
             return finish(status + "没能听清，请再说一次。", "failed")
 
         if not msg.media:
-            # Layer 0：打开 PWA 专属入口（Magic Ticket 将在阶段 4 完整接入）
-            if simple in ("/打开App", "/打开app", "打开App", "打开app", "/app"):
+            # Layer 0：打开 PWA 专属入口（支持 `/打开app` 及管理员委托 `/打开app 奶奶|帮手`）
+            m_open_app = re.match(r"^(?:/打开app|打开app|/pwa|/app)(?:\s+(.*))?$", simple, re.I)
+            if m_open_app:
                 if self.hub and hasattr(self.hub, "issue_magic_ticket_link"):
-                    link = self.hub.issue_magic_ticket_link(actor.member, actor.role)
-                    return finish(f"📱 您的家庭助手专属入口（一次性 60 秒有效）：\n{link}")
-                if self.hub and self.hub.web_enabled:
-                    return finish(f"📱 家庭助手入口：{self.hub.elder_url()}")
+                    try:
+                        link = self.hub.issue_magic_ticket_link(actor.member, actor.role, target_hint=(m_open_app.group(1) or "").strip())
+                    except PermissionError as exc:
+                        return finish(f"⛔ {exc}", "denied")
+                    return finish(f"🔐 您的家庭助手 PWA 专属入口（一次性 60 秒有效）：\n{link}")
                 return finish("家庭助手 Web 服务未启用。")
 
             if msg.uncertain and (simple in _APPROVE | _CANCEL | _PART or re.search("定稿|确认|取消|照办", simple)):
@@ -280,10 +322,13 @@ class FamilyAssistant:
                 simple,
             ):
                 cmd = "/生成菜单 " + ("下周" if (plan[1] or "").startswith("下") else "本周")
-            if actor.can_collaborate_family and self.hub and re.fullmatch(
+            if self.hub and re.fullmatch(
                 r"(?:(?:确认|发布|定稿)(?:本周|这周|下周)?(?:的)?菜单|(?:本周|这周|下周)?(?:的)?菜单定稿|定稿)",
                 simple,
             ):
+                if actor.role != "admin":
+                    self.store.audit("publish_denied", trace)
+                    return finish("⛔ 权限不足：定稿发布菜单仅限家庭管理员执行。", "denied")
                 week = "下周" if "下周" in simple else "本周" if "周" in simple else ""
                 bundle = self.hub.kitchen.get_plan_bundle(week_hint=week)
                 if not bundle or bundle["status"] != "draft":
@@ -372,8 +417,8 @@ class FamilyAssistant:
         )
 
     async def _publish(self, actor: Actor, source: str, draft: dict, action: dict, now: datetime) -> str:
-        if not actor.can_collaborate_family or not self.hub:
-            raise PermissionError()
+        if actor.role != "admin" or not self.hub:
+            raise PermissionError("定稿发布仅限家庭管理员执行。")
         async with self.hub._get_write_lock():
             bundle = self.hub.kitchen.get_plan_bundle(week_hint=action["week"])
             valid = bundle and bundle["status"] == "draft" and self._menu_version(bundle) == action["version"]

@@ -185,7 +185,10 @@ class Price:
             c = _money(cfg.get("cached_usd_per_million", i))
             context = _count(cfg.get("context_tokens", 16000))
             output = _count(cfg.get("max_tokens", 1024))
-            img_micro = _limit(cfg.get("image_usd_per_image", "0.02"))
+            img_raw = cfg.get("image_usd_per_call")
+            if img_raw is None:
+                img_raw = cfg.get("image_usd_per_image", "0.02")
+            img_micro = _limit(img_raw)
             aud_micro = _limit(cfg.get("audio_usd_per_minute", "0.003"))
             if version and i and o and c and context and output and output <= context <= 10**8:
                 return cls(version, i, o, c, context, output, "USD", img_micro, aud_micro)

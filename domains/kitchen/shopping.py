@@ -107,15 +107,22 @@ class ShoppingMixin:
         available = sorted(stock.items())
         result = []
         for row in rows:
-            item = dict(row, stock_check="")
+            item = dict(row, stock_check="", unresolved_units=[])
             name, unit = item["std_name"], item["unit"]
-            other = [f"{qty:g}{u}" for (n, u), qty in available if n == name and u != unit and qty > 0]
+            other_pairs = [(u, qty) for (n, u), qty in available if n == name and u != unit and qty > 0]
+            other = [f"{qty:g}{u}" for u, qty in other_pairs]
             if other and not item.get("is_staple_check") and item["to_buy_qty"] > 0:
                 note = f"{name} 需{item['needed_qty']:g}{unit}"
                 if item["in_stock_qty"]:
                     note += f"，已抵{item['in_stock_qty']:g}{unit}"
                 note += "，库存" + "、".join(other) + "未换算"
-                item.update(stock_check=note, to_buy_qty=0, display_buy_qty=0, buy_timing="")
+                item.update(
+                    stock_check=note,
+                    unresolved_units=[{"unit": u, "qty": qty} for u, qty in other_pairs],
+                    to_buy_qty=0,
+                    display_buy_qty=0,
+                    buy_timing="",
+                )
             result.append(item)
         return result
 

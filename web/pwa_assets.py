@@ -350,8 +350,8 @@ async function renderHome() {
           <div style="font-size:13px;font-weight:700;">${esc(d.summary || d.id)}</div>
           <div class="sub">草稿号 ${esc(d.id)} · 创建于 ${esc((d.created_at || '').slice(11, 16))}</div>
           <div class="row">
-            <button class="btn primary sm" onclick="actDraft('${esc(d.id)}','approve')">✅ 确认写入</button>
-            <button class="btn danger sm" onclick="actDraft('${esc(d.id)}','cancel')">✕ 取消作废</button>
+            <button class="btn primary sm" onclick="actDraft('${esc(d.id)}','approve','${esc(d.actions_digest || '')}')">✅ 确认写入</button>
+            <button class="btn danger sm" onclick="actDraft('${esc(d.id)}','cancel','${esc(d.actions_digest || '')}')">✕ 取消作废</button>
           </div>
         </div>`;
     });
@@ -362,9 +362,12 @@ async function renderHome() {
   document.getElementById('mainView').innerHTML = html;
 }
 
-async function actDraft(id, action) {
+async function actDraft(id, action, expectedDigest = '') {
   try {
-    const r = await api(`/api/drafts/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: '{}' });
+    const r = await api(`/api/drafts/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ expected_digest: expectedDigest })
+    });
     toast(r.message || '操作成功');
     await renderHome();
   } catch (e) { toast(e.message); }
@@ -387,8 +390,9 @@ async function renderKitchen() {
     if (checks.length) {
       html += `<div class="warn-box">⚖️ 待核重食材（录入单包装克重后自动抵扣）：</div>`;
       checks.forEach(c => {
+        const u0 = (c.unresolved_units && c.unresolved_units[0] && c.unresolved_units[0].unit) ? c.unresolved_units[0].unit : '袋';
         html += `<div class="list-item"><div><div style="font-weight:700;">${esc(c.std_name)}</div><div class="sub">${esc(c.stock_check)}</div></div>
-          <button class="btn sm primary" onclick="promptWeight('${esc(c.std_name)}')">核重</button></div>`;
+          <button class="btn sm primary" onclick="promptWeight('${esc(c.std_name)}','${esc(u0)}')">核重(${esc(u0)})</button></div>`;
       });
     }
     const buys = items.filter(i => !i.stock_check && !i.is_staple_check);
@@ -407,6 +411,8 @@ async function renderKitchen() {
   } else if (APP.kitchenSub === 'menu') {
     const data = await api('/api/kitchen/menu');
     const plan = data.plan;
+    APP.cache.planId = plan ? (plan.id || '') : '';
+    APP.cache.planDigest = data.plan_digest || '';
     html += `<div class="card"><div class="card-head"><h3 class="card-title">🍲 一周家庭菜单</h3>
       <div class="row">
         ${plan && plan.status === 'draft' && APP.me.role === 'admin' ? '<button class="btn primary sm" onclick="publishMenu()">🚀 一键定稿（秒回）</button>' : ''}
@@ -451,12 +457,12 @@ async function toggleShop(stdName, unit, bought) {
   } catch (e) { toast(e.message); }
 }
 
-async function promptWeight(stdName) {
-  const val = prompt(`请输入 1 袋/份【${stdName}】大约多少克（数字）：`, '500');
+async function promptWeight(stdName, unit = '袋') {
+  const val = prompt(`请输入 1 ${unit}【${stdName}】大约多少克（数字）：`, '500');
   if (!val) return;
   try {
-    await api('/api/kitchen/shopping/resolve_weight', { method: 'POST', body: JSON.stringify({ std_name: stdName, unit: '袋', grams_per_unit: Number(val) }) });
-    toast(`已保存 ${stdName} 包装规格，采购单已重算`);
+    await api('/api/kitchen/shopping/resolve_weight', { method: 'POST', body: JSON.stringify({ std_name: stdName, unit, grams_per_unit: Number(val) }) });
+    toast(`已保存 ${stdName}(1${unit}=${val}g)，采购单已重算`);
     await renderKitchen();
   } catch (e) { toast(e.message); }
 }
@@ -473,7 +479,13 @@ async function promptSwap(slotLabel) {
 
 async function publishMenu() {
   try {
-    const r = await api('/api/kitchen/publish', { method: 'POST', body: '{}' });
+    const r = await api('/api/kitchen/publish', {
+      method: 'POST',
+      body: JSON.stringify({
+        plan_id: APP.cache.planId || '',
+        expected_digest: APP.cache.planDigest || ''
+      })
+    });
     toast(r.message || '已定稿发布');
     await renderKitchen();
   } catch (e) { toast(e.message); }
@@ -548,14 +560,15 @@ async function addLedger() {
 async function renderStudy() {
   const data = await api('/api/study');
   const tasks = data.tasks || [];
+  const canManage = APP.me && (APP.me.role === 'admin' || APP.me.role === 'co_admin');
   let html = `
     <div class="card">
       <div class="card-head"><h3 class="card-title">📚 极简学习任务清单</h3><span class="badge">${tasks.filter(t => t.status === 'done').length}/${tasks.length} 已完成</span></div>
-      <div class="row">
+      ${canManage ? `<div class="row">
         <select id="sSubj" style="width:92px;"><option>数学</option><option>语文</option><option>英语</option><option>其他</option></select>
         <input id="sTitle" class="input" placeholder="添加今日作业，如：口算第12页" style="flex:1;" />
         <button class="btn primary" onclick="addStudy()">添加</button>
-      </div>`;
+      </div>` : ''}`;
   if (!tasks.length) html += `<div class="sub">🎉 今日暂无作业任务。</div>`;
   tasks.forEach(t => {
     const isDone = t.status === 'done';
@@ -564,7 +577,7 @@ async function renderStudy() {
         <b>${isDone ? '✅' : '⬜'} [${esc(t.subject)}] ${esc(t.title)}</b>
         <div class="sub">到期：${esc(t.due_date || '今日')}</div>
       </div>
-      <button class="btn danger sm" onclick="delStudy(${t.id})">删</button>
+      ${canManage ? `<button class="btn danger sm" onclick="delStudy(${t.id})">删</button>` : ''}
     </div>`;
   });
   html += `</div>`;
@@ -626,7 +639,7 @@ async function renderAdmin() {
     (dData.sessions || []).forEach(s => {
       html += `<div class="list-item"><div><b>${esc(s.device_label)}</b> <span class="badge">${esc(s.role)}</span>
         <div class="sub">${esc(s.member_id)} · ${s.active ? '✅ 有效至 ' + esc(s.expires_at.slice(0, 10)) : '🚫 已吊销'}</div></div>
-        ${s.active ? `<button class="btn danger sm" onclick="revokeDev('${esc(s.session_id)}')">一键吊销</button>` : ''}</div>`;
+        ${s.active ? `<button class="btn danger sm" onclick="revokeDev('${esc(s.device_id)}')">一键吊销</button>` : ''}</div>`;
     });
     html += `</div>`;
   } else {

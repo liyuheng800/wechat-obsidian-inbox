@@ -30,7 +30,7 @@ from knowledge.ingredients import (
 
 # ───────────────────────── Layer 0 隐私硬防线 ─────────────────────────
 
-_PRIVATE_TAG_RE = re.compile(r"(?:^|\s)[#＃]私密(?:\s|$|[，。！？])")
+_PRIVATE_TAG_RE = re.compile(r"(?:^|\s)[#＃]私密(?:\s|$|[，。！？：:;；、,.!?\-])")
 _ID_CARD_RE = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")
 _BANK_CARD_RE = re.compile(r"(?<!\d)(?:62\d{14,17}|4\d{15}|5[1-5]\d{14})(?!\d)")
 _SECRET_WORD_RE = re.compile(r"(?:银行卡密码|支付密码|登录密码|开机密码|PIN码|密码[：:=是]\s*\S{4,})", re.I)
@@ -367,6 +367,48 @@ class FamilyIntent:
             + "、".join(f"{i['name']}{i['quantity']:g}{i['unit']}" for i in items),
         )
 
+    def _build_merged_attendance_action(
+        self,
+        day: date,
+        meal: str,
+        changes: Sequence[Tuple[str, str]],
+    ) -> Optional[Dict[str, Any]]:
+        """把同一餐次多个成员的 absent/present 变更合并到一次排班计算中，避免多次 INSERT OR REPLACE 互相覆盖。"""
+        if not self.hub or not changes:
+            return None
+        monday = day - timedelta(days=day.weekday())
+        slot = next(
+            (s for s in self.hub.identity.resolve_week_schedule(monday) if s.meal_date == day.isoformat() and s.meal_type == meal),
+            None,
+        )
+        if not slot:
+            return None
+        diners = [m.id for m in slot.diners] if slot.enabled else []
+        members_map = self.hub.identity.members_map()
+        for member_id, status in changes:
+            if status == "present":
+                if member_id not in diners and member_id in members_map:
+                    diners.append(member_id)
+            else:
+                diners = [d for d in diners if d != member_id]
+        with self.hub.db.read() as conn:
+            version = conn.execute(
+                "SELECT schedule_ver FROM households WHERE id=?", (self.hub.identity.household_id,)
+            ).fetchone()["schedule_ver"]
+        spec = infer_meal_spec(meal, [members_map[d] for d in diners if d in members_map]) if diners else ""
+        meal_cn = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}.get(meal, meal)
+        names = "、".join(members_map[d].display_name for d in diners if d in members_map) if diners else "不做"
+        return {
+            "kind": "attendance",
+            "date": day.isoformat(),
+            "meal": meal,
+            "diners": diners,
+            "spec": spec,
+            "version": version,
+            "needs_confirmation": True,
+            "summary": f"{day} {meal_cn} 用餐成员调整为：{names}",
+        }
+
     def _build_attendance_action(self, member_id: str, day: date, meal: str, status: str = "absent") -> Optional[Dict[str, Any]]:
         if not self.hub or meal not in ("breakfast", "lunch", "dinner"):
             return None
@@ -443,7 +485,7 @@ class FamilyIntent:
         """
         if not self._remote_enabled():
             return None
-        if is_strict_private_note(text):
+        if is_strict_private_note(text) or is_strict_private_note(ocr):
             return None
 
         tools = list(BASE_TOOLS) + (list(DRAFT_TOOLS) if active_draft else [])
@@ -509,6 +551,8 @@ class FamilyIntent:
         is_question = (text or "").strip().endswith(("?", "？", "吗"))
         today_str = now.date().isoformat()
         actions: List[Dict[str, Any]] = []
+        pending_attendance: Dict[Tuple[date, str], List[Tuple[str, str]]] = {}
+        fallback_to_local = False
 
         for tc in calls:
             args = tc.arguments if isinstance(tc.arguments, dict) else {}
@@ -648,7 +692,7 @@ class FamilyIntent:
                     actions.append(self.inventory(bought_items, snapshot=False))
                 continue
 
-            # ── 4. 排班请假/出席 ──
+            # ── 4. 排班请假/出席（先按餐次聚合，避免同餐多人请假互相覆盖） ──
             if name == "set_meal_attendance":
                 if not actor.can_collaborate_family or not self.hub:
                     continue
@@ -658,6 +702,8 @@ class FamilyIntent:
                 except ValueError:
                     d_obj = now.date()
                 meal = str(args.get("meal") or "dinner")
+                if meal not in ("breakfast", "lunch", "dinner"):
+                    meal = "dinner"
                 st = str(args.get("status") or "absent")
                 target_member = actor.member
                 who = str(args.get("member") or "self").strip()
@@ -666,9 +712,7 @@ class FamilyIntent:
                         if who in (m.id, m.display_name):
                             target_member = m.id
                             break
-                att = self._build_attendance_action(target_member, d_obj, meal, st)
-                if att:
-                    actions.append(att)
+                pending_attendance.setdefault((d_obj, meal), []).append((target_member, st))
                 continue
 
             # ── 5. 极简学习任务清单 ──
@@ -717,21 +761,49 @@ class FamilyIntent:
                     })
                 continue
 
-            # ── 6. 信息查询 ──
+            # ── 6. 信息查询（完整尊重 domain 与 period；未支持域回退本地确定性指令路由） ──
             if name == "query_info":
-                dom = str(args.get("domain") or "")
+                dom = str(args.get("domain") or "").strip().lower()
+                period_raw = str(args.get("period") or "").strip()
                 if dom == "ledger":
+                    from domains.ledger_parse import _period as _ledger_period
+                    start_d, end_d = _ledger_period(period_raw or text, now.date())
+                    shared_flag = bool(re.search(r"家庭|全家|公共账|公账", text or ""))
                     actions.append({
-                        "kind": "ledger_query", "date": today_str, "end_date": today_str,
-                        "text": text, "category": "其他", "shared": False,
-                        "summary": "查看流水", "needs_confirmation": False,
+                        "kind": "ledger_query",
+                        "date": start_d.isoformat(),
+                        "end_date": end_d.isoformat(),
+                        "text": text,
+                        "category": "其他",
+                        "shared": shared_flag,
+                        "summary": f"查看 {start_d.isoformat()} 至 {end_d.isoformat()} 流水",
+                        "needs_confirmation": False,
                     })
                 elif dom == "study" and actor.can_collaborate_family:
+                    q_day = today_str
+                    if "明天" in (period_raw or text):
+                        q_day = (now.date() + timedelta(days=1)).isoformat()
+                    elif "昨天" in (period_raw or text):
+                        q_day = (now.date() - timedelta(days=1)).isoformat()
+                    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_raw):
+                        q_day = period_raw
                     actions.append({
-                        "kind": "study_list", "op": "list", "date": today_str,
-                        "summary": f"查看 {today_str} 学习清单", "needs_confirmation": False,
+                        "kind": "study_list", "op": "list", "date": q_day,
+                        "summary": f"查看 {q_day} 学习清单", "needs_confirmation": False,
                     })
+                elif dom in ("inventory", "menu", "shopping"):
+                    # 厨房读查询由本地确定性快速路由直接执行对应 /库存 /菜单 /采购单，避免变为空列表误归档
+                    fallback_to_local = True
                 continue
+
+        # 合并同餐位多个出席变更后再一次性生成最终排班动作
+        for (d_obj, meal), changes in pending_attendance.items():
+            merged = self._build_merged_attendance_action(d_obj, meal, changes)
+            if merged:
+                actions.append(merged)
+
+        if fallback_to_local and not actions:
+            return None
 
         if uncertain or len(actions) > 1:
             for a in actions:

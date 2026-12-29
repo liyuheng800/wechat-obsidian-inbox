@@ -451,6 +451,7 @@ class Bot:
                     ssl_ctx=SSL_CTX,
                     use_proxy=cfg.use_system_proxy,
                     alert_callback=_notifier.send if _notifier.configured else None,
+                    status_file=BASE_DIR / "status.json",
                 )
             except Exception as e:
                 self.kitchen_init_error = str(e)

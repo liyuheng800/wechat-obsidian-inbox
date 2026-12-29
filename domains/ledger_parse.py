@@ -313,6 +313,22 @@ def _money_in_clause(clause: str, ctx: str, day: date, command: bool, visibility
     return _transaction(kind, day, detail, category, cents, visibility=visibility)
 
 
+_SHARED_NEG_RE = re.compile(r"(?:不是|不算|非|别记|不要记|不记|别算)(?:家庭)?(?:公共账|公账|家庭账)|私账|个人账|仅自己")
+_SHARED_FALSE_POS_RE = re.compile(r"家用(?:电器|车|汽车|纸|梯|工具|版|款|电脑|空调|冰箱|洗衣机|净水器|投影|路由器|监控)")
+_SHARED_POS_RE = re.compile(r"(?:家庭公共|家庭公账|公共账|记公账|算公账|公账|家庭账)")
+
+
+def _clause_visibility(part: str, ctx: str = "") -> str:
+    """分句级判定账本可见性：显式否定或含家用电器等普通商品名一律 private，仅明确声明公账的分句设为 shared。"""
+    blob = f"{ctx}{part}"
+    if _SHARED_NEG_RE.search(blob):
+        return "private"
+    cleaned = _SHARED_FALSE_POS_RE.sub("", blob)
+    if _SHARED_POS_RE.search(cleaned):
+        return "shared"
+    return "private"
+
+
 def parse_ledger(text: str, now: datetime) -> list[dict]:
     today = now.date()
     norm = unicodedata.normalize("NFKC", text).strip().rstrip("。!！")
@@ -337,7 +353,6 @@ def parse_ledger(text: str, now: datetime) -> list[dict]:
                 return []
 
     s = re.sub(r"\s+", "", norm)
-    visibility = "shared" if re.search(r"(?:家庭公共|公共账|公账|记公账|家用)", s) else "private"
     query = (cmd and cmd[1] in ("查账", "流水", "家庭账")) or (
         not cmd and re.search(r"(?:花了?多少|花了?几|支出多少|消费(?:了)?多少|收入多少|查账|查(?:看)?(?:我的)?流水|干了什么|做了什么|做了哪些事|做了啥|干了啥|账单|开销多少)", s)
     )
@@ -361,12 +376,12 @@ def parse_ledger(text: str, now: datetime) -> list[dict]:
             s = s[3:]
         if _PERIOD.search(s) and not _DATE.search(s) and _FINANCE.search(s):
             return [clarify("这是哪天发生的？请说具体日期。", today, s)]
-        return _parse_statements(s, today, bool(cmd), visibility=visibility)
+        return _parse_statements(s, today, bool(cmd))
     except (ValueError, OverflowError):
         return [clarify("请核对日期、账目编号和具体人民币金额。", today, s)]
 
 
-def _parse_statements(s: str, today: date, command: bool, *, visibility: str = "private") -> list[dict]:
+def _parse_statements(s: str, today: date, command: bool) -> list[dict]:
     if re.search(r"[0-9],[0-9]", s):
         return [clarify("请分别说清楚金额，暂未计入。", today, s)]
     actions = []
@@ -410,8 +425,11 @@ def _parse_statements(s: str, today: date, command: bool, *, visibility: str = "
                 return [clarify("分项和合计不一致，请分别核对。", day, s)]
             continue
 
-        a = _money_in_clause(part, ctx, day, command, visibility=visibility)
+        clause_vis = _clause_visibility(part, ctx)
+        a = _money_in_clause(part, ctx, day, command, visibility=clause_vis)
         if a:
+            if clause_vis == "shared":
+                a["needs_confirmation"] = True
             actions.append(a)
             ctx = ""
         elif re.search("买了|买菜|购物|打车|车费|坐车|吃饭", part):

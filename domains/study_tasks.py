@@ -152,13 +152,20 @@ class StudyTasksService:
             res["due_date"] = res["task_date"]
             return res
 
-    def pwa_delete_task(self, task_id: int) -> bool:
+    def pwa_delete_task(self, task_id: int) -> Optional[str]:
+        """删除学习任务并返回其所属日期（便于同步投影 Obsidian）。"""
         with self.db.tx() as conn:
-            cur = conn.execute(
+            row = conn.execute(
+                "SELECT task_date FROM study_tasks WHERE household_id=? AND id=?",
+                (self.hid, int(task_id)),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
                 "DELETE FROM study_tasks WHERE household_id=? AND id=?",
                 (self.hid, int(task_id)),
             )
-            return cur.rowcount > 0
+            return str(row["task_date"])
 
     def list_tasks(self, task_date: str, *, conn: Optional[sqlite3.Connection] = None) -> List[Dict[str, Any]]:
         sql = """SELECT id, household_id, task_date, title, subject, status, source,

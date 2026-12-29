@@ -464,9 +464,10 @@ class LedgerService:
         with self.db.read() as conn:
             scope = self._scope(conn, member_id)
             if view == "shared":
+                # 共享视图严格仅返回获准汇总字段，绝不把原始私密原话 r.evidence 暴露给其他家庭成员
                 rows = conn.execute(
                     """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
-                              r.amount_cents, r.evidence, r.visibility, r.created_at
+                              r.amount_cents, r.category AS evidence, 'shared' AS visibility, r.created_at
                        FROM ledger_records_v3 r
                        LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
                        WHERE r.household_id=? AND (r.visibility='shared' OR r.shared=1) AND r.active=1
@@ -522,14 +523,15 @@ class LedgerService:
 
         for item in days:
             day = _iso(item["day"])
-            # 先在短读事务内拉取当日报表快照，绝不在 SQLite 写锁内执行慢速磁盘/网盘 IO
+            # 先在短读事务内拉取当日报表快照与当前 generation，绝不在 SQLite 写锁内执行慢速磁盘/网盘 IO
             with self.db.read() as conn:
-                still_pending = conn.execute(
-                    "SELECT 1 FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=?",
+                pending_row = conn.execute(
+                    "SELECT generation FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=?",
                     (*scope, day),
                 ).fetchone()
-                if not still_pending:
+                if not pending_row:
                     continue
+                captured_gen = int(pending_row["generation"])
                 report = self._report(conn, scope, day, day, full=True)
             try:
                 written = write_day(Path(vault_root), scope, day, report)
@@ -542,10 +544,11 @@ class LedgerService:
                     f"{type(exc).__name__}: {exc}",
                 )
                 continue
+            # 仅当 generation 仍与快照一致时才清理队列，防止删掉写盘期间并发新记的账目投影需求
             with self.db.tx() as conn:
                 conn.execute(
-                    "DELETE FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=?",
-                    (*scope, day),
+                    "DELETE FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=? AND generation=?",
+                    (*scope, day, captured_gen),
                 )
             paths.append(written)
 

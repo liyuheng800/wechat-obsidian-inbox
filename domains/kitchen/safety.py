@@ -151,7 +151,7 @@ SAFE_SPLIT_RE = re.compile(
     r"(?:先盛|先分|另盛|分盛|单独).{0,12}(?:孩子|小孩|老幼|宝宝|儿童|免辣|清淡|小朋友)"
     r"|(?:孩子|小孩|老幼|宝宝|儿童|小朋友).{0,8}(?:免辣|不放辣|不加辣|单独盛)"
 )
-_NEGATION_STRIP_RE = re.compile(r"(?:未放|不放|不含|无|没有|免|去)(?:任何)?[\u4e00-\u9fa5]{1,6}")
+_NEGATION_STRIP_RE = re.compile(r"(?:未放|不放|不含|未加|不加|无|没有|免放|免加)(?:任何)?[\u4e00-\u9fa5]{1,4}")
 
 
 def _strip_negated_phrases(text: str) -> str:
@@ -167,8 +167,8 @@ def _match_term_in_text(term: str, haystack: str) -> bool:
     return term in cleaned
 
 
-def forbidden_term(member: MemberProfile, contents: str) -> str:
-    """单向食安/过敏原校验（只扫描菜名+配料+步骤，严禁扫描 elder_kid_tip）。"""
+def forbidden_term(member: MemberProfile, contents: str, *, allow_negation_strip: bool = True) -> str:
+    """单向食安/过敏原校验（结构化菜名与配料严禁做否定词剥离，步骤文本仅剥离明确免除短语，严禁扫描 elder_kid_tip）。"""
     constraints = list(member.allergies)
     notes = member.dietary_notes or ""
     for phrase in re.findall(r"(?:不吃|禁食|忌食|不能吃|不碰|不要吃|不要|忌)[：:]?([^，。；;\s]+)", notes):
@@ -176,7 +176,8 @@ def forbidden_term(member: MemberProfile, contents: str) -> str:
     if "素食" in notes or "吃素" in notes:
         constraints.extend(("猪肉", "牛肉", "鸡肉", "羊肉", "海鲜"))
 
-    haystack = _strip_negated_phrases(re.sub(r"\s+", "", contents))
+    compact = re.sub(r"\s+", "", contents)
+    haystack = _strip_negated_phrases(compact) if allow_negation_strip else compact
     for raw_term in constraints:
         term = raw_term.strip().rstrip("类")
         if not term:
@@ -203,16 +204,19 @@ def check_dish_safety(
 ) -> Optional[str]:
     """
     双层食安门禁统一判定（单道菜粒度）：
-    1. 过敏原与忌口：严禁扫描 meal_tip，仅扫描 菜名 + 配料 + 步骤；
+    1. 过敏原与忌口：严禁扫描 meal_tip；先对结构化菜名+配料表做零剥离强校验，再对步骤文本做安全校验；
     2. 辣味门禁：有儿童或 avoid_spicy 成员时拦截所有辛辣菜品（除非该菜步骤或定向贴士明确先盛出免辣份）；
     3. 6 岁及以下儿童细刺鱼类与整颗坚果硬拦截。
     """
     steps_txt = " ".join(str(s) for s in (steps or []))
     ing_txt = " ".join(str(i) for i in (ingredient_names or []))
-    per_dish_blob = f"{dish_name} {ing_txt} {steps_txt}"
+    structured_blob = f"{dish_name} {ing_txt}"
+    per_dish_blob = f"{structured_blob} {steps_txt}"
 
     for diner in slot.diners:
-        alg = forbidden_term(diner, per_dish_blob)
+        alg = forbidden_term(diner, structured_blob, allow_negation_strip=False)
+        if not alg:
+            alg = forbidden_term(diner, steps_txt, allow_negation_strip=True)
         if alg:
             return f"{slot.meal_date} {slot.meal_cn} 的《{dish_name}》与 {diner.display_name} 的过敏原或禁用项冲突：{alg}"
 

@@ -137,8 +137,9 @@ class RecipeVisualLibrary:
         step_title: str,
         ingredients: Sequence[str] = (),
     ) -> Dict[str, Any]:
-        """读取已有步骤图记录；若不存在或文件丢失，立即生成 PIL 降级卡并写入数据库。"""
+        """读取已有步骤图记录；始终以当前菜单的 step_title 为权威文本，步骤内容变化时自动重绘降级卡避免显示过时指引。"""
         slug = recipe_slug(dish_name)
+        prompt_sig = _prompt_hash(build_step_prompt(dish_name, int(step_index), step_title, ingredients))
         with self.db.read() as conn:
             row = conn.execute(
                 "SELECT * FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
@@ -146,27 +147,40 @@ class RecipeVisualLibrary:
             ).fetchone()
         if row:
             abs_p = self._rel_to_abs(row["image_path"])
+            same_content = (row["step_title"] == step_title) and (not row["prompt_hash"] or row["prompt_hash"] == prompt_sig)
             if abs_p.exists() and abs_p.stat().st_size > 32:
-                return dict(row)
+                # user_photo 永久保留图片，但文字始终以当前菜单步骤为权威
+                if row["source"] == "user_photo":
+                    res = dict(row)
+                    res["step_title"] = step_title
+                    return res
+                # ai_generated 或 pil_fallback 只有在内容哈希一致时才直接复用，否则重绘新降级卡防安全指引过时
+                if same_content:
+                    return dict(row)
 
-        rel_path = f"{slug}/step-{int(step_index)}.webp"
+        rel_path = f"{slug}/step-{int(step_index)}-card-{prompt_sig[:8]}.webp"
         abs_p = self._rel_to_abs(rel_path)
         self.render_pil_fallback_card(
             dish_name, int(step_index), int(total_steps), step_title, ingredients, out_path=abs_p
         )
         now_iso = self.db.now_iso()
         with self.db.tx() as conn:
+            cur = conn.execute(
+                "SELECT source, image_path FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
+                (slug, int(step_index)),
+            ).fetchone()
+            if cur and cur["source"] == "user_photo":
+                res = dict(conn.execute(
+                    "SELECT * FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
+                    (slug, int(step_index)),
+                ).fetchone())
+                res["step_title"] = step_title
+                return res
             conn.execute(
-                """INSERT INTO recipe_visual_steps(
+                """INSERT OR REPLACE INTO recipe_visual_steps(
                    recipe_slug, step_index, step_title, image_path, source, prompt_hash, created_at)
-                   VALUES (?, ?, ?, ?, 'pil_fallback', '', ?)
-                   ON CONFLICT(recipe_slug, step_index) DO UPDATE SET
-                   step_title = excluded.step_title,
-                   image_path = excluded.image_path,
-                   source = CASE WHEN recipe_visual_steps.source IN ('user_photo', 'ai_generated')
-                                 THEN recipe_visual_steps.source ELSE 'pil_fallback' END,
-                   created_at = excluded.created_at""",
-                (slug, int(step_index), step_title, rel_path, now_iso),
+                   VALUES (?, ?, ?, ?, 'pil_fallback', ?, ?)""",
+                (slug, int(step_index), step_title, rel_path, prompt_sig, now_iso),
             )
             saved = conn.execute(
                 "SELECT * FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
@@ -201,7 +215,7 @@ class RecipeVisualLibrary:
         if not image_bytes or len(image_bytes) > 12 * 1024 * 1024:
             raise ValueError("图片为空或超出 12MB 大小限制")
         slug = recipe_slug(dish_name)
-        rel_path = f"{slug}/step-{int(step_index)}.webp"
+        rel_path = f"{slug}/step-{int(step_index)}-user.webp"
         abs_p = self._rel_to_abs(rel_path)
         abs_p.parent.mkdir(parents=True, exist_ok=True)
         with Image.open(io.BytesIO(image_bytes)) as im:
@@ -236,40 +250,62 @@ class RecipeVisualLibrary:
         total_steps: int = 3,
         quality: str = "low",
         size: str = "1024x1024",
+        raise_on_ai_error: bool = False,
     ) -> Dict[str, Any]:
         """
         为缺失步骤异步调用 OpenAI Image (`gpt-image-2`) 生成步骤图并转 WebP 永久缓存：
-        - 若已有 `user_photo` 或有效 `ai_generated`，直接命中缓存返回（$0 成本）；
-        - 若 AI 未配置或失败，自动安全降级至 PIL 步骤图卡。
+        - user_photo 与 AI 图使用完全独立的不可变文件路径，绝不互相覆写磁盘文件；
+        - 仅当内容哈希与当前步骤一致时才命中 ai_generated 缓存；
+        - 后台任务传入 raise_on_ai_error=True 时，AI 异常将向上抛出以触发退避重试与死信，绝不误标成功永久锁死重试。
         """
         slug = recipe_slug(dish_name)
+        prompt = build_step_prompt(dish_name, int(step_index), step_title, ingredients)
+        p_hash = _prompt_hash(prompt)
         with self.db.read() as conn:
             existing = conn.execute(
                 "SELECT * FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
                 (slug, int(step_index)),
             ).fetchone()
-        if existing and existing["source"] in ("user_photo", "ai_generated"):
+        if existing:
             abs_p = self._rel_to_abs(existing["image_path"])
             if abs_p.exists() and abs_p.stat().st_size > 32:
-                res = dict(existing)
-                res["cache_hit"] = True
-                res["url"] = f"/recipe_media/{res['image_path']}"
-                return res
+                if existing["source"] == "user_photo":
+                    res = dict(existing)
+                    res["step_title"] = step_title
+                    res["cache_hit"] = True
+                    res["url"] = f"/recipe_media/{res['image_path']}"
+                    return res
+                if existing["source"] == "ai_generated" and existing["prompt_hash"] == p_hash:
+                    res = dict(existing)
+                    res["cache_hit"] = True
+                    res["url"] = f"/recipe_media/{res['image_path']}"
+                    return res
 
-        if not self.ai or not hasattr(self.ai, "generate_image"):
+        has_img_provider = bool(
+            self.ai
+            and hasattr(self.ai, "generate_image")
+            and (
+                not hasattr(self.ai, "providers")
+                or any(
+                    getattr(p, "is_configured", lambda: False)()
+                    and "image" in getattr(p, "capabilities", set())
+                    for p in getattr(self.ai, "providers", [])
+                )
+            )
+        )
+        if not has_img_provider:
             rec = self.ensure_step_fallback(dish_name, step_index, total_steps, step_title, ingredients)
             rec["cache_hit"] = False
             rec["url"] = f"/recipe_media/{rec['image_path']}"
             return rec
 
-        prompt = build_step_prompt(dish_name, int(step_index), step_title, ingredients)
-        p_hash = _prompt_hash(prompt)
         try:
             img_res = await self.ai.generate_image(prompt, size=size, quality=quality, task_name="recipe_step_image")
             raw_bytes = img_res.image_bytes
             if not raw_bytes:
                 raise ValueError("AI 生图返回空数据")
-            rel_path = f"{slug}/step-{int(step_index)}.webp"
+            # 使用独立不可变路径，绝不覆写并发上传的 user_photo 文件
+            rel_path = f"{slug}/step-{int(step_index)}-ai-{p_hash[:8]}.webp"
             abs_p = self._rel_to_abs(rel_path)
             abs_p.parent.mkdir(parents=True, exist_ok=True)
             with Image.open(io.BytesIO(raw_bytes)) as im:
@@ -281,17 +317,20 @@ class RecipeVisualLibrary:
 
             now_iso = self.db.now_iso()
             with self.db.tx() as conn:
-                # 再次检查防止并发期间用户上传了实拍图
+                conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute(
                     "SELECT source FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
                     (slug, int(step_index)),
                 ).fetchone()
                 if cur and cur["source"] == "user_photo":
+                    # 并发期间用户上传了实拍图：清理刚生成的孤立 AI 图，保留用户实拍图
+                    abs_p.unlink(missing_ok=True)
                     row = conn.execute(
                         "SELECT * FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
                         (slug, int(step_index)),
                     ).fetchone()
                     res = dict(row)
+                    res["step_title"] = step_title
                     res["cache_hit"] = True
                     res["url"] = f"/recipe_media/{res['image_path']}"
                     return res
@@ -310,6 +349,8 @@ class RecipeVisualLibrary:
             res["url"] = f"/recipe_media/{res['image_path']}"
             return res
         except Exception as exc:
+            if raise_on_ai_error:
+                raise
             log.info("步骤图 AI 生成降级为 PIL 卡片 (%s): %s", type(exc).__name__, dish_name)
             rec = self.ensure_step_fallback(dish_name, step_index, total_steps, step_title, ingredients)
             rec["cache_hit"] = False
@@ -317,7 +358,7 @@ class RecipeVisualLibrary:
             return rec
 
     def enqueue_missing_steps_for_bundle(self, job_runner: Any, bundle: Dict[str, Any], *, conn: Any = None) -> int:
-        """为菜单中缺失真实步骤图的菜谱步骤幂等入队 `recipe_step_image` 后台任务。"""
+        """为菜单中缺失真实步骤图（或步骤内容已变）的菜谱幂等入队 `recipe_step_image` 后台任务，并允许重新调度曾降级的任务。"""
         enqueued = 0
         seen = set()
         for it in bundle.get("items") or []:
@@ -329,23 +370,27 @@ class RecipeVisualLibrary:
                 steps = [str(s).strip() for s in (dish.get("steps") or []) if str(s).strip()]
                 ings = [str(i.get("name") or "").strip() for i in (dish.get("ingredients") or []) if i.get("name")]
                 for idx, step_title in enumerate(steps, start=1):
-                    key = (slug, idx)
+                    p_hash = _prompt_hash(build_step_prompt(dish_name, idx, step_title, ings))
+                    key = (slug, idx, p_hash)
                     if key in seen:
                         continue
                     seen.add(key)
-                    # 已存在真实步骤图（ai_generated / user_photo）则跳过不入队
                     with self.db.read() as rconn:
                         row = rconn.execute(
-                            "SELECT source, image_path FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
+                            "SELECT source, image_path, prompt_hash FROM recipe_visual_steps WHERE recipe_slug = ? AND step_index = ?",
                             (slug, idx),
                         ).fetchone()
-                    if row and row["source"] in ("user_photo", "ai_generated"):
+                    if row and row["source"] == "user_photo":
+                        abs_p = self._rel_to_abs(row["image_path"])
+                        if abs_p.exists() and abs_p.stat().st_size > 32:
+                            continue
+                    if row and row["source"] == "ai_generated" and row["prompt_hash"] == p_hash:
                         abs_p = self._rel_to_abs(row["image_path"])
                         if abs_p.exists() and abs_p.stat().st_size > 32:
                             continue
                     job_runner.enqueue(
                         "recipe_step_image",
-                        f"step_img:{slug}:{idx}",
+                        f"step_img:{slug}:{idx}:{p_hash[:8]}",
                         {
                             "dish_name": dish_name,
                             "step_index": idx,
@@ -354,6 +399,7 @@ class RecipeVisualLibrary:
                             "ingredients": ings,
                         },
                         max_attempts=2,
+                        reopen_done=True,
                         conn=conn,
                     )
                     enqueued += 1
