@@ -25,6 +25,8 @@ big_file_mb = 50       # 超过这个大小（MB）的视频等大文件不放�
 [monitor]
 daily_report_hour = 8  # 每天几点后发日报
 min_free_gb = 10       # 硬盘剩余空间低于多少 GB 告警
+watchdog_interval_seconds = 30  # 30 秒高实时 Watchdog 探活周期
+dead_man_switch_url = ""        # 可选外部死人开关（如 Healthchecks.io ping URL），断电/断网自动告警
 
 [weixin]
 # 扫码绑定的那个微信默认就有权限，这里只需要填“额外”允许的用户（一般留空）
@@ -134,7 +136,7 @@ dietary_notes = "无特殊忌口，喜欢微辣"
 [[members]]
 id = "wife"
 name = "老婆"
-role = "member"
+role = "member"    # 改为 "co_admin" 即可开启 V3.1 夫妻共入口（协同厨房/学习/家庭公共账，私账完全隔离）
 age_group = "adult"
 dietary_notes = "均衡清淡"
 
@@ -154,15 +156,48 @@ age_group = "child"
 child_age_years = 3
 dietary_notes = "免辣、鱼肉必须无刺去骨、每周安排补钙补铁高蛋白食材"
 
-# 信息原文只交本地，外部规划仅接受白名单字段。启用 API 还需配置价表与两个正数预算。
+# 信息原文默认仅走本地；开启 allow_remote_intent + allow_api 后启用 Layer 1 OpenAI Parallel Tool Calling 主力路由（#私密 强制 0 字节外发）。
 [ai.policy]
 allow_cli = false
 allow_api = false
+allow_remote_intent = false
 meal_candidates = false
 # 整周菜单直接使用本地家常模板，避免长推理占用语音处理的模型。默认仍优先使用模型。
 template_weekly_menu = false
 monthly_budget_cny = 0
 per_call_budget_cny = 0
+monthly_budget_usd = 90.0   # 远程美元硬顶熔断额度（$100 预算中保留 $10 安全余量）
+warn_budget_usd = 75.0      # 达到 $75 自动推送预警
+per_call_budget_usd = 0.50  # 单次调用美元上限
+
+# V3.1 远程主力：原生 OpenAI API（支持独立代理，微信直连不受影响）
+[ai.openai_api]
+enabled = false
+base_url = "https://api.openai.com/v1"
+api_key = ""                # 或通过环境变量 OPENAI_API_KEY 注入（严禁提交到 Git）
+use_system_proxy = true     # 微信/企微保持全局直连，仅 OpenAI 接口独立走系统代理
+proxy_url = ""              # 可选显式代理，如 "http://127.0.0.1:7890"
+text_model = "gpt-5.4-mini"
+vision_model = "gpt-4.1"
+audio_model = "gpt-4o-mini-transcribe"
+image_model = "gpt-image-2"
+input_usd_per_million = 0.40
+output_usd_per_million = 1.60
+image_usd_per_call = 0.02
+price_version = "2026-v31"
+
+# 可选远程备胎：Anthropic Claude API
+[ai.claude_api]
+enabled = false
+base_url = "https://api.anthropic.com/v1"
+api_key = ""
+use_system_proxy = true
+proxy_url = ""
+text_model = "claude-sonnet-4-5"
+vision_model = "claude-sonnet-4-5"
+input_usd_per_million = 3.00
+output_usd_per_million = 15.00
+price_version = "2026-v31"
 
 [ai.local_ollama]
 enabled = true
@@ -202,6 +237,7 @@ max_tokens = 512
 shopping_member_ids = []  # 如 ["me"]，仅提醒已绑定 WxPusher UID 的成人负责人
 shopping_reminder_time = "08:00"
 allow_online_tts = false  # 默认仅本机合成语音
+async_publish = false     # 生产部署推荐改为 true：/定稿 <200ms 秒回，由 SQLite background_jobs 后台异步渲染与推送
 web_enabled = true
 web_host = "127.0.0.1"
 web_port = 8765

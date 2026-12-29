@@ -43,7 +43,7 @@ SUBJECT_PATTERNS = (
 _NOISE_LINE_RE = re.compile(
     r"(?:没有作业|无书面作业|暂无作业|不布置作业|作业已取消|不用做|免做|"
     r"完成后(?:请)?打卡|请(?:各位)?家长(?:签字|督促|群里打卡|接龙)|"
-    r"收到请回复|辛苦家长|谢谢配合|通知如下|各位家长(?:好|晚上好|下午好)|"
+    r"收到请回复|辛苦家长|谢谢配合|通知如下|作业通知|各位家长(?:好|晚上好|下午好)|"
     r"^群公告|^温馨提示|^友情提示|^[0-9]{1,2}:[0-9]{2}$)"
 )
 _STUDY_TRIGGER_RE = re.compile(
@@ -102,6 +102,63 @@ class StudyTasksService:
         ).fetchone()
         if not row or row["age_group"] == "child" or row["role"] not in ("admin", "co_admin", "member"):
             raise PermissionError("仅家庭成年成员可管理学习任务清单。")
+
+    def pwa_list_tasks(self, task_date: Optional[str] = None, *, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        """供 PWA 端读取学习任务清单（默认当日，可按 status 过滤）。"""
+        d_str = task_date or date.today().isoformat()
+        tasks = self.list_tasks(d_str)
+        if status in ("todo", "done"):
+            tasks = [t for t in tasks if t["status"] == status]
+        for t in tasks:
+            t["due_date"] = t["task_date"]
+        return tasks
+
+    def pwa_add_task(self, title: str, *, subject: str = "其他", due_date: Optional[str] = None, created_by: str = "me") -> Dict[str, Any]:
+        """供 PWA 已鉴权会话（含管理员授权的帮手）新增学习任务。"""
+        d_str = due_date or date.today().isoformat()
+        clean_title = str(title or "").strip()[:120]
+        if not clean_title:
+            raise ValueError("任务标题不能为空")
+        subj = str(subject or "").strip() or infer_subject(clean_title)
+        now = self.db.now_iso()
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                """INSERT INTO study_tasks(household_id, task_date, title, subject, status, source, created_by, created_at, completed_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'todo', 'pwa', ?, ?, '', ?)""",
+                (self.hid, d_str, clean_title, subj, created_by, now, now),
+            )
+            tid = int(cur.lastrowid)
+        return {"id": tid, "task_date": d_str, "due_date": d_str, "title": clean_title, "subject": subj, "status": "todo"}
+
+    def pwa_toggle_task(self, task_id: int) -> Optional[Dict[str, Any]]:
+        """供 PWA 已鉴权会话一键打勾/取消打勾学习任务。"""
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM study_tasks WHERE household_id=? AND id=?",
+                (self.hid, int(task_id)),
+            ).fetchone()
+            if not row:
+                return None
+            new_status = "done" if row["status"] != "done" else "todo"
+            now = self.db.now_iso()
+            completed_at = now if new_status == "done" else ""
+            conn.execute(
+                "UPDATE study_tasks SET status=?, completed_at=?, updated_at=? WHERE household_id=? AND id=?",
+                (new_status, completed_at, now, self.hid, int(task_id)),
+            )
+            res = dict(row)
+            res["status"] = new_status
+            res["completed_at"] = completed_at
+            res["due_date"] = res["task_date"]
+            return res
+
+    def pwa_delete_task(self, task_id: int) -> bool:
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM study_tasks WHERE household_id=? AND id=?",
+                (self.hid, int(task_id)),
+            )
+            return cur.rowcount > 0
 
     def list_tasks(self, task_date: str, *, conn: Optional[sqlite3.Connection] = None) -> List[Dict[str, Any]]:
         sql = """SELECT id, household_id, task_date, title, subject, status, source,

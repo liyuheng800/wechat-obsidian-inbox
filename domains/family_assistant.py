@@ -80,8 +80,32 @@ class FamilyAssistant:
         self.ledger = LedgerService(self.db, hid)
         self.study = StudyTasksService(self.db, hid)
         self.intent = FamilyIntent(hub, self.ai, self.ledger, self.study, cfg.family_assistant)
+        if self.hub and hasattr(self.hub, "web_server"):
+            self.hub.web_server.family_store = self.store
+            self.hub.web_server.ledger = self.ledger
+            self.hub.web_server.study = self.study
+            self.hub.web_server.draft_executor = self._execute_pwa_draft
         self._locks: Dict[str, asyncio.Lock] = {}
         self._listed: Dict[str, tuple] = {}
+
+    def _execute_pwa_draft(self, draft: dict, approver_member_id: str) -> str:
+        """PWA 首页点击“确认写入”时，复用与微信端同一套原子提交逻辑。"""
+        actions = json.loads(draft.get("actions") or "[]")
+        if not actions:
+            raise ValueError("草稿动作列表为空")
+        member_id = str(draft.get("member") or approver_member_id)
+        actor = Actor(
+            household=self.identity.hid,
+            member=member_id,
+            channel=self.identity.channel,
+            account=str(draft.get("account") or member_id),
+            owner=(member_id == self.identity.owner_id),
+            role="admin" if member_id == self.identity.owner_id else "co_admin",
+        )
+        now = datetime.now()
+        pwa_source = f"pwa_approve:{draft['source']}:{int(now.timestamp())}"
+        self.store.receive(actor, pwa_source, "pwa", now)
+        return self._commit(actor, pwa_source, actions, now, draft=draft)
 
     async def dispatch(self, uid, owner, instance, mid, modality, now, load, legacy, reply):
         actor = self.identity.resolve(uid, owner, instance)

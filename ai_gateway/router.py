@@ -580,10 +580,11 @@ class AdaptiveAIRouter:
         size: str = "1024x1024",
         quality: str = "low",
         timeout_seconds: float = 90.0,
+        task_name: str = "recipe_step_image",
     ) -> ImageGenerationResult:
         """调用支持图像生成的远程供应商（OpenAI gpt-image-2），并自动按美元桶扣减。"""
         request_id, task_id = current_request(), uuid.uuid4().hex
-        task = TaskProfile(task_name="recipe_step_image", modality="image", total_timeout_seconds=timeout_seconds)
+        task = TaskProfile(task_name=task_name, modality="image", total_timeout_seconds=timeout_seconds)
         candidates = self.score_candidates(task, remote_direct=True, prefer_remote_first=True)
         for _, _, provider in candidates:
             if not hasattr(provider, "generate_image"):

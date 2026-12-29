@@ -1,0 +1,1043 @@
+"""V3.1 多角色家庭 PWA 完整 Web 服务器（含强 RBAC、行级隔离、内网限定与向后兼容 /m/<token>）。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hmac
+import json
+import logging
+import mimetypes
+import os
+import re
+import threading
+import uuid
+from datetime import date, datetime
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set
+from urllib.parse import parse_qs, unquote, urlparse
+
+from core.identity import SessionManager, SessionPrincipal
+from core.observability import GLOBAL_METRICS, build_healthz_payload, new_trace_id
+from domains.recipe_visuals import recipe_slug
+from elder_delivery.web_server import LOOPBACK_HOSTS, render_elder_menu_html
+from web.pwa_assets import PWA_APP_HTML, PWA_SW_JS, build_pwa_manifest
+from web.security import PooledHTTPServer, RateLimiter, SECURITY_HEADERS, is_internal_request
+
+mimetypes.add_type("audio/mp4", ".m4a")
+mimetypes.add_type("video/mp4", ".mp4")
+mimetypes.add_type("image/webp", ".webp")
+log = logging.getLogger("kb-bot")
+
+SESSION_COOKIE_NAME = "fhub_session"
+MAX_JSON_BODY_BYTES = 16 * 1024 * 1024  # 允许用户上传 12MB 实拍图（含 base64 开销）
+
+
+class FamilyPWAServer:
+    """
+    家庭数字生活管家 V3.1 统一 Web 服务器：
+    - 使用有界线程池 PooledHTTPServer(max_workers=16, socket_timeout=15s)；
+    - 全站强制 CSP / nosniff / DENY / no-referrer 安全响应头与滑动窗口 Rate Limit；
+    - 完整支持 Magic Ticket -> HttpOnly + SameSite=Strict (+Secure) 会话 Cookie；
+    - 全部 REST API 服务端强制 RBAC + 行级隔离，管理与监控端点严格限内网访问；
+    - 100% 兼容原有 /m/<token>、/healthz、/metrics 与 ElderMenuWebServer 全部公开方法。
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        media_cache_root: Path,
+        token_getter: Callable[[], str],
+        bundle_getter: Callable[[], Optional[Dict[str, Any]]],
+        household_name_getter: Callable[[], str],
+        allowed_media_getter: Optional[Callable[[], Set[str]]] = None,
+        public_base_url: str = "",
+        delivery_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        db: Any = None,
+        status_file: Optional[Path] = None,
+        *,
+        sessions: Optional[SessionManager] = None,
+        controller: Any = None,
+        ledger: Any = None,
+        study: Any = None,
+        family_store: Any = None,
+        draft_executor: Optional[Callable[[Dict[str, Any], str], str]] = None,
+        rate_limit_per_min: int = 180,
+        auth_rate_limit_per_min: int = 30,
+        max_workers: int = 16,
+        socket_timeout: float = 15.0,
+    ):
+        clean_host = (host or "127.0.0.1").strip().lower()
+        if clean_host not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"安全限制：家庭 Web 服务只能绑定回环地址 {sorted(LOOPBACK_HOSTS)}，拒绝绑定 {host!r}"
+            )
+        self.host = clean_host
+        self.port = int(port)
+        self.media_cache_root = Path(media_cache_root).expanduser().resolve()
+        self.token_getter = token_getter
+        self.bundle_getter = bundle_getter
+        self.household_name_getter = household_name_getter
+        self.allowed_media_getter = allowed_media_getter
+        self.public_base_url = public_base_url.rstrip("/")
+        self.delivery_getter = delivery_getter
+        self.db = db
+        self.status_file = status_file
+        self.sessions = sessions
+        self.controller = controller
+        self.ledger = ledger
+        self.study = study
+        self.family_store = family_store
+        self.draft_executor = draft_executor
+        self.rate_limiter = RateLimiter(default_limit=rate_limit_per_min, window_seconds=60.0)
+        self.auth_rate_limit = int(auth_rate_limit_per_min)
+        self.max_workers = max(4, int(max_workers))
+        self.socket_timeout = float(socket_timeout)
+        self._httpd: Optional[PooledHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._httpd is not None
+
+    @property
+    def bound_port(self) -> int:
+        return self._httpd.server_port if self._httpd else self.port
+
+    @property
+    def has_public_url(self) -> bool:
+        if not self.public_base_url:
+            return False
+        p = urlparse(self.public_base_url)
+        return bool(p.scheme in ("http", "https") and p.hostname and p.hostname not in LOOPBACK_HOSTS)
+
+    def local_base_url(self) -> str:
+        return f"http://{self.host}:{self.bound_port}"
+
+    def local_elder_menu_url(self) -> str:
+        tok = self.token_getter()
+        return f"http://{self.host}:{self.bound_port}/m/{tok}"
+
+    def public_elder_menu_url(self) -> str:
+        if not self.has_public_url:
+            return ""
+        tok = self.token_getter()
+        return f"{self.public_base_url}/m/{tok}"
+
+    def elder_menu_url(self) -> str:
+        return self.public_elder_menu_url() or self.local_elder_menu_url()
+
+    def public_or_local_video_url(self, video_rel: str) -> str:
+        if not video_rel:
+            return ""
+        return f"{self.elder_menu_url()}/media/{video_rel}"
+
+    def build_ticket_url(self, ticket: str) -> str:
+        base = self.public_base_url if self.has_public_url else self.local_base_url()
+        return f"{base}/auth/ticket/{ticket}"
+
+    def _collect_allowed_rel_paths(self, scoped: Optional[Dict[str, Any]] = None) -> Set[str]:
+        if scoped is None and self.allowed_media_getter is not None:
+            return self.allowed_media_getter()
+        b = scoped if scoped is not None else self.bundle_getter()
+        allowed: Set[str] = set()
+        if b:
+            if b.get("video_path"):
+                allowed.add(str(b["video_path"]))
+            for it in b.get("items") or []:
+                if it.get("image_path"):
+                    allowed.add(str(it["image_path"]))
+                if it.get("audio_path"):
+                    allowed.add(str(it["audio_path"]))
+        return allowed
+
+    def _run_coro(self, coro: Any) -> Any:
+        return asyncio.run(coro)
+
+    def start(self) -> None:
+        if self._httpd is not None:
+            return
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _client_ip(self) -> str:
+                return (self.client_address[0] if self.client_address else "").strip() or "127.0.0.1"
+
+            def _is_internal(self) -> bool:
+                return is_internal_request(
+                    self._client_ip(),
+                    self.headers.get("X-Forwarded-For", ""),
+                    self.headers.get("X-Real-IP", ""),
+                )
+
+            def _is_https_request(self) -> bool:
+                proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+                return proto == "https" or outer.public_base_url.startswith("https://")
+
+            def _safe_write(self, payload: bytes) -> bool:
+                try:
+                    self.wfile.write(payload)
+                    return True
+                except (BrokenPipeError, ConnectionResetError):
+                    return False
+
+            def _send_sec_headers(self) -> None:
+                for k, v in SECURITY_HEADERS.items():
+                    self.send_header(k, v)
+
+            def _send_json(self, status: int, data: Any, *, extra_headers: Optional[Dict[str, str]] = None) -> None:
+                body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self._send_sec_headers()
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self._safe_write(body)
+
+            def _send_bytes(self, status: int, content_type: str, data: bytes, *, cache_control: str = "no-store") -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", cache_control)
+                self._send_sec_headers()
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self._safe_write(data)
+
+            def _read_json_body(self) -> Optional[Dict[str, Any]]:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return None
+                if length <= 0:
+                    return {}
+                if length > MAX_JSON_BODY_BYTES:
+                    return None
+                raw = self.rfile.read(length)
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                    return obj if isinstance(obj, dict) else None
+                except Exception:
+                    return None
+
+            def _get_session_cookie(self) -> str:
+                raw_cookie = self.headers.get("Cookie") or ""
+                if not raw_cookie:
+                    return ""
+                c = SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                except Exception:
+                    return ""
+                morsel = c.get(SESSION_COOKIE_NAME)
+                return morsel.value.strip() if morsel else ""
+
+            def _require_auth(
+                self,
+                *,
+                roles: Optional[Set[str]] = None,
+                scope: Optional[str] = None,
+                internal_only: bool = False,
+                action_name: str = "",
+            ) -> Optional[SessionPrincipal]:
+                trace_id = new_trace_id()
+                if not outer.sessions:
+                    self._send_json(503, {"error": "会话服务未初始化", "trace_id": trace_id})
+                    return None
+                sid = self._get_session_cookie()
+                principal = outer.sessions.authenticate_session(sid) if sid else None
+                if not principal:
+                    self._send_json(401, {"error": "设备会话未登录、已过期或已被管理员吊销", "trace_id": trace_id})
+                    return None
+                if internal_only and not self._is_internal():
+                    outer.sessions.log_audit(
+                        principal.member_id, principal.role, "pwa", action_name or self.path, 403,
+                        trace_id=trace_id, detail="非内网来源访问管理/运维接口被拦截",
+                    )
+                    self._send_json(403, {"error": "安全策略限制：该管理/运维端点仅限本机或 Tailscale 内网访问", "trace_id": trace_id})
+                    return None
+                if roles is not None and principal.role not in roles:
+                    outer.sessions.log_audit(
+                        principal.member_id, principal.role, "pwa", action_name or self.path, 403,
+                        trace_id=trace_id, detail=f"角色 {principal.role} 越权访问",
+                    )
+                    self._send_json(403, {"error": "权限不足：当前角色无权访问该资源", "trace_id": trace_id})
+                    return None
+                if scope and not principal.has_scope(scope):
+                    outer.sessions.log_audit(
+                        principal.member_id, principal.role, "pwa", action_name or self.path, 403,
+                        trace_id=trace_id, detail=f"缺少模块权限 {scope}",
+                    )
+                    self._send_json(403, {"error": f"权限不足：管理员未开放 {scope} 模块权限", "trace_id": trace_id})
+                    return None
+                return principal
+
+            def _check_rate_limit(self, bucket: str = "default", limit: int = 0) -> bool:
+                key = self._client_ip()
+                if not outer.rate_limiter.allow(key, bucket=bucket, limit=limit):
+                    self._send_json(429, {"error": "请求过于频繁，请稍后再试"})
+                    return False
+                return True
+
+            # ────────────────── HEAD / GET / POST / DELETE ──────────────────
+
+            def do_HEAD(self) -> None:
+                path = unquote(urlparse(self.path).path)
+                if path == "/healthz":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self._send_sec_headers()
+                    self.end_headers()
+                    return
+                self.send_response(405)
+                self._send_sec_headers()
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path)
+                query = parse_qs(parsed.query)
+                GLOBAL_METRICS.inc("http_requests_total", method="GET")
+
+                if path == "/healthz":
+                    payload = build_healthz_payload(db=outer.db, status_file=outer.status_file)
+                    return self._send_json(200, payload)
+
+                if path == "/metrics":
+                    if not self._is_internal():
+                        return self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden")
+                    body = GLOBAL_METRICS.render_prometheus(db=outer.db).encode("utf-8")
+                    return self._send_bytes(200, "text/plain; version=0.0.4; charset=utf-8", body)
+
+                # ── 1. 一次性 Magic Ticket 兑换 Cookie ──
+                m_ticket = re.fullmatch(r"/auth/ticket/([A-Za-z0-9_\-]+)", path)
+                if m_ticket:
+                    if not self._check_rate_limit("auth_ticket", limit=outer.auth_rate_limit):
+                        return
+                    if not outer.sessions:
+                        return self._send_json(503, {"error": "会话服务未启用"})
+                    principal = outer.sessions.redeem_magic_ticket(m_ticket.group(1))
+                    if not principal:
+                        return self._send_json(401, {"error": "一次性登录票据无效、已过期或已被使用"})
+                    outer.sessions.log_audit(
+                        principal.member_id, principal.role, "pwa", "ticket_redeem", 302,
+                        detail=f"签发设备会话 {principal.device_label}",
+                    )
+                    max_age = 7 * 86400 if principal.role == "helper" else 30 * 86400
+                    cookie_parts = [
+                        f"{SESSION_COOKIE_NAME}={principal.session_id}",
+                        "Path=/",
+                        f"Max-Age={max_age}",
+                        "HttpOnly",
+                        "SameSite=Strict",
+                    ]
+                    if self._is_https_request():
+                        cookie_parts.append("Secure")
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", "; ".join(cookie_parts))
+                    self.send_header("Location", "/app")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_sec_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                # ── 2. PWA 前端静态壳 ──
+                if path in ("/", "/app", "/app/"):
+                    return self._send_bytes(200, "text/html; charset=utf-8", PWA_APP_HTML.encode("utf-8"), cache_control="no-cache")
+                if path == "/app/manifest.json":
+                    mf = build_pwa_manifest(outer.household_name_getter()).encode("utf-8")
+                    return self._send_bytes(200, "application/manifest+json; charset=utf-8", mf, cache_control="public, max-age=300")
+                if path == "/app/sw.js":
+                    return self._send_bytes(200, "application/javascript; charset=utf-8", PWA_SW_JS.encode("utf-8"), cache_control="no-cache")
+
+                # ── 3. 菜谱步骤图静态媒体读取（需已登录会话） ──
+                m_rm = re.fullmatch(r"/recipe_media/([A-Za-z0-9_\-]+/[A-Za-z0-9_\-\.]+)", path)
+                if m_rm:
+                    principal = self._require_auth(action_name="get_recipe_media")
+                    if not principal:
+                        return
+                    if not outer.controller or not hasattr(outer.controller, "recipe_visuals"):
+                        return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                    fp = outer.controller.recipe_visuals.resolve_media_file(m_rm.group(1))
+                    if not fp:
+                        return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                    return self._serve_file_with_range(fp, cache_control="private, max-age=86400")
+
+                # ── 4. 兼容旧版 /m/<token> 只读老人有声菜单 ──
+                if path.startswith("/m/"):
+                    return self._handle_legacy_elder_get(path)
+
+                # ── 5. V3.1 REST API (GET) ──
+                if path.startswith("/api/"):
+                    if not self._check_rate_limit("api"):
+                        return
+                    return self._handle_api_get(path, query)
+
+                return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path)
+                GLOBAL_METRICS.inc("http_requests_total", method="POST")
+                if not path.startswith("/api/"):
+                    return self._send_json(404, {"error": "Not Found"})
+                if not self._check_rate_limit("api_write"):
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return self._send_json(400, {"error": "请求体必须为合法 JSON 且不超过大小上限"})
+                return self._handle_api_post(path, body)
+
+            def do_DELETE(self) -> None:
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path)
+                GLOBAL_METRICS.inc("http_requests_total", method="DELETE")
+                if not path.startswith("/api/"):
+                    return self._send_json(404, {"error": "Not Found"})
+                if not self._check_rate_limit("api_write"):
+                    return
+                m_study = re.fullmatch(r"/api/study/(\d+)", path)
+                if m_study:
+                    p = self._require_auth(scope="study", action_name="delete_study")
+                    if not p:
+                        return
+                    if not outer.study:
+                        return self._send_json(503, {"error": "学习模块未启用"})
+                    ok = outer.study.pwa_delete_task(int(m_study.group(1)))
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "delete_study", 200 if ok else 404)
+                    return self._send_json(200 if ok else 404, {"ok": ok})
+                return self._send_json(404, {"error": "Not Found"})
+
+            # ────────────────── REST API GET 分发 ──────────────────
+
+            def _handle_api_get(self, path: str, query: Dict[str, List[str]]) -> None:
+                if path == "/api/me":
+                    p = self._require_auth(action_name="get_me")
+                    if not p:
+                        return
+                    display_name = p.member_id
+                    if outer.controller:
+                        m_obj = outer.controller.identity.members_map().get(p.member_id)
+                        if m_obj:
+                            display_name = m_obj.display_name
+                    return self._send_json(200, {
+                        "member_id": p.member_id,
+                        "display_name": display_name,
+                        "role": p.role,
+                        "scopes": sorted(p.scopes),
+                        "household_id": p.household_id,
+                        "household_name": outer.household_name_getter(),
+                        "device_label": p.device_label,
+                        "is_internal": self._is_internal(),
+                    })
+
+                if path == "/api/drafts":
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="get_drafts")
+                    if not p:
+                        return
+                    drafts = []
+                    if outer.family_store and hasattr(outer.family_store, "pending_for_pwa"):
+                        raw_list = outer.family_store.pending_for_pwa(p.member_id, p.role, datetime.now())
+                        for r in raw_list:
+                            acts = json.loads(r.get("actions") or "[]")
+                            summary = "；".join(str(a.get("summary") or a.get("kind") or "") for a in acts) or r.get("source", "")
+                            drafts.append({
+                                "id": r.get("request_id") or r.get("source"),
+                                "source": r.get("source"),
+                                "member_id": r.get("member"),
+                                "member_name": r.get("member_name") or r.get("member"),
+                                "summary": summary,
+                                "actions": acts,
+                                "expires": r.get("expires", ""),
+                            })
+                    return self._send_json(200, {"drafts": drafts})
+
+                if path == "/api/kitchen/menu":
+                    p = self._require_auth(scope="menu", action_name="get_kitchen_menu")
+                    if not p:
+                        return
+                    week_hint = (query.get("week") or [""])[0]
+                    plan = outer.controller.kitchen.get_plan_bundle(week_hint=week_hint) if outer.controller else outer.bundle_getter()
+                    return self._send_json(200, {"plan": plan})
+
+                if path == "/api/kitchen/shopping":
+                    p = self._require_auth(scope="shopping", action_name="get_shopping")
+                    if not p:
+                        return
+                    week_hint = (query.get("week") or [""])[0]
+                    plan = outer.controller.kitchen.get_plan_bundle(week_hint=week_hint) if outer.controller else outer.bundle_getter()
+                    warn = outer.controller.kitchen.get_unrecorded_past_meals_warning() if outer.controller else ""
+                    return self._send_json(200, {
+                        "week_key": plan.get("week_key", "") if plan else "",
+                        "plan_id": plan.get("id", "") if plan else "",
+                        "items": plan.get("shopping", []) if plan else [],
+                        "unrecorded_warning": warn,
+                    })
+
+                if path == "/api/kitchen/inventory":
+                    p = self._require_auth(scope="inventory", action_name="get_inventory")
+                    if not p:
+                        return
+                    items = outer.controller.kitchen.list_inventory() if outer.controller else []
+                    return self._send_json(200, {"items": items})
+
+                if path == "/api/elder/menu":
+                    p = self._require_auth(action_name="get_elder_menu")
+                    if not p:
+                        return
+                    if p.role == "helper" and not p.has_scope("menu"):
+                        return self._send_json(403, {"error": "管理员未开放帮手的今日菜单查看权限"})
+                    bundle = outer.controller.kitchen.get_elder_web_bundle() if outer.controller else outer.bundle_getter()
+                    meals_out = []
+                    if bundle:
+                        rvis = getattr(outer.controller, "recipe_visuals", None)
+                        for it in bundle.get("items") or []:
+                            dishes_out = []
+                            for d in it.get("dishes") or []:
+                                d_name = str(d.get("name") or "")
+                                steps_raw = d.get("steps") or []
+                                ing_names = [str(i.get("name") or "") for i in (d.get("ingredients") or [])]
+                                steps_media = (
+                                    rvis.get_recipe_steps_media(d_name, steps_raw, ing_names)
+                                    if rvis
+                                    else [{"step_index": i + 1, "step_title": s, "url": "", "source": "text"} for i, s in enumerate(steps_raw)]
+                                )
+                                dishes_out.append({
+                                    "name": d_name,
+                                    "slug": recipe_slug(d_name),
+                                    "ingredients": d.get("ingredients") or [],
+                                    "steps": steps_raw,
+                                    "steps_media": steps_media,
+                                })
+                            meals_out.append({
+                                "meal_date": it["meal_date"],
+                                "weekday_cn": it["weekday_cn"],
+                                "meal_type": it["meal_type"],
+                                "meal_cn": it["meal_cn"],
+                                "diners": it.get("diners") or [],
+                                "elder_kid_tip": it.get("elder_kid_tip") or "",
+                                "dishes": dishes_out,
+                            })
+                    return self._send_json(200, {
+                        "week_key": bundle.get("week_key", "") if bundle else "",
+                        "revision": bundle.get("revision", 0) if bundle else 0,
+                        "meals": meals_out,
+                    })
+
+                m_rs = re.fullmatch(r"/api/recipe_steps/([A-Za-z0-9_\-]+)", path)
+                if m_rs:
+                    p = self._require_auth(action_name="get_recipe_steps")
+                    if not p:
+                        return
+                    slug = m_rs.group(1)
+                    rows = []
+                    if outer.db:
+                        with outer.db.read() as conn:
+                            for r in conn.execute(
+                                "SELECT * FROM recipe_visual_steps WHERE recipe_slug = ? ORDER BY step_index ASC",
+                                (slug,),
+                            ).fetchall():
+                                d = dict(r)
+                                d["url"] = f"/recipe_media/{d['image_path']}"
+                                rows.append(d)
+                    return self._send_json(200, {"recipe_slug": slug, "steps": rows})
+
+                if path == "/api/ledger":
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="get_ledger")
+                    if not p:
+                        return
+                    view = (query.get("view") or ["mine"])[0]
+                    owner_param = (query.get("owner") or [None])[0]
+                    if view not in ("mine", "private", "shared"):
+                        return self._send_json(400, {"error": "无效的账本视图参数"})
+                    if not outer.ledger:
+                        return self._send_json(200, {"entries": []})
+                    try:
+                        entries = outer.ledger.query_entries_for_actor(
+                            p.member_id, view=view, owner_filter=owner_param
+                        )
+                    except PermissionError as exc:
+                        outer.sessions.log_audit(
+                            p.member_id, p.role, "pwa", "get_ledger_cross_owner", 403,
+                            detail=f"尝试查他人私账 owner={owner_param}",
+                        )
+                        return self._send_json(403, {"error": str(exc)})
+                    return self._send_json(200, {"view": view, "entries": entries})
+
+                if path == "/api/study":
+                    p = self._require_auth(scope="study", action_name="get_study")
+                    if not p:
+                        return
+                    status_filter = (query.get("status") or [None])[0]
+                    day_filter = (query.get("date") or [None])[0]
+                    tasks = outer.study.pwa_list_tasks(day_filter, status=status_filter) if outer.study else []
+                    return self._send_json(200, {"tasks": tasks})
+
+                if path == "/api/admin/members":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_list_members")
+                    if not p:
+                        return
+                    members = []
+                    if outer.controller:
+                        for m in outer.controller.identity.list_members():
+                            members.append({
+                                "id": m.id,
+                                "display_name": m.display_name,
+                                "age_group": m.age_group,
+                                "role": m.role,
+                                "child_age_years": m.child_age_years,
+                                "dietary_notes": m.dietary_notes,
+                                "allergies": list(m.allergies),
+                                "avoid_spicy": m.avoid_spicy,
+                            })
+                    return self._send_json(200, {"members": members})
+
+                if path == "/api/admin/schedule":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_get_schedule")
+                    if not p:
+                        return
+                    summary = outer.controller.identity.format_default_schedule() if outer.controller else ""
+                    return self._send_json(200, {"summary": summary})
+
+                if path == "/api/admin/devices":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_list_devices")
+                    if not p:
+                        return
+                    return self._send_json(200, {
+                        "sessions": outer.sessions.list_sessions(),
+                        "helper_scopes": outer.sessions.get_helper_scopes(),
+                    })
+
+                if path == "/api/ops/overview":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="ops_overview")
+                    if not p:
+                        return
+                    health = build_healthz_payload(db=outer.db, status_file=outer.status_file)
+                    jobs_stats = outer.controller.jobs.stats() if outer.controller and hasattr(outer.controller, "jobs") else {}
+                    recent_jobs = outer.controller.jobs.list_jobs(limit=20) if outer.controller and hasattr(outer.controller, "jobs") else []
+                    usd_spend = 0.0
+                    usd_budget = 90.0
+                    if outer.controller and hasattr(outer.controller, "ai"):
+                        usd_spend = outer.controller.ai.usage.monthly_spend(currency="USD")
+                        usd_budget = float(outer.controller.ai.policy.get("monthly_budget_usd", 90.0) or 90.0)
+                    return self._send_json(200, {
+                        "health": health,
+                        "jobs": jobs_stats,
+                        "recent_jobs": recent_jobs,
+                        "usd_spend": round(usd_spend, 6),
+                        "usd_budget": usd_budget,
+                    })
+
+                if path == "/api/ops/traces":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="ops_traces")
+                    if not p:
+                        return
+                    audits = outer.sessions.list_audit_logs(limit=50)
+                    return self._send_json(200, {"audit_logs": audits})
+
+                return self._send_json(404, {"error": "API 端点不存在"})
+
+            # ────────────────── REST API POST 分发 ──────────────────
+
+            def _handle_api_post(self, path: str, body: Dict[str, Any]) -> None:
+                # 草稿确认/取消（微信 + PWA 协同）
+                m_draft = re.fullmatch(r"/api/drafts/([A-Za-z0-9_\-]+)/(approve|cancel)", path)
+                if m_draft:
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="draft_action")
+                    if not p:
+                        return
+                    draft_id, act = m_draft.group(1), m_draft.group(2)
+                    if not outer.family_store:
+                        return self._send_json(503, {"error": "草稿存储未启用"})
+                    if act == "cancel":
+                        ok = outer.family_store.cancel_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
+                        outer.sessions.log_audit(p.member_id, p.role, "pwa", "draft_cancel", 200 if ok else 404, detail=draft_id)
+                        return self._send_json(200 if ok else 404, {"ok": ok, "message": "已作废草稿" if ok else "未找到草稿"})
+                    draft = outer.family_store.get_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
+                    if not draft:
+                        return self._send_json(404, {"error": "草稿不存在、已过期或无权确认"})
+                    msg = "已确认草稿"
+                    if outer.draft_executor:
+                        try:
+                            msg = outer.draft_executor(draft, p.member_id)
+                        except Exception as exc:
+                            return self._send_json(400, {"error": str(exc)})
+                    else:
+                        outer.family_store.cancel_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "draft_approve", 200, detail=draft_id)
+                    return self._send_json(200, {"ok": True, "message": msg})
+
+                if path == "/api/kitchen/swap":
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="kitchen_swap")
+                    if not p:
+                        return
+                    slot = str(body.get("slot") or "").strip()
+                    req = str(body.get("requirement") or "").strip()
+                    if not slot or not req:
+                        return self._send_json(400, {"error": "请提供餐次与换菜要求"})
+                    msg = outer._run_coro(outer.controller.kitchen.swap_single_meal(slot, req))
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "kitchen_swap", 200, detail=slot)
+                    return self._send_json(200, {"ok": True, "message": msg})
+
+                if path == "/api/kitchen/publish":
+                    p = self._require_auth(roles={"admin"}, action_name="kitchen_publish")
+                    if not p:
+                        return
+                    week_hint = str(body.get("week_hint") or "").strip()
+                    # PWA 点击定稿强制异步秒回 (<200ms)
+                    msg = outer._run_coro(outer.controller.publish_and_deliver_latest_plan(week_hint=week_hint, async_mode=True))
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "kitchen_publish", 200)
+                    return self._send_json(200, {"ok": True, "message": msg})
+
+                if path == "/api/kitchen/shopping/toggle":
+                    p = self._require_auth(scope="shopping", action_name="shopping_toggle")
+                    if not p:
+                        return
+                    std_name = str(body.get("std_name") or "").strip()
+                    unit = str(body.get("unit") or "克").strip()
+                    bought = bool(body.get("bought", True))
+                    if not std_name or not outer.controller:
+                        return self._send_json(400, {"error": "缺少食材名称"})
+                    plan = outer.controller.kitchen.get_plan_bundle()
+                    if not plan:
+                        return self._send_json(404, {"error": "当前无活跃菜单"})
+                    with outer.db.tx() as conn:
+                        conn.execute(
+                            """UPDATE shopping_list_items SET is_bought = ?
+                               WHERE plan_id = ? AND std_name = ? AND unit = ?""",
+                            (1 if bought else 0, plan["id"], std_name, unit),
+                        )
+                        if bought:
+                            conn.execute(
+                                """INSERT OR REPLACE INTO kitchen_purchase_marks
+                                   (household_id, week_key, std_name, unit, recorded_at)
+                                   VALUES (?, ?, ?, ?, ?)""",
+                                (outer.controller.identity.household_id, plan["week_key"], std_name, unit, outer.db.now_iso()),
+                            )
+                        else:
+                            conn.execute(
+                                """DELETE FROM kitchen_purchase_marks
+                                   WHERE household_id = ? AND week_key = ? AND std_name = ? AND unit = ?""",
+                                (outer.controller.identity.household_id, plan["week_key"], std_name, unit),
+                            )
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "shopping_toggle", 200, detail=f"{std_name}={bought}")
+                    return self._send_json(200, {"ok": True})
+
+                if path == "/api/kitchen/shopping/resolve_weight":
+                    p = self._require_auth(scope="shopping", action_name="shopping_resolve_weight")
+                    if not p:
+                        return
+                    try:
+                        res = outer.controller.kitchen.set_unit_override(
+                            str(body.get("std_name") or ""),
+                            str(body.get("unit") or "袋"),
+                            float(body.get("grams_per_unit") or 0),
+                        )
+                    except ValueError as exc:
+                        return self._send_json(400, {"error": str(exc)})
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "resolve_weight", 200, detail=res["std_name"])
+                    return self._send_json(200, {"ok": True, "override": res})
+
+                if path == "/api/kitchen/inventory/adjust":
+                    p = self._require_auth(scope="inventory", action_name="inventory_adjust")
+                    if not p:
+                        return
+                    act = str(body.get("action") or "add")
+                    if act == "clear":
+                        msg = outer.controller.kitchen.clear_inventory(str(body.get("std_name") or ""))
+                    else:
+                        msg = outer._run_coro(outer.controller.kitchen.ingest_inventory(text=str(body.get("text") or "")))
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "inventory_adjust", 200, detail=act)
+                    return self._send_json(200, {"ok": True, "message": msg})
+
+                m_upload = re.fullmatch(r"/api/recipe_steps/([A-Za-z0-9_\-]+)/upload", path)
+                if m_upload:
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="upload_recipe_step_photo")
+                    if not p:
+                        return
+                    dish_name = str(body.get("dish_name") or "").strip()
+                    step_idx = int(body.get("step_index") or 1)
+                    step_title = str(body.get("step_title") or "").strip() or f"第{step_idx}步"
+                    b64 = str(body.get("image_base64") or "").strip()
+                    if not dish_name or not b64:
+                        return self._send_json(400, {"error": "请提供菜名与图片内容"})
+                    try:
+                        raw_bytes = base64.b64decode(b64)
+                        rec = outer.controller.recipe_visuals.upload_user_photo(dish_name, step_idx, step_title, raw_bytes)
+                    except Exception as exc:
+                        return self._send_json(400, {"error": str(exc)})
+                    return self._send_json(200, {"ok": True, "step": rec})
+
+                if path == "/api/ledger":
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="create_ledger")
+                    if not p:
+                        return
+                    if not outer.ledger:
+                        return self._send_json(503, {"error": "账本模块未启用"})
+                    try:
+                        amt_yuan = float(body.get("amount") or 0)
+                        cents = int(round(amt_yuan * 100))
+                        if cents <= 0:
+                            raise ValueError("金额必须大于 0")
+                        vis = str(body.get("visibility") or "private").strip()
+                        if vis not in ("private", "shared"):
+                            vis = "private"
+                        cat = str(body.get("category") or "其他").strip()
+                        txt = str(body.get("text") or cat).strip()
+                        day_str = str(body.get("date") or date.today().isoformat()).strip()
+                        action = {
+                            "kind": "expense",
+                            "date": day_str,
+                            "category": cat,
+                            "amount_cents": cents,
+                            "text": txt,
+                            "evidence": txt,
+                            "visibility": vis,
+                            "shared": vis == "shared",
+                            "needs_confirmation": True,
+                        }
+                        src_id = f"pwa_{p.member_id}_{uuid.uuid4().hex[:12]}"
+                        with outer.db.tx() as conn:
+                            receipt = outer.ledger.apply(conn, p.member_id, action, src_id, datetime.now())
+                    except Exception as exc:
+                        return self._send_json(400, {"error": str(exc)})
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "create_ledger", 200, detail=vis)
+                    return self._send_json(200, {"ok": True, "receipt": receipt})
+
+                if path == "/api/study":
+                    p = self._require_auth(scope="study", action_name="create_study")
+                    if not p:
+                        return
+                    if not outer.study:
+                        return self._send_json(503, {"error": "学习模块未启用"})
+                    title = str(body.get("title") or "").strip()
+                    subj = str(body.get("subject") or "其他").strip()
+                    due = str(body.get("due_date") or date.today().isoformat()).strip()
+                    if not title:
+                        return self._send_json(400, {"error": "作业标题不能为空"})
+                    task = outer.study.pwa_add_task(title, subject=subj, due_date=due, created_by=p.member_id)
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "create_study", 200, detail=title[:40])
+                    return self._send_json(200, {"ok": True, "task": task})
+
+                m_st = re.fullmatch(r"/api/study/(\d+)/toggle", path)
+                if m_st:
+                    p = self._require_auth(scope="study", action_name="toggle_study")
+                    if not p:
+                        return
+                    if not outer.study:
+                        return self._send_json(503, {"error": "学习模块未启用"})
+                    t = outer.study.pwa_toggle_task(int(m_st.group(1)))
+                    if not t:
+                        return self._send_json(404, {"error": "任务不存在"})
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "toggle_study", 200, detail=str(t["id"]))
+                    return self._send_json(200, {"ok": True, "task": t})
+
+                if path == "/api/admin/members":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_upsert_member")
+                    if not p:
+                        return
+                    try:
+                        prof = outer.controller.identity.upsert_member(
+                            member_id=str(body.get("id") or "").strip(),
+                            display_name=str(body.get("display_name") or "").strip(),
+                            age_group=str(body.get("age_group") or "adult").strip(),
+                            dietary_notes=str(body.get("dietary_notes") or "").strip(),
+                            child_age_years=body.get("child_age_years"),
+                            allergies=body.get("allergies"),
+                            role=body.get("role"),
+                        )
+                    except ValueError as exc:
+                        return self._send_json(400, {"error": str(exc)})
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_upsert_member", 200, detail=prof.id)
+                    return self._send_json(200, {"ok": True, "member_id": prof.id})
+
+                if path == "/api/admin/schedule":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_update_schedule")
+                    if not p:
+                        return
+                    ok, msg = outer.controller.identity.update_default_schedule(
+                        str(body.get("selector") or ""),
+                        str(body.get("diners") or ""),
+                        str(body.get("spec") or ""),
+                    )
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_update_schedule", 200 if ok else 400)
+                    return self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+
+                m_rev = re.fullmatch(r"/api/admin/devices/([A-Za-z0-9_\-]+)/revoke", path)
+                if m_rev:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_revoke_device")
+                    if not p:
+                        return
+                    ok = outer.sessions.revoke_session(m_rev.group(1))
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_revoke_device", 200 if ok else 404, detail=m_rev.group(1)[:8])
+                    return self._send_json(200 if ok else 404, {"ok": ok})
+
+                if path == "/api/admin/helper/scopes":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_helper_scopes")
+                    if not p:
+                        return
+                    scopes = outer.sessions.set_helper_scopes(body.get("scopes") or [])
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_helper_scopes", 200, detail=",".join(scopes))
+                    return self._send_json(200, {"ok": True, "scopes": scopes})
+
+                if path == "/api/admin/tickets":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_issue_ticket")
+                    if not p:
+                        return
+                    member_id = str(body.get("member_id") or "helper").strip()
+                    role = str(body.get("role") or "helper").strip()
+                    label = str(body.get("device_label") or f"{member_id} 手机").strip()
+                    ttl = int(body.get("ttl_seconds") or 60)
+                    info = outer.sessions.issue_magic_ticket(member_id, role, device_label=label, ticket_ttl_seconds=ttl)
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_issue_ticket", 200, detail=f"{member_id}:{role}")
+                    return self._send_json(200, {
+                        "ok": True,
+                        "ticket": info["ticket"],
+                        "path": f"/auth/ticket/{info['ticket']}",
+                        "url": outer.build_ticket_url(info["ticket"]),
+                        "expires_at": info["expires_at"],
+                    })
+
+                m_retry = re.fullmatch(r"/api/ops/jobs/(\d+)/retry", path)
+                if m_retry:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="ops_retry_job")
+                    if not p:
+                        return
+                    ok = bool(outer.controller and outer.controller.jobs.retry_dead_job(int(m_retry.group(1))))
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "ops_retry_job", 200 if ok else 404, detail=m_retry.group(1))
+                    return self._send_json(200 if ok else 404, {"ok": ok})
+
+                return self._send_json(404, {"error": "API 端点不存在"})
+
+            # ────────────────── 兼容旧版 /m/<token> 路由 ──────────────────
+
+            def _handle_legacy_elder_get(self, path: str) -> None:
+                m = re.match(r"^/m/([A-Za-z0-9_\-]+)(/.*)?$", path)
+                if not m:
+                    return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                req_token = m.group(1)
+                expected_token = outer.token_getter()
+                scoped = None
+                if not expected_token or not hmac.compare_digest(req_token, expected_token):
+                    scoped = outer.delivery_getter(req_token) if outer.delivery_getter else None
+                    if not scoped:
+                        return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                title = "家庭菜单" if scoped else outer.household_name_getter()
+                subpath = (m.group(2) or "/").lstrip("/")
+                if subpath in ("", "today", "index.html"):
+                    html_doc = render_elder_menu_html(
+                        title, req_token, scoped if scoped is not None else outer.bundle_getter()
+                    ).encode("utf-8")
+                    return self._send_bytes(200, "text/html; charset=utf-8", html_doc)
+                if subpath == "manifest.json":
+                    manifest = json.dumps(
+                        {
+                            "name": f"{title} · 今日做饭",
+                            "short_name": "今日做饭",
+                            "start_url": f"/m/{req_token}",
+                            "display": "standalone",
+                            "background_color": "#FFFDF5",
+                            "theme_color": "#176B45",
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    return self._send_bytes(200, "application/manifest+json; charset=utf-8", manifest)
+                if subpath.startswith("media/"):
+                    rel_media = subpath[len("media/"):].strip("/")
+                    allowed = outer._collect_allowed_rel_paths(scoped)
+                    if rel_media not in allowed:
+                        return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                    target = (outer.media_cache_root / rel_media).resolve()
+                    if outer.media_cache_root not in target.parents:
+                        return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                    return self._serve_file_with_range(target)
+                return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+
+            def _serve_file_with_range(self, file_path: Path, *, cache_control: str = "no-store") -> None:
+                try:
+                    f = open(file_path, "rb")
+                except OSError:
+                    return self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+                with f:
+                    size = os.fstat(f.fileno()).st_size
+                    ctype, _ = mimetypes.guess_type(str(file_path))
+                    ctype = ctype or "application/octet-stream"
+                    range_hdr = (self.headers.get("Range") or "").strip()
+                    start, end = 0, max(0, size - 1)
+                    status = 200
+                    if range_hdr:
+                        if size == 0:
+                            return self._send_416(0)
+                        rm = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr)
+                        if not rm or (not rm.group(1) and not rm.group(2)):
+                            return self._send_416(size)
+                        s_str, e_str = rm.group(1), rm.group(2)
+                        if not s_str:
+                            suffix_len = int(e_str)
+                            if suffix_len <= 0:
+                                return self._send_416(size)
+                            start = max(0, size - suffix_len)
+                            end = size - 1
+                        else:
+                            start = int(s_str)
+                            end = min(size - 1, int(e_str)) if e_str else (size - 1)
+                            if start >= size or start > end:
+                                return self._send_416(size)
+                        status = 206
+                    length = (end - start + 1) if size > 0 else 0
+                    try:
+                        self.send_response(status)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Cache-Control", cache_control)
+                        self._send_sec_headers()
+                        if status == 206:
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(length))
+                        self.end_headers()
+                        if length > 0:
+                            f.seek(start)
+                            remaining = length
+                            while remaining > 0:
+                                chunk = f.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                if not self._safe_write(chunk):
+                                    break
+                                remaining -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+
+            def _send_416(self, total_size: int) -> None:
+                try:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self._send_sec_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self._httpd = PooledHTTPServer(
+            (self.host, self.port),
+            Handler,
+            max_workers=self.max_workers,
+            socket_timeout=self.socket_timeout,
+        )
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="family-pwa-web", daemon=True)
+        self._thread.start()
+        log.info("✅ V3.1 多角色家庭 PWA 服务已启动：http://%s:%d/app", self.host, self.bound_port)
+
+    def stop(self) -> None:
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None

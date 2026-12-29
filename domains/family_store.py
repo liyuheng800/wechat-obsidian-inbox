@@ -161,6 +161,23 @@ class FamilyStore:
                     visible.append(r)
         return visible
 
+    def get_pending_for_pwa(self, draft_key: str, member_id: str, role: str, now: datetime) -> Optional[dict]:
+        """按 source 或 request_id 查找当前用户有权确认的草稿。"""
+        for d in self.pending_for_pwa(member_id, role, now):
+            if d.get("source") == draft_key or d.get("request_id") == draft_key:
+                return d
+        return None
+
+    def cancel_pending_for_pwa(self, draft_key: str, member_id: str, role: str, now: datetime) -> bool:
+        target = self.get_pending_for_pwa(draft_key, member_id, role, now)
+        if not target:
+            return False
+        with self.db.tx() as conn:
+            conn.execute("UPDATE family_receipts SET status='cancelled', updated=? WHERE source=?",
+                         (self.db.now_iso(), target["source"]))
+            cur = conn.execute("DELETE FROM family_pending WHERE source=?", (target["source"],))
+            return cur.rowcount > 0
+
     def consume(self, conn, actor: Actor, draft: dict, now: datetime):
         n = conn.execute(
             """DELETE FROM family_pending WHERE source=? AND household=? AND

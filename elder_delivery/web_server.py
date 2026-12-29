@@ -527,9 +527,9 @@ class ElderMenuWebServer:
                     pass
 
             def _send_security_headers(self) -> None:
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                self.send_header("Referrer-Policy", "no-referrer")
+                from web.security import SECURITY_HEADERS
+                for k, v in SECURITY_HEADERS.items():
+                    self.send_header(k, v)
 
             def _is_intranet_client(self) -> bool:
                 ip = (self.client_address[0] if self.client_address else "").strip()
@@ -719,7 +719,8 @@ class ElderMenuWebServer:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-        self._httpd = ThreadingHTTPServer((self.host, self.port), Handler)
+        from web.security import PooledHTTPServer
+        self._httpd = PooledHTTPServer((self.host, self.port), Handler, max_workers=16, socket_timeout=15.0)
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="elder-menu-web", daemon=True)
         self._thread.start()
         log.info("✅ 适老化有声菜单只读服务已启动：http://%s:%d", self.host, self.bound_port)

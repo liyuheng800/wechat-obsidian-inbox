@@ -11,17 +11,20 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from ai_gateway.router import AdaptiveAIRouter
 from ai_gateway.usage import current_request
+from core.identity import SessionManager
 from core.jobs import JobRunner
 from domains.identity import WEEKDAYS, IdentityService
 from domains.kitchen import KitchenService
+from domains.ledger import LedgerService
 from domains.projector import VaultProjector
 from domains.recipe_visuals import RecipeVisualLibrary
 from domains.shopping import ShoppingService
+from domains.study_tasks import StudyTasksService
 from elder_delivery.delivery import MenuDelivery
 from elder_delivery.media_pipeline import ElderMediaPipeline
-from elder_delivery.web_server import ElderMenuWebServer
 from elder_delivery.wx_broadcaster import FamilyBroadcaster
 from storage.db import Database
+from web.server import FamilyPWAServer
 
 log = logging.getLogger("kb-bot")
 
@@ -43,6 +46,7 @@ KITCHEN_COMMANDS: Set[str] = {
     "换菜", "替换菜",
     "定稿", "确认菜单", "发布菜单", "推送状态", "补发菜单",
     "ai状态", "路由状态", "ai", "ai重置", "路由重置",
+    "打开app", "pwa", "家庭app",
 }
 
 KITCHEN_HELP = """🍲 家庭智能厨房与适老化有声菜单指南
@@ -115,6 +119,9 @@ class KitchenHubController:
         self.async_publish = bool(self.menu_push_cfg.get("async_publish", False))
         self.shopping = ShoppingService(self.kitchen, self.deliveries, self.menu_push_cfg)
         self.recipe_visuals = RecipeVisualLibrary(self.db, ai_router=self.ai)
+        self.sessions = SessionManager(self.db, household_id=self.identity.household_id)
+        self.ledger = LedgerService(self.db, self.identity.household_id)
+        self.study = StudyTasksService(self.db, self.identity.household_id)
         self.jobs = JobRunner(self.db)
         self._register_background_job_handlers()
         web_host = str(self.menu_push_cfg.get("web_host", "127.0.0.1")).strip() or "127.0.0.1"
@@ -123,7 +130,7 @@ class KitchenHubController:
         if "填" in pub_url or "你的macmini" in pub_url:
             pub_url = ""
         self.web_enabled = bool(self.menu_push_cfg.get("web_enabled", False))
-        self.web_server = ElderMenuWebServer(
+        self.web_server = FamilyPWAServer(
             host=web_host,
             port=web_port,
             media_cache_root=self.db.media_cache_dir,
@@ -134,6 +141,10 @@ class KitchenHubController:
             public_base_url=pub_url,
             delivery_getter=self.deliveries.resolve_link,
             db=self.db,
+            sessions=self.sessions,
+            controller=self,
+            ledger=self.ledger,
+            study=self.study,
         )
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -639,6 +650,34 @@ class KitchenHubController:
                 return deny
             self.ai.reset_provider_health(rest or None)
             return "✓ 已重置 AI 路由节点熔断计数。\n\n" + self.ai.format_status_report()
+
+        if cmd in ("打开app", "pwa", "家庭app"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
+            role = self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
+            target_member = self.owner_member_id if userid == bot_owner_uid else ""
+            if not target_member:
+                matched = [m.id for m in self.identity.list_members() if m.weixin_uid == userid]
+                target_member = matched[0] if len(matched) == 1 else "member"
+            # 管理员支持为其他角色签发一次性入口：`/打开app 奶奶` / `/打开app 帮手`
+            target_role = role if role in ("admin", "co_admin") else "elder"
+            if role == "admin" and rest:
+                if any(k in rest for k in ("奶奶", "爷爷", "老人", "elder")):
+                    target_member, target_role = "grandma", "elder"
+                elif any(k in rest for k in ("帮手", "保姆", "阿姨", "helper")):
+                    target_member, target_role = "helper", "helper"
+                elif any(k in rest for k in ("老婆", "妻子", "wife")):
+                    target_member, target_role = "wife", "co_admin"
+            info = self.sessions.issue_magic_ticket(
+                target_member, target_role, device_label=f"{target_member} 的手机", ticket_ttl_seconds=60
+            )
+            url = self.web_server.build_ticket_url(info["ticket"])
+            return (
+                f"🔐 已为【{target_member}（{target_role}）】签发一次性 PWA 入口（60 秒内有效、使用后自动失效并转为加密设备会话）：\n"
+                f"{url}\n"
+                "提示：打开后可添加到手机主屏幕，随时可在管理员端一键吊销。"
+            )
 
         return None
 

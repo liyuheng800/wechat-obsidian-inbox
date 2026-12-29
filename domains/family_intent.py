@@ -238,7 +238,10 @@ _TOOL_SYSTEM_PROMPT = """你是家庭智能生活助手的结构化意图理解�
 2. 允许并行调用多个工具（例如同时 record_ledger + update_inventory + set_meal_attendance + manage_study_tasks）。
 3. record_ledger 严禁记录未来日期的计划消费、假设/如果、或他人消费；raw_span 必须逐字摘自用户原话。
 4. 作业图片/通知提取 manage_study_tasks(op="add") 时，务必自动滤掉“没有作业/完成后打卡/请家长签字”等废话，只保留真实要做的作业项。
-5. 如果上下文存在未确认草稿且用户在修订草稿（如“18块5，黄瓜送人了，其他照办”），请调用 patch_draft（用 remove_inventory_item 移除“黄瓜”，绝不限于鸡蛋）。
+5. 如果上下文存在未确认草稿且用户在修订草稿，请调用 patch_draft 并在 ops 数组中列出用户提到的【每一项】修订操作：
+   - 改金额（如“改成X元”、“X块Y”、“X.Y”）：必须添加 op="set_amount" 及数值 amount；
+   - 剔除某项入库食材（如“某食材送人了/不入库/去掉”）：必须添加 op="remove_inventory_item" 及 item_name；
+   - 若一句话同时改金额并移除/修改食材，ops 中必须同时包含对应的全部操作，切勿遗漏。
 6. 如果只是普通想法或随手笔记，调用 save_as_plain_note。"""
 
 # ───────────────────────── 本地规则常量（零硬编码） ─────────────────────────
@@ -519,9 +522,31 @@ class FamilyIntent:
 
             if name == "patch_draft" and active_draft:
                 commit_flag = bool(args.get("commit", False)) and not uncertain and not is_question
+                ops = list(args.get("ops") or [])
+                # 本地确定性裁决补齐：若用户分句包含显式新金额但 LLM 漏输出 set_amount，自动用通用金额解析器补全
+                if not any(isinstance(o, dict) and o.get("op") == "set_amount" for o in ops):
+                    draft_actions = json.loads(active_draft.get("actions") or "[]")
+                    has_money_action = any(a.get("kind") == "expense" for a in draft_actions)
+                    if has_money_action:
+                        for seg in re.split(r"[,，、;；\n]+", (text or "").strip()):
+                            s_clean = re.sub(r"^(?:实际是?|改成|改为|应该是?|花(?:了)?|付(?:了)?|刚才是?)", "", seg.strip())
+                            if re.fullmatch(r"[0-9一二两三四五六七八九十百零\.]+(?:[块元](?:[0-9一二三四五六七八九半][毛角]?)?|[毛角])", s_clean):
+                                try:
+                                    cents = parse_money_cents(s_clean)
+                                    ops.insert(0, {
+                                        "op": "set_amount",
+                                        "amount": round(cents / 100.0, 2),
+                                        "item_name": None,
+                                        "quantity": None,
+                                        "unit": None,
+                                        "action_kind": "expense",
+                                    })
+                                    break
+                                except ValueError:
+                                    pass
                 return ("draft_patch", {
                     "draft_id": str(args.get("draft_id") or ""),
-                    "ops": list(args.get("ops") or []),
+                    "ops": ops,
                     "commit": commit_flag,
                 })
 
