@@ -19,7 +19,7 @@ class ProviderRateLimitError(ProviderError):
 
 
 class ProviderQuotaExhaustedError(ProviderError):
-    """402 预付费现金余额耗尽（如 DeepSeek 余额用完），应永久冻结直至配置刷新。"""
+    """402 预付费现金余额耗尽，应永久冻结直至配置刷新。"""
 
 
 class ProviderAuthError(ProviderError):
@@ -39,7 +39,7 @@ class ProviderNotSentError(ProviderTemporaryError):
 @dataclass
 class TaskProfile:
     task_name: str
-    modality: str = "text"              # "text" | "vision"
+    modality: str = "text"              # "text" | "vision" | "audio" | "image" | "tools"
     complexity: str = "low"             # "low" | "medium" | "high"
     latency_sla: str = "interactive"    # "interactive" (<5s) | "tolerant" (<180s)
     privacy: str = "normal"             # "normal" | "strict_local"
@@ -58,9 +58,44 @@ class AIResult:
     confidence: float = 1.0
 
 
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: Dict[str, Any]
+
+
+@dataclass
+class ToolResult:
+    tool_calls: List[ToolCall]
+    text: str = ""
+    provider_id: str = ""
+    model: str = ""
+    latency_ms: float = 0.0
+    escalated_from: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AudioTranscriptionResult:
+    text: str
+    provider_id: str
+    model: str = ""
+    latency_ms: float = 0.0
+    duration_seconds: float = 0.0
+
+
+@dataclass
+class ImageGenerationResult:
+    image_bytes: bytes
+    mime_type: str = "image/png"
+    provider_id: str = ""
+    model: str = ""
+    latency_ms: float = 0.0
+
+
 def to_openai_strict_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     """
-    将标准 JSON Schema 递归转换为完全符合 OpenAI Structured Outputs (`codex exec --output-schema`) 规范的 Strict Schema：
+    将标准 JSON Schema 递归转换为完全符合 OpenAI Structured Outputs / Strict Tool Calling 规范的 Strict Schema：
     1. 所有层级的 object 强制添加 `"additionalProperties": False`；
     2. 所有层级的 object 强制将 `properties` 中的全部键纳入 `"required"`；
     3. 对于原 Schema 中非必填的可选属性，自动将其类型扩展为 `[原类型, "null"]`，避免模型无值可填时报错。
@@ -196,7 +231,6 @@ def validate_against_schema(data: Any, schema: Optional[Dict[str, Any]], path: s
             err = validate_against_schema(data[key], sub_spec, path=f"{path}.{key}")
             if err:
                 return err
-            # 针对通用核心业务字段做强语义保护
             val = data[key]
             if key in ("name", "meal_date", "meal_type") and isinstance(val, str) and not val.strip():
                 return f"{path}.{key} 不能为空字符串"

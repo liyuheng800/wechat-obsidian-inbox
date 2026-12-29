@@ -122,11 +122,12 @@ class KitchenHubController:
             port=web_port,
             media_cache_root=self.db.media_cache_dir,
             token_getter=self.identity.get_share_token,
-            bundle_getter=lambda: self.kitchen.get_published_bundle_for_date(date.today()),
+            bundle_getter=lambda: self.kitchen.get_elder_web_bundle(),
             household_name_getter=lambda: self.identity.household_name,
             allowed_media_getter=self.get_allowed_published_media,
             public_base_url=pub_url,
             delivery_getter=self.deliveries.resolve_link,
+            db=self.db,
         )
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -301,9 +302,12 @@ class KitchenHubController:
         if cmd in ("厨房", "厨房帮助", "菜单帮助", "kitchen"):
             return KITCHEN_HELP
 
-        # ── 家庭固定成员管理（查看：全员可读；增删改：仅限 admin） ──
+        # ── 家庭固定成员管理（查看：家庭成员可读；增删改：仅限 admin） ──
         if cmd in ("成员", "members"):
             if not rest:
+                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+                if deny:
+                    return deny
                 return self.identity.format_members_summary()
             deny = self._require_role(userid, bot_owner_uid, min_role="admin")
             if deny:
@@ -321,13 +325,16 @@ class KitchenHubController:
                     else:
                         notes_tokens.append(tok)
                 async with self._get_write_lock():
-                    prof = self.identity.upsert_member(
-                        member_id=mid,
-                        display_name=mname,
-                        age_group=mage,
-                        dietary_notes=" ".join(notes_tokens),
-                        child_age_years=child_age,
-                    )
+                    try:
+                        prof = self.identity.upsert_member(
+                            member_id=mid,
+                            display_name=mname,
+                            age_group=mage,
+                            dietary_notes=" ".join(notes_tokens),
+                            child_age_years=child_age,
+                        )
+                    except ValueError as exc:
+                        return f"⛔ {exc}"
                     self.projector.project_schedule_snapshot(self.identity)
                 return f"✓ 已保存家庭成员：{prof.display_name}（{prof.id}，{prof.age_group}）\n\n" + self.identity.format_members_summary()
             if action in ("移除", "删除", "rm", "del") and len(sub_parts) >= 2:
@@ -338,9 +345,12 @@ class KitchenHubController:
                 return msg
             return "用法示例：\n· `/成员` 查看列表\n· `/成员 设置 kid 宝宝 儿童 3岁 免辣无刺 过敏:花生`\n· `/成员 设置 grandma 奶奶 老人 少油软烂`"
 
-        # ── 三层可调三餐出席长期默认模板（查看：全员可读；修改/重置：仅限 admin） ──
+        # ── 三层可调三餐出席长期默认模板（查看：家庭成员可读；修改/重置：仅限 admin） ──
         if cmd in ("排班", "默认排班", "schedule"):
             if not rest:
+                deny = self._require_role(userid, bot_owner_uid, min_role="member")
+                if deny:
+                    return deny
                 return self.identity.format_default_schedule()
             deny = self._require_role(userid, bot_owner_uid, min_role="admin")
             if deny:
@@ -386,11 +396,11 @@ class KitchenHubController:
 
         # ── 食材库存管理 ──
         if cmd in ("库存", "冰箱", "inventory"):
-            if not rest:
-                return self.kitchen.format_inventory_summary()
             deny = self._require_role(userid, bot_owner_uid, min_role="member")
             if deny:
                 return deny
+            if not rest:
+                return self.kitchen.format_inventory_summary()
             # 支持 `/库存 录入 牛腩500克`、`/库存 录入牛腩500克` 及 `/库存 牛腩500克`
             cleaned_rest = re.sub(r"^(录入|添加|新增|补充)[：:\s]*", "", rest).strip()
             if not cleaned_rest:
@@ -456,10 +466,10 @@ class KitchenHubController:
                 return await self.kitchen.generate_weekly_menu(extra_note=rest)
 
         if cmd in ("菜单", "本周菜单", "周菜单"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             if rest.startswith("生成"):
-                deny = self._require_role(userid, bot_owner_uid, min_role="member")
-                if deny:
-                    return deny
                 note = rest[2:].strip()
                 async with self._get_write_lock():
                     self.projector.ensure_favorite_recipes_seed()
@@ -467,6 +477,9 @@ class KitchenHubController:
             return self.kitchen.format_plan_overview(week_hint=rest)
 
         if cmd in ("今日菜单", "吃什么", "今天吃什么"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             return self.kitchen.format_today_menu(elder_url=self.elder_url() if self.web_enabled else "")
 
         if cmd in ("待买", "已购"):
@@ -494,6 +507,9 @@ class KitchenHubController:
                 return answer
 
         if cmd in ("采购单", "备货", "备货单", "买菜"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             page_num = 1
             week_hint = ""
             if rest:
@@ -537,6 +553,9 @@ class KitchenHubController:
 
         # ── 自适应 AI 路由器状态与熔断复位 ──
         if cmd in ("ai状态", "路由状态", "ai"):
+            deny = self._require_role(userid, bot_owner_uid, min_role="member")
+            if deny:
+                return deny
             return self.ai.format_status_report()
 
         if cmd in ("ai重置", "路由重置"):

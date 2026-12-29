@@ -172,6 +172,7 @@ class Check:
 # 各探针返回的名称、原始异常、命令输出、路径和 URL 都不进入邮件、日志或持久化告警状态。
 _CHECKS = {
     "bot": ("机器人", "收件可能延迟，请在本机检查登录和后台服务。"),
+    "bot_relogin": ("微信会话登录", "P0 紧急：微信会话已失效，机器人暂停收消息，请立即扫描邮箱二维码或运行 bot.py --login 重新登录。"),
     "couchdb": ("同步数据库", "跨设备同步可能暂停，请检查本机数据库服务。"),
     "tailscale": ("Tailscale", "远程同步可能暂停，请检查设备连接和共享状态。"),
     "tailscale_key": ("Tailscale 密钥", "密钥即将过期，请检查设备授权。"),
@@ -183,7 +184,7 @@ _CHECKS = {
     "family_monitor": ("家庭监控", "监控不完整，请检查家庭助手和状态库。"),
     "family_cleanup": ("家庭数据清理", "过期数据未能全部清理，将重试，请核对保留设置与权限。"),
     "family_queue": ("家庭收件", "有收件超过十五分钟未处理完，请核对积压，避免重复提交。"),
-    "family_budget": ("按量预算", "本月已使用或预留至少 80%，请检查用量和未决费用。"),
+    "family_budget": ("按量预算", "本月已使用或预留达到预警线或上限，请检查用量和未决费用。"),
     "family_pending": ("用量核对", "有付费调用尚无完整回报，已保留预留额，请核对账单。"),
     "family_ai": ("模型服务", "部分节点暂停使用或连续失败，请检查授权、余额与本地服务。"),
     "family_denied": ("访问控制", "短时间内多次拒绝访问，请核查家庭账号授权。"),
@@ -197,27 +198,43 @@ def _public(check):
     return Check(key, name, check.ok, status if check.ok else issue, status if check.fixed else "")
 
 
+def _launchctl_bot_pid(out: str):
+    """解析 `launchctl list` 输出，核对 LABEL_BOT 是否存在且具备真实运行中的数字 PID（而非 '-'）。"""
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == LABEL_BOT:
+            return int(parts[0]) if parts[0].isdigit() else None
+        if len(parts) == 1 and parts[0] == LABEL_BOT:
+            return 1
+    return False  # 表示完全未加载
+
+
 def check_bot(cfg):
     code, out = _run(["/bin/launchctl", "list"])
-    if code == 0 and LABEL_BOT not in out:
-        return Check("bot", "机器人", False, f"后台服务没有加载。在 Mac mini 上运行 {BASE_DIR}/install.sh 重新安装")
-    if cfg.channel != "weixin":
-        return Check("bot", "机器人", True, "企业微信通道")
+    if code == 0:
+        pid_state = _launchctl_bot_pid(out)
+        if pid_state is False:
+            return Check("bot", "机器人", False, f"后台服务没有加载。在 Mac mini 上运行 {BASE_DIR}/install.sh 重新安装")
+        if pid_state is None:
+            return Check("bot", "机器人", False, "后台服务已加载但无运行中 PID（进程可能已崩溃退出）")
+
     st_file = BASE_DIR / "status.json"
     if not st_file.exists():
-        return Check("bot", "机器人", False, "没有状态文件，机器人可能没在运行。查看日志：~/Library/Logs/kb-wecom-bot.log")
+        return Check("bot", "机器人", False, "没有状态心跳文件，机器人可能没在运行。查看日志：~/Library/Logs/kb-wecom-bot.log")
     st = json.loads(st_file.read_text("utf-8"))
     state = st.get("state")
-    if state == "relogin":
-        # 机器人自己会把登录二维码发到邮箱，这里只在日报里体现，不重复告警
-        return Check("bot", "机器人", True, "微信会话失效，等待重新扫码（二维码已发到邮箱）")
+    if cfg.channel == "weixin" and state == "relogin":
+        # 修复盲区：relogin 状态下已停收所有消息，必须产生明确 P0 异常告警，绝不洗白为正常！
+        return Check("bot_relogin", "微信会话登录", False, "微信会话失效，等待重新扫码（二维码已发到邮箱）")
     if state == "paused":
         return Check("bot", "机器人", True, "微信会话暂时失效，按官方做法暂停中，会自动重试")
+    if state == "error":
+        return Check("bot", "机器人", False, f"通道处于异常状态：{st.get('detail') or '无'}")
     age = (time.time() - st.get("last_ok", 0)) / 60
     if age > BOT_STALE_MINUTES:
         return Check("bot", "机器人", False,
-                     f"已经 {age:.0f} 分钟没有成功连上微信。最近的错误：{st.get('detail') or '无'}")
-    return Check("bot", "机器人", True, "在线")
+                     f"已经 {age:.0f} 分钟没有成功心跳（通道：{cfg.channel}）。最近的错误：{st.get('detail') or '无'}")
+    return Check("bot", "机器人", True, f"在线（{cfg.channel}）")
 
 
 def check_couchdb(fix=True):
@@ -414,10 +431,17 @@ def family_checks(cfg, now):
         from ai_gateway.usage import _limit, UsageLedger
         policy = (getattr(cfg, "ai", None) or {}).get("policy") or {}
         limit = _limit(policy.get("monthly_budget_cny"))
+        limit_usd = _limit(policy.get("monthly_budget_usd"))
+        warn_usd = _limit(policy.get("warn_budget_usd", 75.0 if limit_usd else 0))
         hid = _household(cfg)
         delay = now - timedelta(minutes=15)
         with _family_db(cfg) as db:
-            used = UsageLedger._monthly(db, now.date().isoformat())
+            used = UsageLedger._monthly(db, now.date().isoformat(), "CNY")
+            used_usd = UsageLedger._monthly(db, now.date().isoformat(), "USD") if limit_usd else 0
+            budget_bad = bool(
+                (limit and used * 5 >= limit * 4)
+                or (limit_usd and used_usd >= (warn_usd or int(limit_usd * 0.8)))
+            )
             stale = db.execute("""SELECT count(*) FROM family_receipts WHERE household=?
                   AND status IN ('received','legacy_started') AND received<?""",
                   (hid, delay.isoformat())).fetchone()[0]
@@ -428,7 +452,7 @@ def family_checks(cfg, now):
                   AND decision IN ('denied','unbound','legacy_denied','chat_denied') AND created>=?""",
                   (hid, (now - timedelta(minutes=30)).isoformat())).fetchone()[0]
             alarms = {"family_ai": _ai_unhealthy(db, now), "family_queue": stale,
-                      "family_budget": limit and used * 5 >= limit * 4,
+                      "family_budget": budget_bad,
                       "family_pending": unsettled, "family_denied": denied >= 3}
             return [Check(key, "", False) for key, bad in alarms.items() if bad]
     except Exception:
@@ -568,9 +592,17 @@ def save_state(st):
 
 
 def _push_meals(cfg, now, st):
-    """到点后每轮都允许检查新版本。控制器按版本和目标去重，未知结果不重发。"""
+    """
+    严格遵守 monitor.py 只读边界：绝不实例化 KitchenHubController（杜绝建库迁移、重置 ai_provider_health 与子进程副作用）。
+    仅先纯配置检查推送通道是否已启用，再只读查询当日已定稿菜单并按需通过轻量广播/任务表调度。
+    """
     menu = getattr(cfg, "menu_push", None) or {}
     if not (cfg.data_dir / "family_hub.db").is_file():
+        return
+    # 1. 纯内存检查是否配置了任何推送渠道，未配置直接零副作用返回
+    from elder_delivery.wx_broadcaster import FamilyBroadcaster
+    broadcaster = FamilyBroadcaster(menu, ssl_ctx=core.SSL_CTX, use_proxy=getattr(cfg, "use_system_proxy", False))
+    if not (broadcaster.wxpusher_configured or broadcaster.pushplus_configured):
         return
     try:
         morning = now.hour >= int(menu.get("morning_push_hour", 7))
@@ -586,29 +618,130 @@ def _push_meals(cfg, now, st):
             log.warning("采购提醒时间设置无效")
     if not (morning or shopping):
         return
+
+    day_str = now.date().isoformat()
+    hid = _household(cfg)
     try:
-        from domains.kitchen_controller import KitchenHubController
-        kh = KitchenHubController(
-            data_dir=cfg.data_dir, vault_root=cfg.vault, household_cfg=cfg.household,
-            members_cfg=cfg.members, ai_cfg=cfg.ai, menu_push_cfg=menu, ssl_ctx=core.SSL_CTX,
-            use_proxy=cfg.use_system_proxy,
-        )
-        if not (kh.broadcaster.wxpusher_configured or kh.broadcaster.pushplus_configured):
-            return
+        with _family_db(cfg) as db:
+            plan = db.execute(
+                """SELECT id, week_key, revision FROM meal_plans
+                   WHERE household_id=? AND status='published' AND week_start<=? AND week_end>=?
+                   ORDER BY published_at DESC LIMIT 1""",
+                (hid, day_str, day_str),
+            ).fetchone()
+            if not plan:
+                return
+            items = db.execute(
+                "SELECT meal_type, dishes_json FROM meal_plan_items WHERE plan_id=? AND meal_date=?",
+                (plan[0], day_str),
+            ).fetchall()
+            uid_rows = db.execute(
+                "SELECT id, wxpusher_uid FROM members WHERE household_id=? AND wxpusher_uid!=''",
+                (hid,),
+            ).fetchall()
+            has_jobs_tbl = bool(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_jobs'"
+            ).fetchone())
     except Exception:
-        log.warning("菜单推送通道初始化失败")
+        log.warning("只读查询当日菜单失败")
         return
-    if morning:
+
+    # 2. 若已落地 background_jobs 任务队列，则仅投递幂等任务由主进程 JobRunner 执行；否则轻量广播
+    if has_jobs_tbl:
         try:
-            if kh.push_daily_meal_card(now.date()):
-                st["last_menu_push"] = now.date().isoformat()
+            with _family_db(cfg, write=True) as db:
+                if morning and st.get("last_menu_push") != day_str:
+                    idem = f"menu_push:{hid}:{plan[0]}:{plan[2]}:{day_str}"
+                    db.execute(
+                        """INSERT OR IGNORE INTO background_jobs
+                           (job_type, idempotency_key, payload_json, status, attempts, max_attempts, run_after, created_at, updated_at)
+                           VALUES ('menu_push', ?, ?, 'pending', 0, 3, ?, ?, ?)""",
+                        (idem, json.dumps({"household_id": hid, "day": day_str}, ensure_ascii=False),
+                         now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
+                    )
+                    st["last_menu_push"] = day_str
+                if shopping and st.get("last_shopping_push") != day_str:
+                    idem = f"shopping_remind:{hid}:{day_str}"
+                    db.execute(
+                        """INSERT OR IGNORE INTO background_jobs
+                           (job_type, idempotency_key, payload_json, status, attempts, max_attempts, run_after, created_at, updated_at)
+                           VALUES ('shopping_remind', ?, ?, 'pending', 0, 3, ?, ?, ?)""",
+                        (idem, json.dumps({"household_id": hid, "day": day_str}, ensure_ascii=False),
+                         now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
+                    )
+                    st["last_shopping_push"] = day_str
+            return
         except Exception:
-            log.warning("清晨自动推送今日菜单失败")
-    if shopping:
-        try:
-            kh.push_shopping_reminder(now.date())
-        except Exception:
-            log.warning("自动推送采购提醒失败")
+            log.warning("投递菜单推送后台任务失败")
+            return
+
+    if morning and items and st.get("last_menu_push") != day_str:
+        meal_cn = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}
+        lines = [f"{day_str} 今日菜单 · 第{plan[2]}版"]
+        for mt, djson in items:
+            dishes = "、".join(d.get("name", "") for d in json.loads(djson or "[]"))
+            lines.append(f"{meal_cn.get(mt, mt)}：{dishes}")
+        uids = [r[1] for r in uid_rows if r[1]]
+        res = broadcaster.broadcast_menu_card(lines[0], lines, member_wxpusher_uids=uids)
+        if res.get("sent"):
+            st["last_menu_push"] = day_str
+
+
+def _send_p0_dual_alert(cfg, notifier, subject: str, body: str) -> bool:
+    """P0 级告警双推（QQ 邮箱 + WxPusher），任一送达即记为已通知。"""
+    mail_ok = notifier.send(subject, body)
+    wx_ok = False
+    menu = getattr(cfg, "menu_push", None) or {}
+    try:
+        from elder_delivery.wx_broadcaster import FamilyBroadcaster
+        bc = FamilyBroadcaster(menu, ssl_ctx=core.SSL_CTX, use_proxy=getattr(cfg, "use_system_proxy", False))
+        if bc.wxpusher_configured:
+            res = bc.broadcast_menu_card(subject, [line for line in body.splitlines() if line.strip()][:6])
+            wx_ok = bool(res.get("sent"))
+    except Exception:
+        pass
+    return bool(mail_ok or wx_ok)
+
+
+def run_watchdog_once(cfg, notifier, now=None):
+    """30 秒级独立轻量只读 Watchdog 单次探针（检查机器人 PID/心跳、relogin、死人开关）。"""
+    now = now or datetime.now()
+    st = load_state()
+    issues = st.setdefault("issues", {})
+    c = _public(check_bot(cfg))
+    if not c.ok:
+        it = issues.get(c.key)
+        # P0 告警防风暴：首次立即推，后续按 2 小时收敛重推
+        if not it or time.time() - it.get("last_sent", 0) > 2 * 3600:
+            sent = _send_p0_dual_alert(
+                cfg, notifier,
+                f"🚨 P0 告警：{c.name}异常",
+                f"{c.detail}\n检测时间：{now:%Y-%m-%d %H:%M:%S}",
+            )
+            issues[c.key] = {
+                "since": (it or {}).get("since", time.time()),
+                "last_sent": time.time() if sent else (it or {}).get("last_sent", 0),
+                "name": c.name,
+            }
+    else:
+        for k in ("bot", "bot_relogin"):
+            if k in issues:
+                it = issues.pop(k)
+                if it.get("last_sent"):
+                    mins = (time.time() - it.get("since", time.time())) / 60
+                    _send_p0_dual_alert(
+                        cfg, notifier,
+                        f"✅ 已恢复：{_CHECKS[k][0]}",
+                        f"{_CHECKS[k][0]} 已恢复正常（持续约 {mins:.0f} 分钟）。",
+                    )
+        # 仅在核心机器人健康时向外部死人开关发送反向心跳（每 10 分钟一次）
+        dms_url = getattr(cfg, "dead_man_switch_url", "")
+        if dms_url and (time.time() - float(st.get("last_dms_ping") or 0.0) >= 600):
+            from core.observability import ping_dead_man_switch
+            if ping_dead_man_switch(dms_url, ssl_ctx=core.SSL_CTX, use_proxy=getattr(cfg, "use_system_proxy", False)):
+                st["last_dms_ping"] = time.time()
+    save_state(st)
+    return c
 
 
 def run(cfg, notifier, now=None):
@@ -691,6 +824,14 @@ def run(cfg, notifier, now=None):
         if notifier.send(subject, body):
             st["last_report"] = today
 
+    # 外部死人开关（Dead Man's Switch）：主机器人正常时反向心跳
+    dms_url = getattr(cfg, "dead_man_switch_url", "")
+    if dms_url and "bot" not in current and "bot_relogin" not in current:
+        if time.time() - float(st.get("last_dms_ping") or 0.0) >= 600:
+            from core.observability import ping_dead_man_switch
+            if ping_dead_man_switch(dms_url, ssl_ctx=core.SSL_CTX, use_proxy=getattr(cfg, "use_system_proxy", False)):
+                st["last_dms_ping"] = time.time()
+
     save_state(st)
     for c in checks:
         log.info("%s %s：%s", "✓" if c.ok else "✗", c.name, c.detail)
@@ -698,18 +839,34 @@ def run(cfg, notifier, now=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="知识库巡检、告警、日报、备份")
+    ap = argparse.ArgumentParser(description="知识库巡检、告警、日报、备份、30s Watchdog")
     ap.add_argument("-c", "--config", default=str(BASE_DIR / "config.toml"))
     ap.add_argument("--test-email", action="store_true", help="发一封测试邮件")
     ap.add_argument("--check", action="store_true", help="立即巡检并打印（不发告警、不自动修复）")
     ap.add_argument("--backup", action="store_true", help="立即备份")
     ap.add_argument("--report", action="store_true", help="立即发日报")
+    ap.add_argument("--watchdog", action="store_true", help="启动 30 秒级独立只读 Watchdog 常驻监控")
+    ap.add_argument("--watchdog-once", action="store_true", help="执行单次 Watchdog 探针并退出")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
 
     cfg = core.Config(Path(args.config))
     core.USE_SYSTEM_PROXY = cfg.use_system_proxy
     notifier = Notifier(cfg.alert, core.SSL_CTX)
+
+    if args.watchdog_once:
+        c = run_watchdog_once(cfg, notifier)
+        print(f"{'✓' if c.ok else '✗'} {c.name}：{c.detail}")
+        sys.exit(0 if c.ok else 1)
+    if args.watchdog:
+        interval = max(10, int(getattr(cfg, "watchdog_interval_seconds", 30)))
+        log.info("✅ 启动独立只读 Watchdog，检测间隔 %d 秒", interval)
+        while True:
+            try:
+                run_watchdog_once(cfg, notifier)
+            except Exception:
+                log.warning("Watchdog 本轮检测异常")
+            time.sleep(interval)
 
     if args.test_email:
         if not notifier.configured:

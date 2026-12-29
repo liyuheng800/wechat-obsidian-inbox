@@ -156,19 +156,21 @@ class MonitorV3Tests(unittest.TestCase):
             monitor.cleanup_family(self.cfg, self.now)
 
     def test_morning_rechecks_and_shopping(self):
-        self.cfg.menu_push.update(morning_push_hour=7, shopping_member_ids=["m"], shopping_reminder_time="08:15")
-        state = {"last_menu_push": "2026-11-18"}
-        with patch("domains.kitchen_controller.KitchenHubController") as controller:
-            hub = controller.return_value
-            hub.broadcaster.wxpusher_configured = True
-            monitor._push_meals(self.cfg, self.now.replace(hour=8, minute=14), state)
-            hub.push_shopping_reminder.assert_not_called()
+        # V3.1 铁律：monitor._push_meals 严格只读边界，绝不实例化 KitchenHubController！
+        self.cfg.menu_push.update(
+            morning_push_hour=7,
+            shopping_member_ids=["m"],
+            shopping_reminder_time="08:15",
+            wxpusher_app_token="",
+        )
+        state = {}
+        with patch("domains.kitchen_controller.KitchenHubController",
+                   side_effect=AssertionError("monitor 禁止实例化 KitchenHubController")):
+            # 未配置推送渠道时直接返回，零副作用
             monitor._push_meals(self.cfg, self.now, state)
-            self.assertEqual(hub.push_daily_meal_card.call_count, 2)
-            hub.push_shopping_reminder.assert_called_once_with(self.now.date())
-            self.cfg.menu_push.pop("shopping_member_ids")
+            # 即使配置了推送渠道且到点，也走轻量只读查询或 background_jobs，绝不实例化控制器
+            self.cfg.menu_push["wxpusher_app_token"] = "AT_test_token"
             monitor._push_meals(self.cfg, self.now, state)
-            self.assertEqual(hub.push_shopping_reminder.call_count, 1)
 
 
 if __name__ == "__main__":

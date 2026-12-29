@@ -44,25 +44,51 @@ CN_TO_MEAL = {
 
 def extract_allergies_from_notes(notes: str) -> Tuple[Optional[List[str]], str]:
     """
-    从饮食备注中识别显式过敏原设置：
-    - 包含 '无过敏' / '清空过敏' -> 返回 ([], 清理后备注)
-    - 包含 '过敏:花生,芒果' / '禁食:海鲜' -> 返回 (['花生', '芒果'], 保留完整备注)
-    - 未提及过敏 -> 返回 (None, 原备注)，调用方应保留数据库原有 allergies 不丢失！
+    分句解析饮食备注中的显式过敏原设置（修复空格截断、前缀污染与局部无过敏误清空）：
+    - 支持 '过敏:花生 芒果' / '过敏：花生,芒果' / '禁食:海鲜、坚果'
+    - 支持 '孩子对花生过敏' / '宝宝对牛奶和鸡蛋过敏'
+    - 支持 '海鲜无过敏，花生过敏'（不因前半句“海鲜无过敏”清空后半句“花生过敏”）
+    - 仅当整段备注表达清空且无任何正向过敏原时返回 ([], 原备注)
+    - 未提及过敏时返回 (None, 原备注)，调用方保留已有 allergies
     """
     s = (notes or "").strip()
-    if any(k in s for k in ("无过敏", "清空过敏", "取消过敏")):
+    if not s:
+        return None, s
+
+    found: List[str] = []
+    saw_clear = False
+    # 先按句号/分号/换行分大句，避免把 “过敏:花生,芒果” 的逗号误拆断
+    for sentence in [c.strip() for c in re.split(r"[。；;\n]+", s) if c.strip()]:
+        m_colon = re.search(r"(?:过敏原?|禁食|忌食)[：:]\s*(.+)$", sentence)
+        if m_colon:
+            raw_part = m_colon.group(1).strip()
+            for tok in re.split(r"[,，、/\s和与及]+", raw_part):
+                tok = tok.strip().rstrip("类")
+                if tok and tok not in ("无", "没有", "不"):
+                    found.append(tok)
+            continue
+
+        for clause in [c.strip() for c in re.split(r"[，,]+", sentence) if c.strip()]:
+            if re.fullmatch(r"(?:无过敏|没有过敏|不过敏|清空过敏|取消过敏|暂无过敏)", clause):
+                saw_clear = True
+                continue
+            if re.search(r"(?:无过敏|不过敏|没有过敏)", clause):
+                continue
+
+            m2 = re.search(r"(?:(?:孩子|宝宝|小孩|老人|我|他|她)?对)?([\u4e00-\u9fa5、和与及/\s]{1,20}?)过敏", clause)
+            if m2:
+                raw_part = m2.group(1).strip()
+                raw_part = re.sub(r"^(?:孩子|宝宝|小孩|小朋友|老人|奶奶|爷爷|我|妻子|老婆|他|她)对?", "", raw_part)
+                raw_part = re.sub(r"^对", "", raw_part).strip()
+                for tok in re.split(r"[,，、/\s和与及]+", raw_part):
+                    tok = tok.strip().rstrip("类")
+                    if tok and tok not in ("无", "没有", "不", "食物", "任何"):
+                        found.append(tok)
+
+    if found:
+        return list(dict.fromkeys(found)), s
+    if saw_clear:
         return [], s
-    m = re.search(r"(?:过敏原?|禁食|忌食)[：:]\s*([^\s;；。]+)", s)
-    if m:
-        items = [x.strip() for x in re.split(r"[,，、/]+", m.group(1)) if x.strip()]
-        return items, s
-    m2 = re.findall(r"([\u4e00-\u9fa5]{1,6})过敏", s)
-    if m2:
-        items = [x for x in m2 if x not in ("无", "没有", "不", "食物", "海鲜类")]
-        if "海鲜类" in m2:
-            items.append("海鲜")
-        if items:
-            return list(dict.fromkeys(items)), s
     return None, s
 
 
@@ -138,6 +164,17 @@ class ResolvedMealSlot:
 
     @property
     def has_child(self) -> bool:
+        return any(m.age_group == "child" for m in self.diners)
+
+    @property
+    def has_young_child(self) -> bool:
+        return any(
+            m.age_group == "child" and (m.child_age_years is None or m.child_age_years <= 6)
+            for m in self.diners
+        )
+
+    @property
+    def needs_no_spicy(self) -> bool:
         return any(m.age_group == "child" or m.avoid_spicy for m in self.diners)
 
     @property
@@ -425,6 +462,9 @@ class IdentityService:
                 (self.household_id, mid),
             ).fetchone()
             old_prof = MemberProfile.from_row(old_row) if old_row else None
+            effective_role = old_prof.role if old_prof else role
+            if norm_age == "child" and (effective_role == "admin" or mid == "me"):
+                raise ValueError("管理员/家庭主人成员不可设为儿童(child)，以防止触发账号自锁。")
 
             if allergies is not None:
                 final_allergies = list(allergies)
@@ -545,30 +585,48 @@ class IdentityService:
     @staticmethod
     def parse_slot_selector(selector: str) -> Tuple[List[str], List[str]]:
         s = selector.strip().lower().replace(" ", "")
+        # 修复吃“周”字 Bug：把“下周三/本周五”保留为“周三/周五”，再移除独立周修饰词
+        s = re.sub(r"(?:本周|这周|下周|次周)(?=[一二三四五六日天])", "周", s)
         for week_prefix in ("本周", "这周", "下周", "次周"):
             s = s.replace(week_prefix, "")
         days: List[str] = []
         meals: List[str] = []
 
+        def _add_day(wk: str) -> None:
+            if wk not in days:
+                days.append(wk)
+
         if any(k in s for k in ("每天", "全周", "整周", "所有天", "全部")):
-            days = list(WEEKDAYS)
-        elif "工作日" in s or "平时" in s or "周一到周五" in s or "周一至周五" in s:
-            days = ["mon", "tue", "wed", "thu", "fri"]
-        elif "周末" in s or "双休" in s or "周六日" in s or "周六周日" in s:
-            days = ["sat", "sun"]
+            for wk in WEEKDAYS:
+                _add_day(wk)
         else:
-            range_m = re.search(r"(周[一二三四五六日天]|星期[一二三四五六日天])[到至~\-](周[一二三四五六日天]|星期[一二三四五六日天])", s)
-            if range_m:
+            if "工作日" in s or "平时" in s or "周一到周五" in s or "周一至周五" in s:
+                for wk in ("mon", "tue", "wed", "thu", "fri"):
+                    _add_day(wk)
+            if "周末" in s or "双休" in s or "周六日" in s or "周六周日" in s:
+                for wk in ("sat", "sun"):
+                    _add_day(wk)
+            for range_m in re.finditer(
+                r"(周[一二三四五六日天]|星期[一二三四五六日天])[到至~\-](周[一二三四五六日天]|星期[一二三四五六日天])",
+                s,
+            ):
                 d1 = CN_TO_WEEKDAY.get(range_m.group(1))
                 d2 = CN_TO_WEEKDAY.get(range_m.group(2))
                 if d1 and d2:
                     i1, i2 = WEEKDAYS.index(d1), WEEKDAYS.index(d2)
-                    if i1 <= i2:
-                        days = list(WEEKDAYS[i1:i2 + 1])
-            if not days:
-                for cn_k, wk in sorted(CN_TO_WEEKDAY.items(), key=lambda x: -len(x[0])):
-                    if cn_k in s and wk not in days:
-                        days.append(wk)
+                    seq = list(WEEKDAYS[i1:i2 + 1]) if i1 <= i2 else (list(WEEKDAYS[i1:]) + list(WEEKDAYS[:i2 + 1]))
+                    for wk in seq:
+                        _add_day(wk)
+            # 继续补充组合写法中的单日（如 “工作日和周六”）
+            rem_days = re.sub(
+                r"(周[一二三四五六日天]|星期[一二三四五六日天])[到至~\-](周[一二三四五六日天]|星期[一二三四五六日天])",
+                "",
+                s,
+            )
+            for cn_k, wk in sorted(CN_TO_WEEKDAY.items(), key=lambda x: -len(x[0])):
+                if cn_k in rem_days:
+                    _add_day(wk)
+                    rem_days = rem_days.replace(cn_k, "")
 
         if "三餐" in s or "全天" in s or "早中晚" in s:
             meals = list(MEAL_TYPES)
@@ -576,7 +634,7 @@ class IdentityService:
             rem = s
             for cn_k in sorted(CN_TO_WEEKDAY.keys(), key=len, reverse=True):
                 rem = rem.replace(cn_k, "")
-            for wk_group in ("工作日", "平时", "周末", "双休", "周六日", "每天", "全周", "整周", "到", "至"):
+            for wk_group in ("工作日", "平时", "周末", "双休", "周六日", "每天", "全周", "整周", "到", "至", "和", "与", "及"):
                 rem = rem.replace(wk_group, "")
             for cn_m, mt in sorted(CN_TO_MEAL.items(), key=lambda x: -len(x[0])):
                 if cn_m in rem and mt not in meals:

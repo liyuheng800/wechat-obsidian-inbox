@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ai_gateway.planning import MEAL_INGREDIENTS
 from ai_gateway.router import AdaptiveAIRouter
 from ai_gateway.types import AIResult, TaskProfile, validate_against_schema
-from domains.recipes import RecipeGap, build_template_menu, forbidden_term
+from domains.recipes import RecipeGap, build_template_menu, check_dish_safety, forbidden_term
 from domains.identity import (
     MEAL_CN,
     MEAL_TYPES,
@@ -833,7 +833,12 @@ class KitchenService:
         return cur_mon
 
     def _read_favorite_recipes_hint(self) -> str:
-        fav_file = self.vault_root / "10-家庭共享/厨房与菜单/家常菜谱偏好库.md"
+        base_dir = (
+            self.vault_root / "10-家庭共享" / "厨房与菜单"
+            if self.hid == "home_default"
+            else self.vault_root / "10-家庭共享" / self.hid / "厨房与菜单"
+        )
+        fav_file = base_dir / "家常菜谱偏好库.md"
         if not fav_file.exists():
             return "家常中餐为主：番茄炖牛腩、清蒸鲈鱼、虾仁滑蛋、土豆烧排骨、蒜蓉西兰花、肉末蒸蛋、山药排骨汤等。"
         try:
@@ -875,11 +880,10 @@ class KitchenService:
                 slot = slot_lookup[key]
                 meal_tip = str(m.get("elder_kid_tip") or "")
 
-                unprotected_spicy_dishes: List[str] = []
-
                 for d in dishes:
                     d_name = str(d.get("name") or "")
-                    d_steps = " ".join(str(s) for s in (d.get("steps") or []))
+                    d_steps_list = [str(s) for s in (d.get("steps") or [])]
+                    d_steps = " ".join(d_steps_list)
                     if not d_steps.strip():
                         return f"{md} {slot.meal_cn} 的《{d_name}》缺少做法"
                     for ing in d["ingredients"]:
@@ -891,30 +895,11 @@ class KitchenService:
                         normalize_ingredient_name(str(i.get("name") or "")) + " " + str(i.get("name") or "")
                         for i in (d.get("ingredients") or [])
                     ]
-                    per_dish_blob = f"{d_name} {' '.join(ing_names)} {d_steps}"
-
-                    # 1. 逐道菜 + 配料表检查全部出席成员过敏原
-                    for diner in slot.diners:
-                        alg = forbidden_term(diner, f"{per_dish_blob} {meal_tip}")
-                        if alg:
-                            return f"{md} {slot.meal_cn} 的《{d_name}》与 {diner.display_name} 的过敏原或禁用项冲突：{alg}"
-
-                    # 2. 逐道菜辣味检测
-                    is_dish_spicy = any(sp in per_dish_blob for sp in SPICY_KEYWORDS)
-                    if is_dish_spicy:
-                        dish_has_split = SAFE_SPLIT.search(d_steps)
-                        meal_tip_mentions_this = (
-                            SAFE_SPLIT.search(meal_tip)
-                            and (len(dishes) == 1 or d_name in meal_tip)
-                        )
-                        if not (dish_has_split or meal_tip_mentions_this):
-                            unprotected_spicy_dishes.append(d_name)
-
-                if slot.has_child and unprotected_spicy_dishes:
-                    return (
-                        f"{md} {slot.meal_cn} 有儿童用餐，菜品《{'、'.join(unprotected_spicy_dishes)}》含辣椒/辛辣配料，"
-                        "且未提供明确的『先盛出儿童清淡份再加辣』或免辣措施"
+                    safety_err = check_dish_safety(
+                        slot, d_name, ing_names, d_steps_list, meal_tip, dish_count=len(dishes)
                     )
+                    if safety_err:
+                        return safety_err
 
             missing = set(slot_lookup.keys()) - got_keys
             if missing:

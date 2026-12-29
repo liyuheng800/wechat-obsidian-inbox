@@ -170,7 +170,7 @@ class FamilyAssistant:
             if msg.uncertain and (simple in _APPROVE | _CANCEL | _PART or re.search("定稿|确认|取消|照办", simple)):
                 return finish("这段语音未听清，请再确认一次。", "clarify")
             if answer := await self._followup(actor, source, simple, now, voice=bool(msg.origin),
-                                              question=text.endswith(("?", "？"))):
+                                              question=text.endswith(("?", "？")), uncertain=bool(msg.uncertain)):
                 return answer
             stats_phrase = {"最近七天我用了几次": "使用统计7天", "我今天用了几次": "使用统计",
                             "今天用了多少token": "AI用量", "最近七天用了多少token": "AI用量7天",
@@ -312,7 +312,7 @@ class FamilyAssistant:
                 self.store.status(conn, draft["source"], "legacy_done")
             return result
 
-    async def _followup(self, actor, source, text, now, *, voice=False, question=False):
+    async def _followup(self, actor, source, text, now, *, voice=False, question=False, uncertain=False):
         code = re.fullmatch(r"(.+?)\s*#?([0-9a-fA-F]{6})", text)
         cmd = (code[1] if code else text).lstrip("/").strip()
         ordinal = re.fullmatch(r"(确认定稿|确认|取消|只记账|只入库)第([一二三四五1-5])(?:个|项|条|张|份)", cmd)
@@ -349,6 +349,9 @@ class FamilyAssistant:
                 for i, r in enumerate(rows[:5], 1))
         draft = rows[0]
         actions = json.loads(draft["actions"])
+        if uncertain:
+            self.store.mark(actor, source, "clarify")
+            return "这段语音未听清，原确认单已保留，尚未执行。\n" + self._summary(draft["request_id"], actions)
         if question:
             self.store.mark(actor, source, "followup")
             return "原确认单已保留，尚未执行。\n" + self._summary(draft["request_id"], actions)

@@ -15,47 +15,165 @@ class RecipeGap(ValueError):
     """缺少满足本餐所有硬约束的已知菜谱。"""
 
 
-# 只用于发现明显冲突，不能据此推断复合配料的完整成分。
-GROUPS = {
-    "蛋": ("鸡蛋", "蛋液", "水煮蛋", "蒸蛋", "炒蛋", "滑蛋", "蛋花", "蛋羹", "蛋黄", "蛋白", "鸡子"),
-    "奶": ("牛奶", "奶粉", "酸奶", "黄油", "奶酪", "乳制品", "乳清"),
-    "大豆": ("黄豆", "豆腐", "豆浆", "豆干", "酱油", "生抽", "老抽", "豆皮", "毛豆", "豆制品"),
-    "小麦": ("面条", "面粉", "馒头", "花卷", "面包", "挂面", "麦麸", "麸质"),
-    "猪肉": ("猪", "里脊肉", "肉末", "肉馅", "排骨", "五花肉"),
-    "牛肉": ("肥牛", "牛腩", "牛排"),
-    "鸡肉": ("鸡胸", "鸡腿", "鸡丝", "鸡丁", "鸡翅"),
-    "鱼": ("鱼肉", "鱼片", "鳕鱼", "鲈鱼", "鲫鱼", "三文鱼"),
-    "海鲜": ("鱼", "虾", "蟹", "蚝油", "贝", "蛤", "鱿", "海参"),
-    "坚果": ("花生", "腰果", "核桃", "杏仁", "榛子", "巴旦木"),
-    "花生": ("落花生", "花生油", "花生酱"),
+# 单向大类展开表（严格 大类 -> 子食材，严禁子食材反向污染父类，绝不含单字“奶”防误杀“奶奶/豆奶/椰奶”）
+ALLERGEN_CATEGORY_EXPANSIONS = {
+    "奶": ("牛奶", "奶粉", "酸奶", "黄油", "奶酪", "乳制品", "乳清", "奶油", "芝士", "炼乳", "鲜奶"),
+    "牛奶": ("牛奶", "奶粉", "酸奶", "黄油", "奶酪", "乳制品", "乳清", "奶油", "芝士", "炼乳", "鲜奶"),
+    "乳制品": ("牛奶", "奶粉", "酸奶", "黄油", "奶酪", "乳制品", "乳清", "奶油", "芝士", "炼乳", "鲜奶"),
+    "奶制品": ("牛奶", "奶粉", "酸奶", "黄油", "奶酪", "乳制品", "乳清", "奶油", "芝士", "炼乳", "鲜奶"),
+    "蛋": ("鸡蛋", "鸭蛋", "鹌鹑蛋", "蛋液", "水煮蛋", "蒸蛋", "炒蛋", "滑蛋", "蛋花", "蛋羹", "蛋黄", "蛋白", "鸡子"),
+    "鸡蛋": ("鸡蛋", "蛋液", "水煮蛋", "蒸蛋", "炒蛋", "滑蛋", "蛋花", "蛋羹", "蛋黄", "蛋白", "鸡子"),
+    "大豆": ("黄豆", "豆腐", "嫩豆腐", "老豆腐", "豆浆", "豆干", "酱油", "生抽", "老抽", "豆皮", "毛豆", "豆制品", "千张", "腐竹"),
+    "豆制品": ("豆腐", "嫩豆腐", "老豆腐", "豆浆", "豆干", "豆皮", "千张", "腐竹", "豆制品"),
+    "小麦": ("面条", "面粉", "馒头", "花卷", "面包", "挂面", "麦麸", "麸质", "饺子皮", "馄饨皮"),
+    "麸质": ("面条", "面粉", "馒头", "花卷", "面包", "挂面", "麦麸", "麸质"),
+    "海鲜": ("鱼", "鲈鱼", "鳕鱼", "鲫鱼", "三文鱼", "巴沙鱼", "草鱼", "带鱼", "虾", "虾仁", "鲜虾", "虾皮", "蟹", "蚝油", "贝", "蛤", "鱿", "海参", "扇贝", "花蛤"),
+    "坚果": ("花生", "腰果", "核桃", "杏仁", "榛子", "巴旦木", "开心果", "松子", "夏威夷果"),
+    "花生": ("花生", "落花生", "花生油", "花生酱", "花生碎"),
+    "鱼": ("鱼肉", "鱼片", "鳕鱼", "鲈鱼", "鲫鱼", "三文鱼", "巴沙鱼", "草鱼", "带鱼", "鲤鱼", "秋刀鱼", "清蒸鱼", "红烧鱼", "鱼汤"),
+    "虾": ("虾仁", "鲜虾", "虾皮", "青虾", "大虾", "基围虾"),
+    "猪肉": ("猪肉", "里脊肉", "肉末", "肉馅", "排骨", "五花肉", "猪蹄", "猪肝", "瘦肉"),
+    "牛肉": ("牛肉", "肥牛", "牛腩", "牛排", "牛腱"),
+    "鸡肉": ("鸡肉", "鸡胸肉", "鸡胸", "鸡腿", "鸡丝", "鸡丁", "鸡翅", "鸡中翅"),
+    "辣椒": ("辣椒", "小米辣", "尖椒", "泡椒", "剁椒", "青椒", "二荆条", "干辣椒", "辣椒油", "辣油"),
+}
+
+# 纯同义词映射（仅用于同一种食材的不同叫法，绝不跨品类扩散）
+EXACT_SYNONYMS = {
     "西红柿": ("番茄", "洋柿子"),
+    "番茄": ("西红柿", "洋柿子"),
     "土豆": ("马铃薯", "洋芋"),
     "上海青": ("青菜", "小油菜"),
-    "菜花": ("花菜",),
-    "虾": ("虾仁", "鲜虾", "虾皮"),
-    "辣椒": ("小米辣", "尖椒", "泡椒", "剁椒", "青椒", "二荆条"),
+    "菜花": ("花菜", "有机花菜"),
+    "豆腐": ("嫩豆腐", "老豆腐", "北豆腐", "南豆腐"),
+    "排骨": ("猪排", "肋排"),
 }
+
+# 名称误伤白名单：目标词出现于这些无关联词中时不算命中
+_FALSE_POSITIVE_COMPOUNDS = {
+    "鱼": ("鱼香肉丝", "鱼香茄子", "鱼香"),
+    "米": ("玉米", "小米辣"),
+    "奶": ("奶奶", "豆奶", "椰奶", "杏仁奶", "燕麦奶"),
+    "豆": ("土豆", "豆角", "四季豆", "豇豆"),
+}
+
+# 保留 GROUPS 导出以兼容可能引用它的旧测试，但其语义已收紧为安全展开集合
+GROUPS = ALLERGEN_CATEGORY_EXPANSIONS
+
+# 完整辛辣门禁关键词（补齐麻婆豆腐/豆瓣酱/花椒/麻椒/辣油/老干妈/芥末/微辣等，不误杀水煮蛋/水煮虾）
+SPICY_KEYWORDS = (
+    "麻辣", "麻婆豆腐", "麻婆", "豆瓣酱", "郫县豆瓣", "花椒", "麻椒", "藤椒",
+    "辣油", "辣椒油", "老干妈", "芥末", "微辣", "中辣", "重辣", "红油",
+    "水煮鱼", "水煮肉", "水煮牛", "剁椒", "辣子", "香辣", "酸辣", "川味",
+    "小米辣", "干辣椒", "干椒", "辣椒", "朝天椒", "二荆条", "尖椒", "虎皮青椒", "泡椒", "泡山椒",
+)
+
+# 6 岁及以下儿童细刺鱼类与整颗坚果门禁
+FINE_BONE_FISH_KEYWORDS = (
+    "鲫鱼", "草鱼", "带鱼", "鲤鱼", "鲢鱼", "鳙鱼", "鳊鱼", "武昌鱼", "秋刀鱼", "多刺鱼", "小黄鱼",
+)
+WHOLE_NUT_KEYWORDS = (
+    "整颗花生", "花生米", "腰果", "核桃仁", "杏仁", "巴旦木", "开心果", "松子",
+)
+SAFE_SPLIT_RE = re.compile(
+    r"(?:先盛|先分|另盛|分盛|单独).{0,12}(?:孩子|小孩|老幼|宝宝|儿童|免辣|清淡|小朋友)"
+    r"|(?:孩子|小孩|老幼|宝宝|儿童|小朋友).{0,8}(?:免辣|不放辣|不加辣|单独盛)"
+)
+_NEGATION_STRIP_RE = re.compile(r"(?:未放|不放|不含|无|没有|免|去)(?:任何)?[\u4e00-\u9fa5]{1,6}")
+
+
+def _strip_negated_phrases(text: str) -> str:
+    """剔除“未放花生/不含牛奶/无奶制品”等保护性否定描述，防止安全说明反触发过敏误报。"""
+    return _NEGATION_STRIP_RE.sub("", text)
+
+
+def _match_term_in_text(term: str, haystack: str) -> bool:
+    if not term or term not in haystack:
+        return False
+    cleaned = haystack
+    for fp in _FALSE_POSITIVE_COMPOUNDS.get(term, ()):
+        cleaned = cleaned.replace(fp, "")
+    return term in cleaned
 
 
 def forbidden_term(member: MemberProfile, contents: str) -> str:
+    """
+    单向食安/过敏原校验（只应传入 菜名 + 配料表 + 有效步骤，严禁传入 elder_kid_tip）：
+    - 大类过敏单向展开到子食材，绝不子食材反向污染父类；
+    - 剔除否定短语与误伤复合词（如“奶奶”/“鱼香肉丝”/“玉米”）。
+    """
     constraints = list(member.allergies)
     notes = member.dietary_notes or ""
     for phrase in re.findall(r"(?:不吃|禁食|忌食|不能吃|不碰|不要吃|不要|忌)[：:]?([^，。；;\s]+)", notes):
         constraints.extend(x for x in re.split(r"[,、/和]", phrase) if x not in ("辣", "辛辣"))
     if "素食" in notes or "吃素" in notes:
         constraints.extend(("猪肉", "牛肉", "鸡肉", "羊肉", "海鲜"))
-    haystack = re.sub(r"\s+", "", contents)
-    for term in constraints:
-        term = term.strip().rstrip("类")
+
+    haystack = _strip_negated_phrases(re.sub(r"\s+", "", contents))
+    for raw_term in constraints:
+        term = raw_term.strip().rstrip("类")
         if not term:
             continue
         equivalents = {term}
-        for family, aliases in GROUPS.items():
-            if term == family or (term in aliases and family not in ("海鲜", "坚果")):
-                equivalents.update((family, *aliases))
-        if any(name in haystack for name in equivalents):
+        if term in ALLERGEN_CATEGORY_EXPANSIONS:
+            equivalents.update(ALLERGEN_CATEGORY_EXPANSIONS[term])
+        if term in EXACT_SYNONYMS:
+            equivalents.update(EXACT_SYNONYMS[term])
+        # 防单字“奶”直接匹配，牛奶/奶制品一律用明确多字词组
+        equivalents.discard("奶")
+        if any(_match_term_in_text(name, haystack) for name in equivalents):
             return term
     return ""
+
+
+def check_dish_safety(
+    slot: ResolvedMealSlot,
+    dish_name: str,
+    ingredient_names: Sequence[str],
+    steps: Sequence[str],
+    meal_tip: str = "",
+    *,
+    dish_count: int = 1,
+) -> Optional[str]:
+    """
+    双层食安门禁统一判定（单道菜粒度）：
+    1. 过敏原与忌口：严禁扫描 meal_tip，仅扫描 菜名 + 配料 + 步骤；
+    2. 辣味门禁：有儿童或 avoid_spicy 成员时拦截所有辛辣菜品（除非该菜步骤或定向贴士明确先盛出免辣份）；
+    3. 幼童（<=6岁）细刺鱼类与整颗坚果硬拦截。
+    """
+    steps_txt = " ".join(str(s) for s in (steps or []))
+    ing_txt = " ".join(str(i) for i in (ingredient_names or []))
+    per_dish_blob = f"{dish_name} {ing_txt} {steps_txt}"
+
+    for diner in slot.diners:
+        alg = forbidden_term(diner, per_dish_blob)
+        if alg:
+            return f"{slot.meal_date} {slot.meal_cn} 的《{dish_name}》与 {diner.display_name} 的过敏原或禁用项冲突：{alg}"
+
+    # 2. 辣味门禁（使用解耦后的 needs_no_spicy）
+    cleaned_spicy_blob = _strip_negated_phrases(per_dish_blob)
+    is_dish_spicy = any(sp in cleaned_spicy_blob for sp in SPICY_KEYWORDS)
+    if is_dish_spicy and slot.needs_no_spicy:
+        dish_has_split = bool(SAFE_SPLIT_RE.search(steps_txt))
+        meal_tip_mentions_this = bool(
+            SAFE_SPLIT_RE.search(meal_tip or "") and (dish_count == 1 or dish_name in (meal_tip or ""))
+        )
+        if not (dish_has_split or meal_tip_mentions_this):
+            return (
+                f"{slot.meal_date} {slot.meal_cn} 有免辣/儿童成员用餐，菜品《{dish_name}》含辛辣/麻辣成分，"
+                "且未提供明确的『先盛出清淡免辣份』措施"
+            )
+
+    # 3. 6岁及以下儿童细刺鱼类与整颗坚果门禁
+    if slot.has_young_child:
+        for fish in FINE_BONE_FISH_KEYWORDS:
+            if fish in per_dish_blob:
+                return f"{slot.meal_date} {slot.meal_cn} 有 6 岁及以下儿童用餐，禁用细刺鱼类《{dish_name}》（{fish}）"
+        for nut in WHOLE_NUT_KEYWORDS:
+            if nut in per_dish_blob and "打碎" not in steps_txt and "磨粉" not in steps_txt and "酱" not in dish_name:
+                return f"{slot.meal_date} {slot.meal_cn} 有 6 岁及以下儿童用餐，禁用整颗坚果风险菜品《{dish_name}》（{nut}）"
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -147,8 +265,7 @@ def build_template_menu(slots: Sequence[ResolvedMealSlot], stock: Dict[str, floa
         for recipe in RECIPES:
             if recipe.kind not in options:
                 continue
-            contents = " ".join((recipe.name, *recipe.grams, *recipe.steps))
-            if any(forbidden_term(d, contents) for d in slot.diners):
+            if check_dish_safety(slot, recipe.name, list(recipe.grams.keys()), recipe.steps):
                 continue
             if wanted and (recipe.name == wanted or wanted in recipe.grams):
                 requested.add(recipe.name)

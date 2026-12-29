@@ -311,7 +311,12 @@ function fallbackBrowserSpeak(text, sessionTok) {{
 }}
 
 function escapeHtml(s) {{
-  return String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  return String(s || "")
+    .replace(/&/g,"&amp;")
+    .replace(/</g,"&lt;")
+    .replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;")
+    .replace(/'/g,"&#39;");
 }}
 
 function renderCurrentMeal() {{
@@ -423,6 +428,8 @@ class ElderMenuWebServer:
         allowed_media_getter: Optional[Callable[[], Set[str]]] = None,
         public_base_url: str = "",
         delivery_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        db: Any = None,
+        status_file: Optional[Path] = None,
     ):
         clean_host = (host or "127.0.0.1").strip().lower()
         if clean_host not in LOOPBACK_HOSTS:
@@ -438,6 +445,8 @@ class ElderMenuWebServer:
         self.household_name_getter = household_name_getter
         self.allowed_media_getter = allowed_media_getter
         self.public_base_url = public_base_url.rstrip("/")
+        self.db = db
+        self.status_file = status_file
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -517,15 +526,68 @@ class ElderMenuWebServer:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-            def do_GET(self) -> None:
+            def _send_security_headers(self) -> None:
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+
+            def _is_intranet_client(self) -> bool:
+                ip = (self.client_address[0] if self.client_address else "").strip()
+                if ip in ("127.0.0.1", "::1", "localhost") or ip.startswith("100."):
+                    # 若经公网反代/Funnel 转发带了外部 X-Forwarded-For，则拒绝访问内网运维端点
+                    xff = (self.headers.get("X-Forwarded-For") or "").strip()
+                    if xff and not any(xff.startswith(p) for p in ("127.0.0.1", "::1", "100.")):
+                        return False
+                    return True
+                return False
+
+            def do_HEAD(self) -> None:
                 parsed = urlparse(self.path)
                 path = unquote(parsed.path)
                 if path == "/healthz":
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", "11")
+                    self._send_security_headers()
                     self.end_headers()
-                    self._safe_write(b'{"ok":true}')
+                    return
+                self.send_response(405)
+                self._send_security_headers()
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path)
+                if path == "/healthz":
+                    from core.observability import build_healthz_payload
+                    payload = json.dumps(
+                        build_healthz_payload(db=outer.db, status_file=outer.status_file),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self._send_security_headers()
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self._safe_write(payload)
+                    return
+
+                if path == "/metrics":
+                    if not self._is_intranet_client():
+                        self.send_response(403)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self._send_security_headers()
+                        self.send_header("Content-Length", "9")
+                        self.end_headers()
+                        self._safe_write(b"Forbidden")
+                        return
+                    from core.observability import GLOBAL_METRICS
+                    body = GLOBAL_METRICS.render_prometheus(db=outer.db).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    self._send_security_headers()
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self._safe_write(body)
                     return
 
                 m = re.match(r"^/m/([A-Za-z0-9_\-]+)(/.*)?$", path)

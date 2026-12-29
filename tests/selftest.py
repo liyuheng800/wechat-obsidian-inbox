@@ -115,6 +115,7 @@ async def run():
         example = example.replace('"填你的 Bot ID"', '"B"').replace('"填你的 Secret"', '"S"')
         example = example.replace('path = "~/知识库"', f'path = "{tmp / "vault"}"')
         example = example.replace("\n[wecom]\n", f'\n[wecom]\nws_url = "ws://127.0.0.1:{port}"\n').replace('channel = "weixin"', 'channel = "wecom"')
+        example = example.replace('secret = "S"\nallowed_users = []', 'secret = "S"\nallowed_users = ["me"]')
         cfg_path.write_text(example, "utf-8")
 
         bot.BASE_DIR = tmp

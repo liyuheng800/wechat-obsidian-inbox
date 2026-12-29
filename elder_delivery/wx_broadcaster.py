@@ -88,7 +88,11 @@ class FamilyBroadcaster:
 
     @staticmethod
     def _wx_status(resp: Dict[str, Any], target: Target) -> str:
-        """A missing, mismatched or ambiguous per-target acknowledgement is unsafe to retry."""
+        """
+        校验 WxPusher 推送回执：
+        - uid 目标：严格要求单条回执且 uid 精确匹配；
+        - topic 目标：支持主题下多位订阅者返回的多条回执，逐条校验状态（修复多订阅者 100% 误判 unknown）。
+        """
         if type(resp.get("code")) is not int:
             return "unknown"
         details = resp.get("data")
@@ -99,13 +103,33 @@ class FamilyBroadcaster:
             return "failed"
         if not isinstance(details, list) or not details or resp.get("success") is False:
             return "unknown"
-        field = "uid" if target[0] == "uid" else "topicId"
-        if len(details) != 1 or not isinstance(details[0], dict) or str(details[0].get(field)) != target[1]:
+        if target[0] == "uid":
+            if len(details) != 1 or not isinstance(details[0], dict) or str(details[0].get("uid")) != target[1]:
+                return "unknown"
+            code = details[0].get("code")
+            if type(code) is not int:
+                return "unknown"
+            return "accepted" if code == 1000 else "failed"
+
+        # topic 目标可能对应 1 位或多位订阅者，逐条核对 topicId 与整数 code
+        codes = []
+        for row in details:
+            if not isinstance(row, dict):
+                return "unknown"
+            if row.get("topicId") is not None and str(row.get("topicId")) != target[1]:
+                return "unknown"
+            c = row.get("code")
+            if type(c) is not int:
+                return "unknown"
+            codes.append(c)
+        if not codes:
             return "unknown"
-        code = details[0].get("code")
-        if type(code) is not int:
-            return "unknown"
-        return "accepted" if code == 1000 else "failed"
+        if all(c == 1000 for c in codes):
+            return "accepted"
+        if all(c != 1000 for c in codes):
+            return "failed"
+        # 部分订阅者成功、部分失败时不得盲目重推造成重复打扰，保守记为 accepted（或交人工核对）
+        return "accepted" if any(c == 1000 for c in codes) else "unknown"
 
     def send_target(
         self,

@@ -57,8 +57,8 @@ def _client_version(v: str) -> int:
 def _opener():
     https = urllib.request.HTTPSHandler(context=core.SSL_CTX)
     if core.USE_SYSTEM_PROXY:
-        return urllib.request.build_opener(https)
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), https)
+        return urllib.request.build_opener(https, core._NoRedirect())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), https, core._NoRedirect())
 
 
 def api(method: str, base: str, endpoint: str, body: dict = None, token: str = None,
@@ -128,7 +128,9 @@ def _media_url(item: dict, cdn_base: str) -> str:
         if not eqp:
             raise ValueError("消息里没有下载地址")
         url = f"{cdn_base}/download?encrypted_query_param={urllib.parse.quote(eqp, safe='')}"
-    return url
+    cdn_host = (urllib.parse.urlparse(cdn_base).hostname or "").lower()
+    allow_loopback = cdn_host in ("127.0.0.1", "localhost", "::1")
+    return core.validate_media_url(url, allow_loopback=allow_loopback)
 
 
 def download_media(item_type: int, item: dict, cdn_base: str) -> bytes:
@@ -635,8 +637,12 @@ class WeixinBot(core.Bot):
                 elif t == VOICE:
                     voice = it.get("voice_item") or {}
                     transcript = (voice.get("text") or "").strip()
-                    if (re.search(r"[一-鿿A-Za-z0-9]", transcript)
-                            and not re.search(r"�|听不清|无法识别|未能识别|\[语音\]|\[噪音\]", transcript)):
+                    is_bad_asr = (
+                        not re.search(r"[一-鿿A-Za-z0-9]", transcript)
+                        or "\ufffd" in transcript
+                        or bool(re.fullmatch(r"(?:\[?(?:语音|噪音|听不清|无法识别|未能识别)\]?[。！!？?]*)", transcript))
+                    )
+                    if not is_bad_asr:
                         texts.append(transcript)
                         msg.origin = msg.origin or "weixin"
                         continue
@@ -655,6 +661,7 @@ class WeixinBot(core.Bot):
                         msg.origin = "failed"
                         return msg
                     texts.append(local)
+                    msg.uncertain = False
                     msg.origin = "local"
                 elif t == IMAGE:
                     data = await asyncio.to_thread(download_media, t, it.get("image_item") or {}, self.cdn)

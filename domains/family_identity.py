@@ -76,3 +76,64 @@ class FamilyIdentity:
         return bool(conn.execute("""SELECT 1 FROM family_accounts
             WHERE household_id=? AND member_id=? AND channel=? AND account=? AND owner=?""",
             (self.hid, actor.member, actor.channel, actor.account, int(actor.owner))).fetchone())
+
+    def rebind_owner(self, new_owner_uid: str, instance: str) -> Actor:
+        """CLI 换绑主人账号：解除旧主人绑定并原子切换到新的 (instance, uid)，防止重登或换号导致全家永久锁死。"""
+        uid = (new_owner_uid or "").strip()
+        inst = (instance or "").strip()
+        if not uid or not inst:
+            raise ValueError("换绑主人需要提供非空的 new_owner_uid 与 instance")
+        actor = Actor(self.hid, self.owner_id, self.channel, digest(inst, uid), True)
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._profile_allowed(conn, actor):
+                raise ValueError(f"主人档案 {self.owner_id} 不存在或角色/年龄组非法，无法换绑")
+            conn.execute(
+                "DELETE FROM family_accounts WHERE household_id=? AND channel=? AND (owner=1 OR member_id=?)",
+                (self.hid, self.channel, self.owner_id),
+            )
+            conn.execute(
+                """INSERT INTO family_accounts(household_id,member_id,channel,account,owner,bound_at)
+                   VALUES (?,?,?,?,1,?)""",
+                (self.hid, self.owner_id, self.channel, actor.account, self.db.now_iso()),
+            )
+        return actor
+
+    def migrate_instance(self, new_owner_uid: str, new_instance: str,
+                         bindings: Optional[dict] = None) -> int:
+        """CLI 迁移机器人实例（如微信重扫 ilink_bot_id 变化或企微重建机器人）：按最新实例重建全部成员账号绑定。"""
+        uid = (new_owner_uid or "").strip()
+        inst = (new_instance or "").strip()
+        if not uid or not inst:
+            raise ValueError("实例迁移需要提供有效的 owner_uid 与 new_instance")
+        bind_map = dict(self.bindings if bindings is None else bindings)
+        now = self.db.now_iso()
+        migrated = 0
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner_actor = Actor(self.hid, self.owner_id, self.channel, digest(inst, uid), True)
+            if not self._profile_allowed(conn, owner_actor):
+                raise ValueError(f"主人档案 {self.owner_id} 不合法，已中止迁移")
+            conn.execute(
+                "DELETE FROM family_accounts WHERE household_id=? AND channel=?",
+                (self.hid, self.channel),
+            )
+            conn.execute(
+                """INSERT INTO family_accounts(household_id,member_id,channel,account,owner,bound_at)
+                   VALUES (?,?,?,?,1,?)""",
+                (self.hid, self.owner_id, self.channel, owner_actor.account, now),
+            )
+            migrated += 1
+            for member_uid, member_id in bind_map.items():
+                if not member_uid or not member_id or member_id == self.owner_id:
+                    continue
+                m_actor = Actor(self.hid, member_id, self.channel, digest(inst, str(member_uid)), False)
+                if not self._profile_allowed(conn, m_actor):
+                    continue
+                conn.execute(
+                    """INSERT OR REPLACE INTO family_accounts(household_id,member_id,channel,account,owner,bound_at)
+                       VALUES (?,?,?,?,0,?)""",
+                    (self.hid, member_id, self.channel, m_actor.account, now),
+                )
+                migrated += 1
+        return migrated

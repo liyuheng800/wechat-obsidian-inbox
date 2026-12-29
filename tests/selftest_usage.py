@@ -56,7 +56,9 @@ async def check_api_releases(tmp, remote, policy):
         ("unauthorized", 401, dict(denied, billed=False), True),
         ("depleted", 402, dict(depleted, billed=False), True),
         ("zero_reported", 402, dict(depleted, usage={"prompt_tokens": 0, "completion_tokens": 0}), True),
-        ("no_proof", 401, denied, False),
+        # V3.1 修复：标准 401/402 错误信封不要求虚构 billed:false，直接释放预留防预算死锁
+        ("standard_401_no_billed_field", 401, denied, True),
+        ("billed_true_keep", 401, dict(denied, billed=True), False),
         ("not_json", 402, "insufficient_balance", False),
         ("conflict", 402, dict(depleted, billed=False, usage={"total_tokens": 45}), False),
         ("wrong_status", 429, dict(denied, billed=False), False),

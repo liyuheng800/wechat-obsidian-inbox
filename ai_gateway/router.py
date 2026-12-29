@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import ssl
@@ -10,25 +11,31 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from core.observability import GLOBAL_METRICS
 from storage.db import Database
 
 from .planning import proposal
 from .usage import UsageLedger, capture_usage, current_request
 from .providers import (
     BaseAIProvider,
+    ClaudeAPIProvider,
     CodexCLIProvider,
     GeminiCLIProvider,
     LocalOllamaProvider,
+    OpenAIAPIProvider,
     OpenAICompatibleAPIProvider,
 )
 from .types import (
     AIResult,
+    AudioTranscriptionResult,
+    ImageGenerationResult,
     ProviderAuthError,
     ProviderError,
     ProviderNotSentError,
     ProviderQuotaExhaustedError,
     ProviderRateLimitError,
     TaskProfile,
+    ToolResult,
     validate_against_schema,
 )
 
@@ -40,11 +47,11 @@ MAX_ATTEMPTS = 4
 
 class AdaptiveAIRouter:
     """
-    多因子成本与能力感知的自适应智能 AI 路由引擎：
-    1. 硬能力与健康熔断过滤 + 配置指纹变更自动解冻（更换 Key / 充值后重启自动解除旧熔断）
-    2. 严格成本层级分组（组 0 免费本地/包月 CLI 永远优先于 组 1 按量现金 API）+ 组内多因子效用评分
-    3. 代次状态锁（state_epoch）防并发旧请求清除新触发的 429/402 熔断，事务外异步发送告警不阻塞事件循环
-    4. 递归 Schema 校验 + 全节点置信度门禁 + 领域业务不变量自愈升阶 + 调用链总截止时间控制
+    V3.1 多模型成本与能力感知的自适应智能 AI 路由引擎：
+    1. 支持多远程供应商注册表（openai_api / claude_api / deepseek_api）+ 本地 local_ollama（离线/超额/隐私兜底）
+    2. 原生支持 Parallel Tool Calling (`execute_tools`)、Vision、Audio (`transcribe_audio`) 与 Image (`generate_image`)
+    3. 双币种额度桶（USD $90 硬顶/$75 预警 + CNY 预算），HTTP 401/402 预留即时释放，修复 local_ollama 过度冷却
+    4. 隐私硬防线：`privacy == "strict_local"` 永远禁止任何远程节点
     """
 
     def __init__(
@@ -81,19 +88,26 @@ class AdaptiveAIRouter:
         if "local_slm_model" in cfg and "model" not in local_cfg:
             local_cfg["model"] = cfg["local_slm_model"]
 
+        openai_cfg = dict(cfg.get("openai_api") or {})
+        claude_cfg = dict(cfg.get("claude_api") or {})
         codex_cfg = dict(cfg.get("codex_cli") or {})
         gemini_cfg = dict(cfg.get("gemini_cli") or {})
         api_cfg = dict(cfg.get("deepseek_api") or cfg.get("api") or {})
 
-        return [
+        items: List[BaseAIProvider] = []
+        if openai_cfg:
+            items.append(OpenAIAPIProvider(openai_cfg, ssl_ctx=ssl_ctx, use_proxy=use_proxy))
+        if claude_cfg:
+            items.append(ClaudeAPIProvider(claude_cfg, ssl_ctx=ssl_ctx, use_proxy=use_proxy))
+        items.extend([
             LocalOllamaProvider(local_cfg),
             GeminiCLIProvider(gemini_cfg),
             CodexCLIProvider(codex_cfg),
             OpenAICompatibleAPIProvider(api_cfg, ssl_ctx=ssl_ctx, use_proxy=use_proxy),
-        ]
+        ])
+        return items
 
     def _sync_health_rows_with_config(self) -> None:
-        """初始化健康表；若检测到某节点的配置指纹发生变化（如更新了 API Key），自动解除旧熔断。"""
         now = self.db.now_iso()
         with self.db.tx() as conn:
             for p in self.providers:
@@ -139,6 +153,12 @@ class AdaptiveAIRouter:
                 conn.execute(
                     """UPDATE ai_provider_health
                        SET status = 'healthy', fail_count = 0, success_count = 0, total_calls = 0,
+                           cooldown_until = 0.0, state_epoch = state_epoch + 1, last_error = '', updated_at = ?
+                       WHERE provider_id = ?""",
+                    (now, provider_id),
+                ) if provider_id else conn.execute(
+                    """UPDATE ai_provider_health
+                       SET status = 'healthy', fail_count = 0, success_count = 0, total_calls = 0,
                            cooldown_until = 0.0, state_epoch = state_epoch + 1, last_error = '', updated_at = ?""",
                     (now,),
                 )
@@ -157,32 +177,51 @@ class AdaptiveAIRouter:
             return "local"
         if isinstance(provider, (CodexCLIProvider, GeminiCLIProvider)):
             return "cli"
-        if isinstance(provider, OpenAICompatibleAPIProvider):
+        if isinstance(provider, (OpenAIAPIProvider, ClaudeAPIProvider, OpenAICompatibleAPIProvider)):
             return "api"
         return "unknown"
 
-    def _permitted(self, p, task, planning):
-        # 只有 plan_candidates 内部构造的标准字段可走外部服务。任务名称不能提升权限。
+    def _remote_api_allowed(self, p: BaseAIProvider) -> bool:
+        if self.policy.get("allow_api") is not True:
+            return False
+        price = getattr(p, "price", None)
+        base_url = getattr(p, "base_url", "")
+        if price is None or not base_url:
+            return False
+        # 允许生产 https:// 以及测试期显式回环 Mock HTTP Server (127.0.0.1/localhost)
+        is_safe_url = base_url.startswith("https://") or (
+            self.policy.get("allow_loopback_api_for_test") is True
+            and (base_url.startswith("http://127.0.0.1") or base_url.startswith("http://localhost"))
+        )
+        if not is_safe_url:
+            return False
+        monthly_lim, call_lim = self.usage.limits_for(price.currency)
+        return monthly_lim > 0 and call_lim > 0
+
+    def _permitted(self, p: BaseAIProvider, task: TaskProfile, planning: bool, *, remote_direct: bool = False) -> bool:
         channel = self._channel(p)
         if channel == "local":
             return True
-        if not planning or task.privacy == "strict_local":
+        if task.privacy == "strict_local":
+            return False
+        allow_remote = planning or (remote_direct and self.policy.get("allow_remote_intent") is True)
+        if not allow_remote:
             return False
         if channel == "cli":
             return (self.policy.get("allow_cli") is True and p.isolated_subscription
                     and not getattr(p, "extra_args", None))
         if channel == "api":
-            return (self.policy.get("allow_api") is True and p.price is not None
-                    and p.base_url.startswith("https://") and self.usage.monthly_limit > 0
-                    and self.usage.call_limit > 0)
+            return self._remote_api_allowed(p)
         return False
 
-    def score_candidates(self, task: TaskProfile, *, planning=False) -> List[Tuple[int, float, BaseAIProvider]]:
-        """
-        返回按 (cost_tier ASC, score DESC) 排序的候选节点列表：
-        - cost_tier == 0: 免费本地算力与包月沉没成本 CLI（永远排在第一梯队）
-        - cost_tier == 1: 按量现金 API（严格限定为第一梯队全部不可用或质量未过关后的最后备选兜底）
-        """
+    def score_candidates(
+        self,
+        task: TaskProfile,
+        *,
+        planning: bool = False,
+        remote_direct: bool = False,
+        prefer_remote_first: bool = False,
+    ) -> List[Tuple[int, float, BaseAIProvider]]:
         health_map = self._load_health_map()
         now_ts = time.time()
         scored: List[Tuple[int, float, BaseAIProvider]] = []
@@ -190,7 +229,7 @@ class AdaptiveAIRouter:
         for p in self.providers:
             if not p.is_configured():
                 continue
-            if not self._permitted(p, task, planning):
+            if not self._permitted(p, task, planning, remote_direct=remote_direct):
                 continue
             cap_fit = p.capability_fit(task.modality, task.complexity)
             if cap_fit <= 0.0:
@@ -207,7 +246,14 @@ class AdaptiveAIRouter:
             sla_ms = 4500.0 if task.latency_sla == "interactive" else 30000.0
             lat_penalty = min(1.0, avg_lat_ms / sla_ms)
 
-            cost_tier = int(self._channel(p) == "api" or p.marginal_cost >= CASH_COST_TIER_THRESHOLD)
+            channel = self._channel(p)
+            if prefer_remote_first and remote_direct:
+                # Layer 1 主力顺序：openai_api (0) -> claude_api (1) -> deepseek_api (2) -> local (3)
+                rank_map = {"openai_api": 0, "claude_api": 1, "deepseek_api": 2}
+                cost_tier = rank_map.get(p.provider_id, 3 if channel == "local" else 2)
+            else:
+                cost_tier = int(channel == "api" or p.marginal_cost >= CASH_COST_TIER_THRESHOLD)
+
             score = (
                 40.0 * cap_fit
                 - 30.0 * p.marginal_cost
@@ -220,7 +266,6 @@ class AdaptiveAIRouter:
         return scored
 
     def _check_provider_ready_epoch(self, provider_id: str) -> Optional[int]:
-        """在真正发起调用前二次核对最新熔断状态，并返回发起时刻的 state_epoch 代次。"""
         now_ts = time.time()
         with self.db.read() as conn:
             row = conn.execute(
@@ -234,7 +279,6 @@ class AdaptiveAIRouter:
         return int(row["state_epoch"] or 0)
 
     def _record_success(self, provider_id: str, latency_ms: float, start_epoch: int) -> None:
-        """仅当 state_epoch 未被并发新熔断推进时才清除冷却状态，防止慢请求覆盖新触发的 429/402 熔断。"""
         now = self.db.now_iso()
         now_ts = time.time()
         with self.db.tx() as conn:
@@ -247,24 +291,16 @@ class AdaptiveAIRouter:
             if row and int(row["state_epoch"] or 0) == start_epoch and row["status"] != "exhausted" and float(row["cooldown_until"] or 0.0) <= now_ts:
                 conn.execute(
                     """UPDATE ai_provider_health
-                       SET status = 'healthy',
-                           fail_count = 0,
-                           success_count = success_count + 1,
-                           total_calls = total_calls + 1,
-                           avg_latency_ms = ?,
-                           cooldown_until = 0.0,
-                           updated_at = ?
+                       SET status = 'healthy', fail_count = 0, success_count = success_count + 1,
+                           total_calls = total_calls + 1, avg_latency_ms = ?, cooldown_until = 0.0, updated_at = ?
                        WHERE provider_id = ? AND state_epoch = ?""",
                     (new_lat, now, provider_id, start_epoch),
                 )
             else:
-                # 并发期间已发生新熔断：仅累计成功计数与平均耗时，绝不冲掉熔断状态
                 conn.execute(
                     """UPDATE ai_provider_health
-                       SET success_count = success_count + 1,
-                           total_calls = total_calls + 1,
-                           avg_latency_ms = ?,
-                           updated_at = ?
+                       SET success_count = success_count + 1, total_calls = total_calls + 1,
+                           avg_latency_ms = ?, updated_at = ?
                        WHERE provider_id = ?""",
                     (new_lat, now, provider_id),
                 )
@@ -272,7 +308,6 @@ class AdaptiveAIRouter:
     async def _record_failure(self, provider: BaseAIProvider, err: Exception) -> None:
         now_ts = time.time()
         now_iso = self.db.now_iso()
-        # 任意错误可能带有原文、图片路径或敏感凭据，禁止记录错误正文。
         err_msg = self._error_code(err)
         alert_payload: Optional[Tuple[str, str]] = None
 
@@ -303,25 +338,20 @@ class AdaptiveAIRouter:
                     )
             else:
                 new_status = "degraded" if fails >= 3 else "healthy"
+                # 修复 local_ollama 过度冷却：单次冷启动超时/非 JSON 不再直接停摆 3 分钟，连续 >=3 次才短冷却 45 秒
                 if provider.provider_id == "local_ollama":
-                    cooldown_until = now_ts + 180
+                    cooldown_until = (now_ts + 45) if fails >= 3 else 0.0
                 else:
-                    cooldown_until = (now_ts + 300) if fails >= 3 else 0.0
+                    cooldown_until = (now_ts + 180) if fails >= 3 else 0.0
 
             conn.execute(
                 """UPDATE ai_provider_health
-                   SET status = ?,
-                       fail_count = ?,
-                       total_calls = total_calls + 1,
-                       cooldown_until = ?,
-                       state_epoch = state_epoch + 1,
-                       last_error = ?,
-                       updated_at = ?
+                   SET status = ?, fail_count = ?, total_calls = total_calls + 1,
+                       cooldown_until = ?, state_epoch = state_epoch + 1, last_error = ?, updated_at = ?
                    WHERE provider_id = ?""",
                 (new_status, fails, cooldown_until, err_msg, now_iso, provider.provider_id),
             )
 
-        # 退出数据库事务锁后再在后台线程发送 SMTP 邮件告警，避免阻塞微信异步事件循环
         if alert_payload and self.alert_callback:
             try:
                 await asyncio.to_thread(self.alert_callback, alert_payload[0], alert_payload[1])
@@ -341,7 +371,9 @@ class AdaptiveAIRouter:
         return "provider_error"
 
     def _log_call(self, ref, task, provider, escalated, latency, status, code, unbilled=""):
-        # 旧报表仍能按节点统计。明细使用枚举值，不透传供应商响应或领域诊断。
+        GLOBAL_METRICS.inc("family_hub_ai_calls_total", provider=provider.provider_id, status=status)
+        if status == "ok":
+            GLOBAL_METRICS.observe_latency(f"ai_{provider.provider_id}", latency)
         with self.db.tx() as conn:
             self.usage.finish(conn, ref, status, latency, unbilled)
             conn.execute(
@@ -377,13 +409,18 @@ class AdaptiveAIRouter:
         system_prompt: str,
         user_prompt: str,
         image_paths: Optional[List[Path]] = None,
+        *,
+        allow_remote: bool = False,
     ) -> AIResult:
-        """原始消息、附件和旧业务的通用入口，只允许本地处理。"""
-        return await self._dispatch(task, system_prompt, user_prompt, image_paths, planning=False)
+        """通用结构化 JSON 推理入口。隐私 strict_local 永远仅走本地；常规任务按 policy 决定是否直连远程。"""
+        remote_direct = bool(allow_remote and self.policy.get("allow_remote_intent") is True and task.privacy != "strict_local")
+        return await self._dispatch(
+            task, system_prompt, user_prompt, image_paths,
+            planning=False, remote_direct=remote_direct, prefer_remote_first=remote_direct,
+        )
 
     async def plan_candidates(self, kind: str, *, ingredients=(), servings=1,
                               subject="", minutes=20) -> AIResult:
-        """只接受受限枚举和数量，不接受 prompt、原文、附件或任意 schema。"""
         try:
             task, system, prompt = proposal(kind, ingredients, servings, subject, minutes)
         except ValueError:
@@ -391,9 +428,201 @@ class AdaptiveAIRouter:
             raise
         return await self._dispatch(task, system, prompt, None, planning=True)
 
-    async def _dispatch(self, task, system, prompt, images, *, planning):
+    async def execute_tools(
+        self,
+        task: TaskProfile,
+        system_prompt: str,
+        user_prompt: str,
+        tools: List[Dict[str, Any]],
+        image_paths: Optional[List[Path]] = None,
+        parallel_tool_calls: bool = True,
+    ) -> ToolResult:
+        """Layer 1 主力 Parallel Tool Calling 统一入口，支持自动降级链（openai_api -> claude_api -> deepseek_api）。"""
+        if task.privacy == "strict_local":
+            raise RuntimeError("strict_local 隐私任务禁止外发至远程 Tool Calling 模型")
         request_id, task_id = current_request(), uuid.uuid4().hex
-        candidates = self.score_candidates(task, planning=planning)
+        tool_task = TaskProfile(
+            task_name=task.task_name,
+            modality="tools",
+            complexity=task.complexity,
+            latency_sla=task.latency_sla,
+            privacy=task.privacy,
+            total_timeout_seconds=task.total_timeout_seconds,
+        )
+        candidates = self.score_candidates(
+            tool_task, planning=False, remote_direct=True, prefer_remote_first=True
+        )
+        if not candidates:
+            self.usage.decision(request_id, task.task_name, "", "no_tool_candidate")
+            raise RuntimeError("当前没有可用的支持 Tool Calling 的已授权 AI 节点")
+
+        est_tokens = max(256, int((len(system_prompt) + len(user_prompt) + len(json.dumps(tools, ensure_ascii=False))) * 0.6))
+        if image_paths:
+            est_tokens += 1200 * len(image_paths)
+        deadline = time.monotonic() + max(5.0, float(task.total_timeout_seconds or 45.0))
+        escalated: List[str] = []
+        last = "no_candidate"
+
+        for _, _, provider in candidates:
+            channel = self._channel(provider)
+            start_epoch = self._check_provider_ready_epoch(provider.provider_id)
+            if start_epoch is None:
+                continue
+            price = getattr(provider, "price", None) if channel == "api" else None
+            model = (getattr(provider, "vision_model", "") if image_paths else "") or getattr(provider, "text_model", "") or getattr(provider, "model", "")
+            ref = self.usage.start(
+                request_id, task_id, task.task_name, len(escalated) + 1,
+                provider.provider_id, channel, model, price,
+                estimated_input_tokens=est_tokens,
+            )
+            if ref is None:
+                last = "budget_block"
+                self.usage.decision(request_id, task.task_name, provider.provider_id, last)
+                continue
+            start = time.monotonic()
+            status = code = "cancelled"
+            unbilled = ""
+
+            def on_receipt(tokens, ref=ref, price=price):
+                self.usage.save_receipt(ref, tokens, price)
+
+            try:
+                remaining = deadline - start
+                if remaining <= 0.5:
+                    raise ProviderNotSentError("发送前已到截止时间")
+                with capture_usage(on_receipt):
+                    res = await asyncio.wait_for(
+                        provider.generate_tools(
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            tools=tools,
+                            image_paths=image_paths,
+                            parallel_tool_calls=parallel_tool_calls,
+                            timeout_override=remaining,
+                        ),
+                        timeout=remaining,
+                    )
+                status = code = "ok"
+            except Exception as exc:
+                if channel == "api" and isinstance(exc, ProviderError):
+                    unbilled = exc.unbilled_reason
+                code = self._error_code(exc)
+                status = "error"
+                await self._record_failure(provider, exc)
+                res = None
+            finally:
+                latency = (time.monotonic() - start) * 1000.0
+                self._log_call(ref, tool_task, provider, escalated, latency, status, code, unbilled)
+            if status == "ok" and res is not None:
+                self._record_success(provider.provider_id, latency, start_epoch)
+                res.escalated_from = list(escalated)
+                return res
+            escalated.append(f"{provider.provider_id}({code})")
+            last = code
+
+        raise RuntimeError(f"Tool Calling 全部候选节点均未完成（{last}）")
+
+    async def transcribe_audio(
+        self,
+        audio_path: Path,
+        language: str = "zh",
+        prompt: str = "",
+        timeout_seconds: float = 60.0,
+    ) -> AudioTranscriptionResult:
+        """调用支持音频转写的远程供应商（OpenAI gpt-4o-mini-transcribe）。"""
+        request_id, task_id = current_request(), uuid.uuid4().hex
+        task = TaskProfile(task_name="audio_transcribe", modality="audio", total_timeout_seconds=timeout_seconds)
+        candidates = self.score_candidates(task, remote_direct=True, prefer_remote_first=True)
+        for _, _, provider in candidates:
+            if not hasattr(provider, "transcribe_audio"):
+                continue
+            start_epoch = self._check_provider_ready_epoch(provider.provider_id)
+            if start_epoch is None:
+                continue
+            price = getattr(provider, "price", None)
+            fixed_res = max(3000, price.audio_per_min_micro if price else 3000)
+            model = getattr(provider, "audio_model", "gpt-4o-mini-transcribe")
+            ref = self.usage.start(
+                request_id, task_id, task.task_name, 1,
+                provider.provider_id, "api", model, price,
+                fixed_reserve_micro=fixed_res,
+            )
+            if ref is None:
+                self.usage.decision(request_id, task.task_name, provider.provider_id, "budget_block")
+                continue
+            t0 = time.monotonic()
+            status = code = "ok"
+            unbilled = ""
+
+            def on_receipt(tokens, ref=ref, price=price):
+                self.usage.save_receipt(ref, tokens, price)
+
+            try:
+                with capture_usage(on_receipt):
+                    res = await provider.transcribe_audio(audio_path, language=language, prompt=prompt, timeout_override=timeout_seconds)
+                mins = max(0.1, (res.duration_seconds or 15.0) / 60.0)
+                if price:
+                    self.usage.save_fixed_receipt(ref, int(round(mins * (price.audio_per_min_micro or 3000))), model)
+                self._record_success(provider.provider_id, (time.monotonic() - t0) * 1000.0, start_epoch)
+                self._log_call(ref, task, provider, [], (time.monotonic() - t0) * 1000.0, "ok", "ok")
+                return res
+            except Exception as exc:
+                if isinstance(exc, ProviderError):
+                    unbilled = exc.unbilled_reason
+                code = self._error_code(exc)
+                await self._record_failure(provider, exc)
+                self._log_call(ref, task, provider, [], (time.monotonic() - t0) * 1000.0, "error", code, unbilled)
+        raise RuntimeError("当前无可用的远程语音转写节点")
+
+    async def generate_image(
+        self,
+        prompt: str,
+        size: str = "1024x1024",
+        quality: str = "low",
+        timeout_seconds: float = 90.0,
+    ) -> ImageGenerationResult:
+        """调用支持图像生成的远程供应商（OpenAI gpt-image-2），并自动按美元桶扣减。"""
+        request_id, task_id = current_request(), uuid.uuid4().hex
+        task = TaskProfile(task_name="recipe_step_image", modality="image", total_timeout_seconds=timeout_seconds)
+        candidates = self.score_candidates(task, remote_direct=True, prefer_remote_first=True)
+        for _, _, provider in candidates:
+            if not hasattr(provider, "generate_image"):
+                continue
+            start_epoch = self._check_provider_ready_epoch(provider.provider_id)
+            if start_epoch is None:
+                continue
+            price = getattr(provider, "price", None)
+            img_micro = (price.image_cost_micro if price and price.image_cost_micro else 20000)
+            model = getattr(provider, "image_model", "gpt-image-2")
+            ref = self.usage.start(
+                request_id, task_id, task.task_name, 1,
+                provider.provider_id, "api", model, price,
+                fixed_reserve_micro=img_micro,
+            )
+            if ref is None:
+                self.usage.decision(request_id, task.task_name, provider.provider_id, "budget_block")
+                continue
+            t0 = time.monotonic()
+            unbilled = ""
+            try:
+                res = await provider.generate_image(prompt, size=size, quality=quality, timeout_override=timeout_seconds)
+                self.usage.save_fixed_receipt(ref, img_micro, model)
+                self._record_success(provider.provider_id, (time.monotonic() - t0) * 1000.0, start_epoch)
+                self._log_call(ref, task, provider, [], (time.monotonic() - t0) * 1000.0, "ok", "ok")
+                return res
+            except Exception as exc:
+                if isinstance(exc, ProviderError):
+                    unbilled = exc.unbilled_reason
+                code = self._error_code(exc)
+                await self._record_failure(provider, exc)
+                self._log_call(ref, task, provider, [], (time.monotonic() - t0) * 1000.0, "error", code, unbilled)
+        raise RuntimeError("当前无可用的图像生成节点或美元预算已达上限")
+
+    async def _dispatch(self, task, system, prompt, images, *, planning, remote_direct=False, prefer_remote_first=False):
+        request_id, task_id = current_request(), uuid.uuid4().hex
+        candidates = self.score_candidates(
+            task, planning=planning, remote_direct=remote_direct, prefer_remote_first=prefer_remote_first
+        )
         if planning:
             for p in self.providers:
                 if p.is_configured() and not self._permitted(p, task, planning):
@@ -406,25 +635,34 @@ class AdaptiveAIRouter:
         attempted = set()
         api_attempted = False
         last = "no_candidate"
+        # 仅在 remote_direct（Layer 1）按实际 prompt 估算预留，planning 保持向后兼容整窗预留契约
+        est_input = max(256, int((len(system) + len(prompt)) * 0.6)) if remote_direct else None
+        if est_input and images:
+            est_input += 1200 * len(images)
+
         for index, (_, _, provider) in enumerate(candidates):
-            # 三个非按量节点都失败后，仍给最后的按量兜底保留一次机会。
             if len(attempted) >= MAX_ATTEMPTS:
                 break
             channel = self._channel(provider)
-            if provider.provider_id in attempted or (channel == "api" and api_attempted):
+            if provider.provider_id in attempted or (channel == "api" and api_attempted and not remote_direct):
                 continue
             remaining = deadline - time.monotonic()
             if remaining < 0.5:
                 last = "timeout"
                 break
             start_epoch = self._check_provider_ready_epoch(provider.provider_id)
-            if start_epoch is None or not self._permitted(provider, task, planning):
+            if start_epoch is None or not self._permitted(provider, task, planning, remote_direct=remote_direct):
                 continue
 
-            price = provider.price if channel == "api" else None
-            model = getattr(provider, "model", "") or getattr(provider, "text_model", "")
-            ref = self.usage.start(request_id, task_id, task.task_name, len(escalated) + 1,
-                                   provider.provider_id, channel, model, price)
+            price = getattr(provider, "price", None) if channel == "api" else None
+            model = getattr(provider, "model", "") or (
+                getattr(provider, "vision_model", "") if images else getattr(provider, "text_model", "")
+            )
+            ref = self.usage.start(
+                request_id, task_id, task.task_name, len(escalated) + 1,
+                provider.provider_id, channel, model, price,
+                estimated_input_tokens=est_input,
+            )
             if ref is None:
                 last = "budget_block"
                 self.usage.decision(request_id, task.task_name, provider.provider_id, last)
@@ -436,18 +674,16 @@ class AdaptiveAIRouter:
             status = code = "cancelled"
             unbilled = ""
 
-            # 固定住本次尝试的引用，避免超时后工作线程误记到下一次调用。
             def on_receipt(tokens, ref=ref, price=price):
                 self.usage.save_receipt(ref, tokens, price)
+
             try:
-                # 共享总截止时间，按尚可尝试的节点分配剩余窗口。前一次节省的时间可传递。
                 remaining = deadline - start
                 if remaining <= 0:
                     raise ProviderNotSentError("发送前已到截止时间")
                 slots = min(MAX_ATTEMPTS - len(escalated), len(candidates) - index)
-                window = remaining if channel == "api" else remaining / slots
+                window = remaining if channel == "api" else remaining / max(1, slots)
                 with capture_usage(on_receipt):
-                    # 不向下一节点附加失败的原文或领域校验详情。
                     data = await asyncio.wait_for(provider.generate_json(
                         system_prompt=system, user_prompt=prompt, schema=task.json_schema,
                         image_paths=images, timeout_override=window), timeout=window)
@@ -463,7 +699,6 @@ class AdaptiveAIRouter:
                 latency = (time.monotonic() - start) * 1000
                 self._log_call(ref, task, provider, escalated, latency, status, code, unbilled)
             if status != "error":
-                # 节点正常返回与业务校验通过独立统计。
                 self._record_success(provider.provider_id, latency, start_epoch)
             if status == "ok":
                 return AIResult(data=data, provider_id=provider.provider_id, latency_ms=latency,
@@ -473,11 +708,9 @@ class AdaptiveAIRouter:
         raise RuntimeError(f"本次模型任务未完成（{last}），请检查 /AI状态。")
 
     def format_usage_report(self, days=1):
-        """系统级报告，调用方须校验运维权限。"""
         return self.usage.report(days)
 
     def get_abnormal_alerts_for_report(self) -> List[str]:
-        """供 monitor.py 每日早报披露余额耗尽(402)或登录失效(auth_error)的 AI 节点。"""
         health_map = self._load_health_map()
         now_ts = time.time()
         notes: List[str] = []

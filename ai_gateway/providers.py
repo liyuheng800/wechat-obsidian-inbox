@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -11,19 +12,25 @@ import shutil
 import signal
 import ssl
 import tempfile
+import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlsplit
 
 from .usage import Price, Tokens, api_usage, codex_usage, gemini_usage, receipt
 from .types import (
+    AudioTranscriptionResult,
+    ImageGenerationResult,
     ProviderAuthError,
     ProviderNotSentError,
     ProviderQuotaExhaustedError,
     ProviderRateLimitError,
     ProviderTemporaryError,
+    ToolCall,
+    ToolResult,
     extract_json_object,
     to_openai_strict_schema,
 )
@@ -48,7 +55,6 @@ def _verified_wrapper(command: str, digest: str) -> Optional[bytes]:
 
 
 def _stage_wrapper(command: str, digest: str, directory: Path) -> List[str]:
-    # 只运行刚核验过的字节，避免核验后原路径被替换。具体契约见 CLI_WRAPPER.md。
     body = _verified_wrapper(command, digest)
     if not body:
         raise ProviderTemporaryError("未配置或未通过校验的隔离 CLI 包装程序")
@@ -63,7 +69,7 @@ _RE_CLI_RATE_LIMIT = re.compile(
     re.I,
 )
 _RE_CLI_QUOTA_EMPTY = re.compile(
-    r"(\b402\b|insufficient[-_ ]?balance|payment required|billing hard limit)",
+    r"(\b402\b|insufficient[-_ ]?balance|payment required|billing hard limit|insufficient[-_ ]?quota)",
     re.I,
 )
 _RE_CLI_AUTH_ERR = re.compile(
@@ -86,7 +92,7 @@ def _classify_cli_error(exit_code: int, stderr_text: str) -> Exception:
 
 def _classify_http_error(code: int, body_text: str) -> Exception:
     low = (body_text or "").lower()
-    if code == 402 or "insufficient_balance" in low or "insufficient balance" in low:
+    if code == 402 or "insufficient_balance" in low or "insufficient balance" in low or "insufficient_quota" in low:
         return ProviderQuotaExhaustedError(f"API 余额耗尽 (HTTP {code}): {body_text[:200]}")
     if code == 429 or "rate_limit" in low:
         return ProviderRateLimitError(f"API 触发速率限制 (HTTP {code}): {body_text[:200]}")
@@ -96,10 +102,15 @@ def _classify_http_error(code: int, body_text: str) -> Exception:
 
 
 def _confirmed_rejection(status: int, raw: str) -> str:
-    """只解释供应商错误信封里的拒绝码和计费元数据，不依据错误文案推断。"""
+    """
+    修复 HTTP 401/402 预留假死锁：
+    - 校验标准 JSON 错误信封（无 choices，错误码/类型属于鉴权或余额不足拒绝）；
+    - 不再等待标准 API 根本不会返回的 `"billed": false` 字段；
+    - 仅当明确声明 `billed: true` 或附带冲突/非零 `usage` 时保守保留预留。
+    """
     expected = {
-        401: ("invalid_api_key", "authentication_error", "unauthorized"),
-        402: ("insufficient_balance", "payment_required"),
+        401: ("invalid_api_key", "authentication_error", "unauthorized", "invalid_request_error"),
+        402: ("insufficient_balance", "payment_required", "insufficient_quota", "billing_hard_limit_reached"),
     }
     if status not in expected:
         return ""
@@ -110,21 +121,67 @@ def _confirmed_rejection(status: int, raw: str) -> str:
     if not isinstance(envelope, dict) or envelope.get("choices"):
         return ""
     error = envelope.get("error")
-    if not isinstance(error, dict) or (error.get("code") or error.get("type")) not in expected[status]:
+    if not isinstance(error, dict):
         return ""
-    if "billed" in envelope and envelope["billed"] is not False:
+    code_or_type = error.get("code") or error.get("type")
+    if code_or_type not in expected[status]:
+        return ""
+    if envelope.get("billed") is True:
         return ""
     if envelope.get("usage") is not None:
-        # 确实有完整的零用量回报时才允许把 Token 记为 0。
         tokens = api_usage(envelope)
         if tokens.state == "complete" and tokens.total == 0:
             receipt(tokens)
+            return ""
+        # 返回了非零或冲突的用量信息时保守不释放
         return ""
-    return f"http_{status}" if envelope.get("billed") is False else ""
+    return f"http_{status}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_http_opener(
+    ssl_ctx: ssl.SSLContext,
+    *,
+    use_system_proxy: bool = False,
+    proxy_url: str = "",
+) -> urllib.request.OpenerDirector:
+    """按 Provider 独立配置代理：显式 proxy_url 优先，其次 use_system_proxy，默认直连，全程禁重定向。"""
+    https = urllib.request.HTTPSHandler(context=ssl_ctx)
+    p_url = (proxy_url or "").strip()
+    if p_url:
+        proxy_handler = urllib.request.ProxyHandler({"http": p_url, "https": p_url})
+        return urllib.request.build_opener(proxy_handler, https, _NoRedirect())
+    if use_system_proxy:
+        return urllib.request.build_opener(https, _NoRedirect())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
+
+
+def _encode_image_b64_safe(path: Path, max_side: int = 1536) -> Tuple[str, str]:
+    """安全读取并按需缩放图片至最长边 <= max_side，返回 (mime, base64_str)。非真实图像字节回退原字节。"""
+    raw = path.read_bytes()
+    ext = path.suffix.lower()
+    default_mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            if max(w, h) > max_side:
+                scale = max_side / float(max(w, h))
+                nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+                img = img.convert("RGB").resize((nw, nh), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85, optimize=True)
+                return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        pass
+    return default_mime, base64.b64encode(raw).decode("ascii")
 
 
 async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
-    """终止并彻底回收整个子进程组（包含 Node 启动器派生的孙进程），防止后台残留孤儿进程。"""
     if proc.returncode is not None:
         return
     pgid: Optional[int] = None
@@ -168,8 +225,6 @@ async def _run_cli_subprocess(
     timeout: float,
     cwd: Optional[Path] = None,
 ) -> Tuple[int, str, str]:
-    """在独立进程会话中运行 CLI，支持超时与协程取消时的进程组完整清理回收。"""
-    # 不继承宿主账号的 PATH、登录目录、代理或其他应用凭证。
     env = {"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
     if cwd is not None:
         env.update(HOME=str(cwd), TMPDIR=str(cwd), CODEX_HOME=str(cwd / ".codex"))
@@ -202,8 +257,6 @@ async def _run_cli_subprocess(
 
 
 class _LoopBoundSemaphoreMixin:
-    """兼容 Python 3.9：延迟在当前正在运行的事件循环内实例化 Semaphore，防止跨 loop 抛错。"""
-
     def _init_concurrency(self, raw_val: Any) -> None:
         val = int(raw_val if raw_val is not None else 2)
         if val < 1:
@@ -230,11 +283,16 @@ class BaseAIProvider:
         return True
 
     def config_fingerprint(self) -> str:
-        """生成不含明文密钥的 16 位配置指纹，用于配置变更/充值后自动解除旧熔断。"""
         return hashlib.sha256(self.provider_id.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision" and "vision" not in self.capabilities:
+            return 0.0
+        if modality == "tools" and "tools" not in self.capabilities:
+            return 0.0
+        if modality == "audio" and "audio" not in self.capabilities:
+            return 0.0
+        if modality == "image" and "image" not in self.capabilities:
             return 0.0
         return 0.8
 
@@ -248,10 +306,16 @@ class BaseAIProvider:
     ) -> Dict[str, Any]:
         raise NotImplementedError
 
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+    async def generate_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: List[Dict[str, Any]],
+        image_paths: Optional[List[Path]] = None,
+        parallel_tool_calls: bool = True,
+        timeout_override: Optional[float] = None,
+    ) -> ToolResult:
+        raise ProviderNotSentError(f"节点 {self.provider_id} 不支持原生 Tool Calling")
 
 
 def _loopback(endpoint: str) -> bool:
@@ -265,7 +329,7 @@ def _loopback(endpoint: str) -> bool:
 
 
 class LocalOllamaProvider(BaseAIProvider):
-    """Tier 1 本地零成本小模型节点（如 Mac mini 16GB+ 上的 Ollama Qwen3-4B，空闲 5 分钟释放内存）。"""
+    """本地零成本小模型节点（离线/超额/隐私兜底）。"""
 
     provider_id = "local_ollama"
     display_name = "本地小模型(Ollama)"
@@ -294,6 +358,8 @@ class LocalOllamaProvider(BaseAIProvider):
     def capability_fit(self, modality: str, complexity: str) -> float:
         if modality == "vision":
             return 1.0 if "vision" in self.capabilities else 0.0
+        if modality in ("audio", "image", "tools"):
+            return 0.0
         if complexity == "low":
             return 1.00
         if complexity == "medium":
@@ -360,8 +426,6 @@ class LocalOllamaProvider(BaseAIProvider):
 
 
 class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
-    """包月订阅节点：Codex CLI（原生支持 stdin 输入、-i 多模态图片、--output-schema Strict JSON 约束）。"""
-
     provider_id = "codex_cli"
     display_name = "Codex订阅(CLI)"
     marginal_cost = 0.05
@@ -387,6 +451,8 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
+        if modality in ("audio", "image", "tools"):
+            return 0.0
         if modality == "vision":
             return 0.92
         if complexity == "high":
@@ -412,17 +478,8 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
                 tmp_p = Path(tmpdir)
                 out_file = tmp_p / "last_msg.json"
                 args = _stage_wrapper(self.command, self.wrapper_sha256, tmp_p) + [
-                    "exec",
-                    "-",
-                    "-s",
-                    "read-only",
-                    "--ephemeral",
-                    "--json",
-                    "--skip-git-repo-check",
-                    "--color",
-                    "never",
-                    "-o",
-                    str(out_file),
+                    "exec", "-", "-s", "read-only", "--ephemeral", "--json",
+                    "--skip-git-repo-check", "--color", "never", "-o", str(out_file),
                 ]
                 if self.model:
                     args.extend(["-m", self.model])
@@ -443,15 +500,11 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
                     "请只输出合法的 JSON 对象，不要包含任何多余解释文字。"
                 )
                 rc, stdout_txt, stderr_txt = await _run_cli_subprocess(
-                    args=args,
-                    stdin_bytes=full_prompt.encode("utf-8"),
-                    timeout=eff_timeout,
-                    cwd=tmp_p,
+                    args=args, stdin_bytes=full_prompt.encode("utf-8"), timeout=eff_timeout, cwd=tmp_p
                 )
                 receipt(codex_usage(stdout_txt))
                 if rc != 0:
                     raise _classify_cli_error(rc, stderr_txt or stdout_txt)
-
                 if not out_file.is_file() or out_file.is_symlink():
                     raise ProviderTemporaryError("CLI 未提供最终结果")
                 raw_out = out_file.read_text("utf-8")
@@ -462,8 +515,6 @@ class CodexCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
 
 
 class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
-    """包月订阅节点：Gemini CLI（隔离无空格图片沙箱工作目录，擅长多模态识图与常规复杂推理）。"""
-
     provider_id = "gemini_cli"
     display_name = "Gemini订阅(CLI)"
     marginal_cost = 0.05
@@ -489,6 +540,8 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
+        if modality in ("audio", "image", "tools"):
+            return 0.0
         if modality == "vision":
             return 1.00
         if complexity == "high":
@@ -532,10 +585,7 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
                     "请只输出严格合法的 JSON 对象（不要带 Markdown 解释）。"
                 )
                 rc, stdout_txt, stderr_txt = await _run_cli_subprocess(
-                    args=args,
-                    stdin_bytes=full_prompt.encode("utf-8"),
-                    timeout=eff_timeout,
-                    cwd=tmp_p,
+                    args=args, stdin_bytes=full_prompt.encode("utf-8"), timeout=eff_timeout, cwd=tmp_p
                 )
                 try:
                     envelope = json.loads(stdout_txt)
@@ -555,7 +605,7 @@ class GeminiCLIProvider(BaseAIProvider, _LoopBoundSemaphoreMixin):
 
 
 class OpenAICompatibleAPIProvider(BaseAIProvider):
-    """按量余额 API 节点（如 DeepSeek API ¥7 现金池：严格置于现金兜底层级，仅在免费/包月层全部不可用时激活）。"""
+    """OpenAI 兼容 API 节点（如 DeepSeek API 人民币兜底层，支持独立代理与 Tool Calling）。"""
 
     provider_id = "deepseek_api"
     display_name = "DeepSeek/API(余额兜底)"
@@ -572,8 +622,9 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         self.marginal_cost = float(cfg.get("marginal_cost", 0.65))
         self.timeout = float(cfg.get("timeout_seconds", 40))
         self.ssl_ctx = ssl_ctx or ssl.create_default_context()
-        self.use_proxy = use_proxy
-        caps = {"text", "low_latency"}
+        self.use_proxy = bool(cfg.get("use_system_proxy", use_proxy))
+        self.proxy_url = str(cfg.get("proxy_url", "")).strip()
+        caps = {"text", "low_latency", "tools"}
         if self.vision_model:
             caps.add("vision")
         self.capabilities = caps
@@ -586,21 +637,25 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         )
 
     def config_fingerprint(self) -> str:
-        raw = f"api|{self.enabled}|{self.base_url}|{self.text_model}|{self.vision_model}|{self.api_key}"
+        raw = f"api|{self.provider_id}|{self.enabled}|{self.base_url}|{self.text_model}|{self.vision_model}|{self.api_key}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
+        if modality in ("audio", "image"):
+            return 0.0
         if modality == "vision":
             return 0.88 if self.vision_model else 0.0
+        if modality == "tools":
+            return 0.85
         if complexity == "high":
             return 0.88
         if complexity == "medium":
             return 0.90
         return 0.85
 
-    def _sync_call(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    def _raw_post_json(self, path: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
         try:
-            url = f"{self.base_url}/chat/completions"
+            url = f"{self.base_url}/{path.lstrip('/')}"
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(
                 url,
@@ -611,11 +666,8 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
                 },
                 method="POST",
             )
-            https = urllib.request.HTTPSHandler(context=self.ssl_ctx)
-            opener = (
-                urllib.request.build_opener(https, _NoRedirect())
-                if self.use_proxy
-                else urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
+            opener = _build_http_opener(
+                self.ssl_ctx, use_system_proxy=self.use_proxy, proxy_url=self.proxy_url
             )
         except Exception as exc:
             raise ProviderNotSentError("API 请求构造失败，未发出") from exc
@@ -633,12 +685,27 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
             raise ProviderTemporaryError(f"API 网络调用异常：{e}")
 
         parsed = json.loads(raw)
-        receipt(api_usage(parsed))
+        if isinstance(parsed, dict) and parsed.get("usage"):
+            receipt(api_usage(parsed))
+        return parsed
+
+    def _sync_call(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        parsed = self._raw_post_json("/chat/completions", payload, timeout)
         choices = parsed.get("choices") or []
         if not choices:
-            raise ProviderTemporaryError(f"API 未返回有效 choices：{raw[:200]}")
+            raise ProviderTemporaryError("API 未返回有效 choices")
         content = ((choices[0].get("message") or {}).get("content")) or ""
         return extract_json_object(content)
+
+    @staticmethod
+    def _build_user_content_sync(user_prompt: str, image_paths: Optional[List[Path]]) -> Any:
+        if not image_paths:
+            return user_prompt
+        content: List[Dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        for p in image_paths:
+            mime, b64 = _encode_image_b64_safe(p)
+            content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        return content
 
     async def generate_json(
         self,
@@ -654,15 +721,7 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
         model = self.vision_model if image_paths else self.text_model
         schema_txt = f"\n请严格遵循此 JSON Schema 输出 JSON 对象：\n{json.dumps(schema, ensure_ascii=False)}" if schema else ""
-
-        if image_paths:
-            user_content: Any = [{"type": "text", "text": user_prompt}]
-            for p in image_paths:
-                mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
-                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-                user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-        else:
-            user_content = user_prompt
+        user_content = await asyncio.to_thread(self._build_user_content_sync, user_prompt, image_paths)
 
         payload: Dict[str, Any] = {
             "model": model,
@@ -676,3 +735,519 @@ class OpenAICompatibleAPIProvider(BaseAIProvider):
         if self.price is not None:
             payload["max_tokens"] = self.price.max_tokens
         return await asyncio.to_thread(self._sync_call, payload, max(1.0, eff_timeout))
+
+    async def generate_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: List[Dict[str, Any]],
+        image_paths: Optional[List[Path]] = None,
+        parallel_tool_calls: bool = True,
+        timeout_override: Optional[float] = None,
+    ) -> ToolResult:
+        if image_paths and not self.vision_model:
+            raise ProviderNotSentError("当前 API 节点未配置视觉模型")
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        model = self.vision_model if image_paths else self.text_model
+        user_content = await asyncio.to_thread(self._build_user_content_sync, user_prompt, image_paths)
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0.1,
+        }
+        if self.price is not None:
+            payload["max_tokens"] = self.price.max_tokens
+        t0 = time.monotonic()
+        parsed = await asyncio.to_thread(self._raw_post_json, "/chat/completions", payload, max(1.0, eff_timeout))
+        choices = parsed.get("choices") or []
+        if not choices:
+            raise ProviderTemporaryError("API 未返回有效 choices")
+        msg = choices[0].get("message") or {}
+        calls: List[ToolCall] = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            args_obj = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
+            calls.append(ToolCall(id=str(tc.get("id") or uuid.uuid4().hex[:8]), name=str(fn.get("name") or ""), arguments=args_obj))
+        return ToolResult(
+            tool_calls=calls,
+            text=str(msg.get("content") or ""),
+            provider_id=self.provider_id,
+            model=str(parsed.get("model") or model),
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+        )
+
+
+def _uses_completion_tokens(model: str) -> bool:
+    m = (model or "").lower()
+    return m.startswith(("gpt-5", "o1", "o3", "o4"))
+
+
+def _format_openai_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """确保所有工具定义符合 OpenAI Strict Parallel Tool Calling 规范。"""
+    out: List[Dict[str, Any]] = []
+    for t in tools:
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            fn = dict(t["function"])
+            if "parameters" in fn and isinstance(fn["parameters"], dict):
+                fn["parameters"] = to_openai_strict_schema(fn["parameters"])
+            fn["strict"] = True
+            out.append({"type": "function", "function": fn})
+        elif "name" in t:
+            params = to_openai_strict_schema(t.get("parameters") or {"type": "object", "properties": {}})
+            out.append({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": params,
+                    "strict": True,
+                },
+            })
+    return out
+
+
+class OpenAIAPIProvider(OpenAICompatibleAPIProvider):
+    """
+    V3.1 Layer 1 原生主力 OpenAI API 供应商：
+    - Parallel Tool Calling (strict: true)
+    - Vision 多模态图片（自动安全缩放 <=1536px）
+    - Audio 原生语音转写 (/v1/audio/transcriptions, gpt-4o-mini-transcribe)
+    - Image 菜谱步骤图生成 (/v1/images/generations, gpt-image-2)
+    - 独立 use_system_proxy 与 proxy_url（不干扰微信直连）
+    - 美元独立额度桶（USD）
+    """
+
+    provider_id = "openai_api"
+    display_name = "OpenAI API(主力)"
+
+    def __init__(self, cfg: Dict[str, Any], ssl_ctx: Optional[ssl.SSLContext] = None, use_proxy: bool = False):
+        cfg_norm = dict(cfg or {})
+        cfg_norm.setdefault("id", "openai_api")
+        cfg_norm.setdefault("name", "OpenAI API(主力)")
+        cfg_norm.setdefault("base_url", "https://api.openai.com/v1")
+        cfg_norm.setdefault("text_model", "gpt-4.1-mini")
+        cfg_norm.setdefault("vision_model", "gpt-4.1")
+        cfg_norm.setdefault("currency", "USD")
+        cfg_norm.setdefault("marginal_cost", 0.20)
+        cfg_norm.setdefault("timeout_seconds", 45)
+        super().__init__(cfg_norm, ssl_ctx=ssl_ctx, use_proxy=use_proxy)
+        self.audio_model = str(cfg_norm.get("audio_model", "gpt-4o-mini-transcribe")).strip()
+        self.image_model = str(cfg_norm.get("image_model", "gpt-image-2")).strip()
+        self.price = Price.load(cfg_norm, default_currency="USD")
+        self.capabilities = {"text", "vision", "tools", "strict_schema", "low_latency"}
+        if self.audio_model:
+            self.capabilities.add("audio")
+        if self.image_model:
+            self.capabilities.add("image")
+
+    def capability_fit(self, modality: str, complexity: str) -> float:
+        if modality == "audio":
+            return 1.0 if "audio" in self.capabilities else 0.0
+        if modality == "image":
+            return 1.0 if "image" in self.capabilities else 0.0
+        if modality == "tools":
+            return 1.0
+        if modality == "vision":
+            return 0.98 if self.vision_model else 0.0
+        return 0.96
+
+    def _apply_token_limit(self, payload: Dict[str, Any], model: str, max_tokens: Optional[int] = None) -> None:
+        tok = max_tokens or (self.price.max_tokens if self.price else 1024)
+        if _uses_completion_tokens(model):
+            payload["max_completion_tokens"] = tok
+            payload.pop("max_tokens", None)
+        else:
+            payload["max_tokens"] = tok
+
+    async def generate_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema: Optional[Dict[str, Any]] = None,
+        image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if image_paths and not self.vision_model:
+            raise ProviderNotSentError("OpenAI 节点未配置视觉模型")
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        model = self.vision_model if image_paths else self.text_model
+        user_content = await asyncio.to_thread(self._build_user_content_sync, user_prompt, image_paths)
+
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if not _uses_completion_tokens(model):
+            payload["temperature"] = 0.1
+        if schema:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "structured_output",
+                    "strict": True,
+                    "schema": to_openai_strict_schema(schema),
+                },
+            }
+        else:
+            payload["response_format"] = {"type": "json_object"}
+        self._apply_token_limit(payload, model)
+        return await asyncio.to_thread(self._sync_call, payload, max(1.0, eff_timeout))
+
+    async def generate_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: List[Dict[str, Any]],
+        image_paths: Optional[List[Path]] = None,
+        parallel_tool_calls: bool = True,
+        timeout_override: Optional[float] = None,
+    ) -> ToolResult:
+        if image_paths and not self.vision_model:
+            raise ProviderNotSentError("OpenAI 节点未配置视觉模型")
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        model = self.vision_model if image_paths else self.text_model
+        user_content = await asyncio.to_thread(self._build_user_content_sync, user_prompt, image_paths)
+
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "tools": _format_openai_tools(tools),
+            "tool_choice": "auto",
+            "parallel_tool_calls": bool(parallel_tool_calls),
+        }
+        if not _uses_completion_tokens(model):
+            payload["temperature"] = 0.1
+        self._apply_token_limit(payload, model)
+
+        t0 = time.monotonic()
+        parsed = await asyncio.to_thread(self._raw_post_json, "/chat/completions", payload, max(1.0, eff_timeout))
+        choices = parsed.get("choices") or []
+        if not choices:
+            raise ProviderTemporaryError("OpenAI 未返回有效 choices")
+        msg = choices[0].get("message") or {}
+        calls: List[ToolCall] = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args_obj = json.loads(raw_args) if isinstance(raw_args, str) else (
+                    raw_args if isinstance(raw_args, dict) else {}
+                )
+            except Exception as exc:
+                raise ProviderTemporaryError(f"Tool arguments JSON 解析失败：{exc}") from exc
+            calls.append(ToolCall(
+                id=str(tc.get("id") or uuid.uuid4().hex[:8]),
+                name=str(fn.get("name") or ""),
+                arguments=args_obj,
+            ))
+        return ToolResult(
+            tool_calls=calls,
+            text=str(msg.get("content") or ""),
+            provider_id=self.provider_id,
+            model=str(parsed.get("model") or model),
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+        )
+
+    def _sync_transcribe(self, audio_path: Path, language: str, prompt: str, timeout: float) -> AudioTranscriptionResult:
+        t0 = time.monotonic()
+        boundary = f"----FamilyHubBoundary{uuid.uuid4().hex}"
+        body_parts: List[bytes] = []
+
+        def _add_field(name: str, val: str) -> None:
+            body_parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n".encode("utf-8")
+            )
+
+        _add_field("model", self.audio_model)
+        if language:
+            _add_field("language", language)
+        if prompt:
+            _add_field("prompt", prompt)
+
+        fname = audio_path.name or "audio.wav"
+        raw_audio = audio_path.read_bytes()
+        body_parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\n"
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+        )
+        body_parts.append(raw_audio)
+        body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        payload = b"".join(body_parts)
+
+        url = f"{self.base_url}/audio/transcriptions"
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            method="POST",
+        )
+        opener = _build_http_opener(self.ssl_ctx, use_system_proxy=self.use_proxy, proxy_url=self.proxy_url)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+            error = _classify_http_error(e.code, body)
+            if url.startswith("https://") and self.ssl_ctx.check_hostname and self.ssl_ctx.verify_mode == ssl.CERT_REQUIRED:
+                error.unbilled_reason = _confirmed_rejection(e.code, body)
+            raise error
+        except Exception as e:
+            raise ProviderTemporaryError(f"OpenAI 音频转写网络异常：{e}")
+
+        parsed = json.loads(raw) if raw.strip().startswith("{") else {"text": raw.strip()}
+        if isinstance(parsed, dict) and parsed.get("usage"):
+            receipt(api_usage(parsed))
+        return AudioTranscriptionResult(
+            text=str(parsed.get("text") or "").strip(),
+            provider_id=self.provider_id,
+            model=self.audio_model,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            duration_seconds=float(parsed.get("duration") or 0.0),
+        )
+
+    async def transcribe_audio(
+        self,
+        audio_path: Path,
+        language: str = "zh",
+        prompt: str = "",
+        timeout_override: Optional[float] = None,
+    ) -> AudioTranscriptionResult:
+        if not self.audio_model:
+            raise ProviderNotSentError("OpenAI 节点未配置音频转写模型")
+        eff_timeout = min(max(self.timeout, 60.0), timeout_override) if timeout_override else max(self.timeout, 60.0)
+        return await asyncio.to_thread(self._sync_transcribe, Path(audio_path), language, prompt, max(1.0, eff_timeout))
+
+    def _sync_generate_image(self, prompt: str, size: str, quality: str, timeout: float) -> ImageGenerationResult:
+        t0 = time.monotonic()
+        payload: Dict[str, Any] = {
+            "model": self.image_model,
+            "prompt": prompt,
+            "size": size,
+            "n": 1,
+        }
+        if quality and self.image_model.startswith("gpt-image"):
+            payload["quality"] = quality
+        parsed = self._raw_post_json("/images/generations", payload, timeout)
+        data_list = parsed.get("data") or []
+        if not data_list or not isinstance(data_list[0], dict):
+            raise ProviderTemporaryError("OpenAI 图像生成未返回有效 data")
+        item = data_list[0]
+        if item.get("b64_json"):
+            img_bytes = base64.b64decode(item["b64_json"])
+            return ImageGenerationResult(
+                image_bytes=img_bytes,
+                mime_type="image/png",
+                provider_id=self.provider_id,
+                model=self.image_model,
+                latency_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        if item.get("url"):
+            img_url = str(item["url"])
+            if not img_url.startswith("https://"):
+                raise ProviderTemporaryError("图像下载地址非 HTTPS")
+            opener = _build_http_opener(self.ssl_ctx, use_system_proxy=self.use_proxy, proxy_url=self.proxy_url)
+            req = urllib.request.Request(img_url, headers={"User-Agent": "family-hub/3.1"})
+            with opener.open(req, timeout=timeout) as resp:
+                img_bytes = resp.read(20 * 1024 * 1024 + 1)
+                if len(img_bytes) > 20 * 1024 * 1024:
+                    raise ProviderTemporaryError("生成图像超过体积上限")
+            return ImageGenerationResult(
+                image_bytes=img_bytes,
+                mime_type="image/png",
+                provider_id=self.provider_id,
+                model=self.image_model,
+                latency_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        raise ProviderTemporaryError("OpenAI 图像生成响应缺少 b64_json 和 url")
+
+    async def generate_image(
+        self,
+        prompt: str,
+        size: str = "1024x1024",
+        quality: str = "low",
+        timeout_override: Optional[float] = None,
+    ) -> ImageGenerationResult:
+        if not self.image_model:
+            raise ProviderNotSentError("OpenAI 节点未配置生图模型")
+        eff_timeout = min(max(self.timeout, 90.0), timeout_override) if timeout_override else max(self.timeout, 90.0)
+        return await asyncio.to_thread(self._sync_generate_image, prompt, size, quality, max(1.0, eff_timeout))
+
+
+class ClaudeAPIProvider(BaseAIProvider):
+    """可选 Anthropic Claude API 供应商（作为 OpenAI 之后的第一顺位远程降级链，支持独立代理与 Tool Use）。"""
+
+    provider_id = "claude_api"
+    display_name = "Claude API(备用)"
+
+    def __init__(self, cfg: Dict[str, Any], ssl_ctx: Optional[ssl.SSLContext] = None, use_proxy: bool = False):
+        cfg_norm = dict(cfg or {})
+        self.enabled = bool(cfg_norm.get("enabled", False))
+        self.provider_id = str(cfg_norm.get("id", "claude_api")).strip()
+        self.display_name = str(cfg_norm.get("name", "Claude API(备用)")).strip()
+        self.base_url = str(cfg_norm.get("base_url", "https://api.anthropic.com/v1")).rstrip("/")
+        self.api_key = str(cfg_norm.get("api_key", "")).strip()
+        self.text_model = str(cfg_norm.get("text_model", "claude-3-5-sonnet-latest")).strip()
+        self.vision_model = str(cfg_norm.get("vision_model", self.text_model)).strip()
+        cfg_norm.setdefault("currency", "USD")
+        self.price = Price.load(cfg_norm, default_currency="USD")
+        self.marginal_cost = float(cfg_norm.get("marginal_cost", 0.35))
+        self.timeout = float(cfg_norm.get("timeout_seconds", 45))
+        self.ssl_ctx = ssl_ctx or ssl.create_default_context()
+        self.use_proxy = bool(cfg_norm.get("use_system_proxy", use_proxy))
+        self.proxy_url = str(cfg_norm.get("proxy_url", "")).strip()
+        self.capabilities = {"text", "vision", "tools", "low_latency"}
+
+    def is_configured(self) -> bool:
+        return (
+            self.enabled
+            and bool(self.base_url and self.api_key and self.text_model)
+            and "填" not in self.api_key
+        )
+
+    def config_fingerprint(self) -> str:
+        raw = f"claude|{self.enabled}|{self.base_url}|{self.text_model}|{self.api_key}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def capability_fit(self, modality: str, complexity: str) -> float:
+        if modality in ("audio", "image"):
+            return 0.0
+        if modality in ("tools", "vision"):
+            return 0.94
+        return 0.92
+
+    def _post_messages(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        try:
+            url = f"{self.base_url}/messages"
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": self.api_key,
+                    "anthropic-version": "2023-06-01",
+                },
+                method="POST",
+            )
+            opener = _build_http_opener(self.ssl_ctx, use_system_proxy=self.use_proxy, proxy_url=self.proxy_url)
+        except Exception as exc:
+            raise ProviderNotSentError("Claude 请求构造失败，未发出") from exc
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+            error = _classify_http_error(e.code, body)
+            if url.startswith("https://") and self.ssl_ctx.check_hostname and self.ssl_ctx.verify_mode == ssl.CERT_REQUIRED:
+                error.unbilled_reason = _confirmed_rejection(e.code, body)
+            raise error
+        except Exception as e:
+            raise ProviderTemporaryError(f"Claude 网络调用异常：{e}")
+
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("usage"):
+            receipt(api_usage(parsed))
+        return parsed
+
+    @staticmethod
+    def _build_user_content_sync(user_prompt: str, image_paths: Optional[List[Path]]) -> Any:
+        if not image_paths:
+            return user_prompt
+        blocks: List[Dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        for p in image_paths:
+            mime, b64 = _encode_image_b64_safe(p)
+            blocks.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": mime, "data": b64},
+            })
+        return blocks
+
+    async def generate_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema: Optional[Dict[str, Any]] = None,
+        image_paths: Optional[List[Path]] = None,
+        timeout_override: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        model = self.vision_model if image_paths else self.text_model
+        schema_txt = f"\n请只输出严格符合此 JSON Schema 的 JSON 对象：\n{json.dumps(schema, ensure_ascii=False)}" if schema else ""
+        user_content = await asyncio.to_thread(self._build_user_content_sync, user_prompt, image_paths)
+        payload = {
+            "model": model,
+            "max_tokens": self.price.max_tokens if self.price else 1024,
+            "system": system_prompt + schema_txt,
+            "messages": [{"role": "user", "content": user_content}],
+            "temperature": 0.1,
+        }
+        parsed = await asyncio.to_thread(self._post_messages, payload, max(1.0, eff_timeout))
+        text_parts = [b.get("text", "") for b in (parsed.get("content") or []) if isinstance(b, dict) and b.get("type") == "text"]
+        return extract_json_object("\n".join(text_parts))
+
+    async def generate_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: List[Dict[str, Any]],
+        image_paths: Optional[List[Path]] = None,
+        parallel_tool_calls: bool = True,
+        timeout_override: Optional[float] = None,
+    ) -> ToolResult:
+        eff_timeout = min(self.timeout, timeout_override) if timeout_override else self.timeout
+        model = self.vision_model if image_paths else self.text_model
+        user_content = await asyncio.to_thread(self._build_user_content_sync, user_prompt, image_paths)
+        anthropic_tools = []
+        for t in tools:
+            fn = t.get("function") if t.get("type") == "function" else t
+            if isinstance(fn, dict) and fn.get("name"):
+                anthropic_tools.append({
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                })
+        payload = {
+            "model": model,
+            "max_tokens": self.price.max_tokens if self.price else 1024,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_content}],
+            "tools": anthropic_tools,
+            "temperature": 0.1,
+        }
+        t0 = time.monotonic()
+        parsed = await asyncio.to_thread(self._post_messages, payload, max(1.0, eff_timeout))
+        calls: List[ToolCall] = []
+        texts: List[str] = []
+        for b in parsed.get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use":
+                calls.append(ToolCall(
+                    id=str(b.get("id") or uuid.uuid4().hex[:8]),
+                    name=str(b.get("name") or ""),
+                    arguments=dict(b.get("input") or {}),
+                ))
+            elif b.get("type") == "text":
+                texts.append(str(b.get("text") or ""))
+        return ToolResult(
+            tool_calls=calls,
+            text="\n".join(texts),
+            provider_id=self.provider_id,
+            model=str(parsed.get("model") or model),
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+        )

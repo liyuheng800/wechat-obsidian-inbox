@@ -208,8 +208,8 @@ async def main():
     status.write_text(json.dumps({"state": "relogin", "last_ok": time.time() - 9999}))
     MAILS.clear()
     monitor.run(cfg, n, now=now)
-    assert not MAILS, "重新登录期间由机器人自己发二维码，巡检不应重复告警"
-    print("✓ 等待扫码期间巡检不重复告警")
+    assert any("微信会话登录异常" in s for s in subjects()), subjects()
+    print("✓ 等待扫码期间（relogin）明确触发 P0 会话登录告警，不再脱敏为正常")
 
     # ── 4. 会话失效 → 暂停 → 邮件发二维码 → 扫码 → 自动恢复 ──
     wx.PAUSE_SECONDS, wx.RELOGIN_RETRY, wx.QR_WAIT_SECONDS, wx.TICK = 0.3, [0.3], 20, 0.05

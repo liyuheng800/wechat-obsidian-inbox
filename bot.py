@@ -13,8 +13,10 @@
 import argparse
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
+import os
 import re
 import ssl
 import sys
@@ -23,6 +25,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:
     import tomllib  # Python 3.11+
@@ -74,6 +77,8 @@ class Config:
         monitor = raw.get("monitor", {})
         self.report_hour = int(monitor.get("daily_report_hour", 8))
         self.min_free_gb = float(monitor.get("min_free_gb", 10))
+        self.dead_man_switch_url = str(monitor.get("dead_man_switch_url", "")).strip()
+        self.watchdog_interval_seconds = int(monitor.get("watchdog_interval_seconds", 30))
         # userid → 显示名，写进笔记的 author 字段（家人共用时区分是谁记的）
         self.names = {str(k): str(v) for k, v in raw.get("names", {}).items()}
         self.vault = Path(str(vault.get("path", "~/知识库"))).expanduser()
@@ -117,8 +122,8 @@ class Config:
             if not self.weixin_token_file.exists():
                 errors.append("还没有绑定微信。请在终端运行：.venv/bin/python bot.py --login ，用微信扫码")
         elif self.channel == "wecom":
-            if self.family_assistant.get("enabled") and not self.allowed_users:
-                errors.append("家庭助手需要以 wecom.allowed_users 第一项绑定主人")
+            if not self.allowed_users:
+                errors.append("安全要求：企业微信模式必须在 [wecom] 中配置 allowed_users 白名单（空列表默认拒绝所有消息）")
             if not self.bot_id or "填" in self.bot_id:
                 errors.append("config.toml 里的 wecom.bot_id 还没填")
             if not self.secret or "填" in self.secret:
@@ -319,25 +324,69 @@ USE_SYSTEM_PROXY = False  # 启动时由配置覆盖
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
 
-def download(url: str, timeout=60, *, max_bytes=0):
-    req = urllib.request.Request(url, headers={"User-Agent": "wechat-obsidian-inbox/1.0"})
-    # 默认绕过系统代理直连；ProxyHandler({}) 表示不使用任何代理
+DEFAULT_MAX_MEDIA_BYTES = 64 * 1024 * 1024  # 64 MB 默认体积上限，防内存 OOM
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def validate_media_url(url: str, *, allow_loopback: bool = False) -> str:
+    """
+    强制校验媒体下载 URL 安全边界（防 file:// 本地文件读取与内网 SSRF）：
+    - 严禁 file://、data://、ftp:// 等非 HTTP(S) 协议；
+    - 生产默认强制 https://，并拦截回环/私网/链路本地/保留 IP 字面量；
+    - 仅当本地离线测试显式配置回环服务时允许 127.0.0.1 / localhost。
+    """
+    u = (url or "").strip()
+    parsed = urlparse(u)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host or parsed.username or parsed.password:
+        raise ValueError("拒绝不安全的媒体下载地址")
+
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if is_loopback:
+        if allow_loopback and scheme in ("http", "https"):
+            return u
+        raise ValueError("安全拦截：禁止访问本地回环媒体地址")
+
+    if scheme != "https":
+        raise ValueError(f"安全拦截：媒体下载仅允许 https:// 协议（拒绝 {scheme or 'unknown'}://）")
+
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError("安全拦截：禁止向内网或保留 IP 下载媒体")
+    except ValueError as exc:
+        if "安全拦截" in str(exc):
+            raise
+    return u
+
+
+def download(url: str, timeout=60, *, max_bytes=DEFAULT_MAX_MEDIA_BYTES, allow_loopback=False):
+    safe_url = validate_media_url(url, allow_loopback=allow_loopback)
+    eff_limit = max_bytes if (max_bytes and max_bytes > 0) else DEFAULT_MAX_MEDIA_BYTES
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "wechat-obsidian-inbox/1.0"})
     https = urllib.request.HTTPSHandler(context=SSL_CTX)
-    opener = urllib.request.build_opener(https) if USE_SYSTEM_PROXY \
-        else urllib.request.build_opener(urllib.request.ProxyHandler({}), https)
+    opener = urllib.request.build_opener(https, _NoRedirect()) if USE_SYSTEM_PROXY \
+        else urllib.request.build_opener(urllib.request.ProxyHandler({}), https, _NoRedirect())
     with opener.open(req, timeout=timeout) as resp:
-        data = resp.read(max_bytes + 1) if max_bytes else resp.read()
-        if max_bytes and len(data) > max_bytes:
+        data = resp.read(eff_limit + 1)
+        if len(data) > eff_limit:
             raise ValueError("媒体超出处理上限")
         return data, resp.headers.get_filename()
 
 
-async def fetch_media(item: dict, kind: str, *, max_bytes=0):
+async def fetch_media(item: dict, kind: str, *, max_bytes=DEFAULT_MAX_MEDIA_BYTES, allow_loopback=False):
     """返回 (明文 bytes, 建议文件名)。"""
     url, aeskey = item.get("url"), item.get("aeskey")
     if not url:
         raise ValueError("消息里没有下载地址")
-    raw, name = await asyncio.to_thread(download, url, max_bytes=max_bytes)
+    raw, name = await asyncio.to_thread(
+        download, url, max_bytes=max_bytes, allow_loopback=allow_loopback
+    )
     data = decrypt_media(raw, aeskey) if aeskey else raw
     return data, name
 
@@ -412,6 +461,30 @@ class Bot:
             self.family = FamilyAssistant(cfg, self.kitchen_hub)
         self.ws = None
         self.last_pong = time.monotonic()
+        self._status_file = BASE_DIR / "status.json"
+        self._status_written = 0.0
+        ws_host = (urlparse(cfg.ws_url).hostname or "").lower()
+        self._allow_loopback_media = ws_host in ("127.0.0.1", "localhost", "::1")
+
+    def _write_wecom_status(self, state: str, detail: str = "", ok: bool = False, force: bool = False) -> None:
+        now = time.time()
+        if not force and ok and (now - self._status_written) < 30:
+            return
+        payload = {
+            "channel": "wecom",
+            "state": state,
+            "detail": detail[:200],
+            "last_ok": now if ok else 0.0,
+            "updated": now,
+            "pid": os.getpid(),
+        }
+        try:
+            tmp = self._status_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+            tmp.replace(self._status_file)
+            self._status_written = now
+        except OSError:
+            pass
 
     # ---------- 发送 ----------
     async def send(self, payload: dict):
@@ -503,6 +576,7 @@ class Bot:
                 raise AuthError(f"{resp.get('errcode')} {resp.get('errmsg')}")
             log.info("✅ 已连接企业微信，开始接收消息")
             self.last_pong = time.monotonic()
+            self._write_wecom_status("ok", "已连接企业微信", ok=True, force=True)
             hb = asyncio.create_task(self.heartbeat())
             try:
                 async for raw in ws:
@@ -516,9 +590,11 @@ class Bot:
             await asyncio.sleep(HEARTBEAT_SECONDS)
             if time.monotonic() - self.last_pong > HEARTBEAT_TIMEOUT:
                 log.warning("心跳超时，主动断开重连")
+                self._write_wecom_status("error", "企业微信心跳超时", ok=False, force=True)
                 await self.ws.close()
                 return
             await self.send({"cmd": "ping", "headers": {"req_id": uuid.uuid4().hex}})
+            self._write_wecom_status("ok", "企业微信在线", ok=True)
 
     async def dispatch(self, raw):
         try:
@@ -592,7 +668,9 @@ class Bot:
                 return Incoming(text, origin, legacy=self.family_legacy_input(user, text))
             if kind in ("image", "video"):
                 limit = 64 if kind == "video" else 16
-                data, _ = await fetch_media(item, kind, max_bytes=(limit << 20) + 32)
+                data, _ = await fetch_media(
+                    item, kind, max_bytes=(limit << 20) + 32, allow_loopback=self._allow_loopback_media
+                )
                 path = work / ("input.mp4" if kind == "video" else "input" + guess_ext(data))
                 path.write_bytes(data)
                 ocr, frames = await LocalMedia(self.cfg.family_assistant, work).extract([path], work)
@@ -620,8 +698,9 @@ class Bot:
         if msgid:
             self.state.seen.append(msgid)
         userid = body.get("from", {}).get("userid", "")
-        if self.cfg.allowed_users and userid not in self.cfg.allowed_users:
-            log.info("拒绝未授权用户 %s", userid)
+        # 企业微信安全边界 fail-closed：未配置 allowed_users 时默认拒绝所有用户，绝不开放全部知识库
+        if not self.cfg.allowed_users or userid not in self.cfg.allowed_users:
+            log.info("拒绝未授权用户 %s（allowed_users=%d）", userid, len(self.cfg.allowed_users))
             await self.reply(req_id, "抱歉，你没有使用这个知识库机器人的权限。")
             return
 
@@ -662,7 +741,10 @@ class Bot:
         if mtype == "image":
             claimed = self.kitchen_hub.claim_pending(userid) if self.kitchen_hub else None
             try:
-                data, _ = await fetch_media(body.get("image", {}), "image")
+                data, _ = await fetch_media(
+                    body.get("image", {}), "image",
+                    max_bytes=16 * 1024 * 1024, allow_loopback=self._allow_loopback_media,
+                )
             except Exception:
                 if self.kitchen_hub and claimed:
                     self.kitchen_hub.restore_pending(userid, claimed)
@@ -673,7 +755,7 @@ class Bot:
                     userid,
                     image_paths=[self.cfg.vault / path],
                     claimed_pending=claimed,
-                    bot_owner_uid=self.cfg.allowed_users[0] if self.cfg.allowed_users else "me",
+                    bot_owner_uid=self.cfg.allowed_users[0] if self.cfg.allowed_users else "",
                 )
                 if k_res is not None:
                     return k_res
@@ -681,7 +763,10 @@ class Bot:
             return "🖼 图片已存入 收件箱"
 
         if mtype in ("file", "video"):
-            data, fname = await fetch_media(body.get(mtype, {}), mtype)
+            data, fname = await fetch_media(
+                body.get(mtype, {}), mtype,
+                max_bytes=64 * 1024 * 1024, allow_loopback=self._allow_loopback_media,
+            )
             filename = fname or f"{now:%Y%m%d-%H%M%S}{guess_ext(data)}"
             path = self.vault.save_attachment(data, filename, now)
             label = Path(path).name
@@ -695,7 +780,10 @@ class Bot:
                     texts.append(item.get("text", {}).get("content", ""))
                 elif item.get("msgtype") == "image":
                     try:
-                        data, _ = await fetch_media(item.get("image", {}), "image")
+                        data, _ = await fetch_media(
+                            item.get("image", {}), "image",
+                            max_bytes=16 * 1024 * 1024, allow_loopback=self._allow_loopback_media,
+                        )
                         p = self.vault.save_attachment(
                             data, f"{now:%Y%m%d-%H%M%S}{guess_ext(data)}", now)
                         embeds.append(f"![[{p}]]")
@@ -710,7 +798,8 @@ class Bot:
         return f"暂不支持这种消息类型（{mtype}）"
 
     def command(self, text, userid, now, voice=False, bot_owner_uid=""):
-        owner_id = bot_owner_uid or (self.cfg.allowed_users[0] if self.cfg.allowed_users else "me")
+        # 禁止将未配置白名单时的 bot_owner_uid 回退为字面量 "me"
+        owner_id = bot_owner_uid or (self.cfg.allowed_users[0] if self.cfg.allowed_users else "")
         # 若厨房模块存在食材录入等待态，且浏览模块无活跃 pending，优先让厨房处理（支持 /取消 与输入消费，其他斜杠命令自动逃逸）
         b_sess = self.browser.sessions.get(userid)
         browser_has_pending = bool(b_sess and b_sess.get("pending") and (time.time() - b_sess["pending"]["ts"] <= 600))
@@ -924,11 +1013,53 @@ def merge_config(cfg_path: Path, example: Path) -> int:
     return 0
 
 
+def _cli_resolve_instance_and_owner(cfg: Config, explicit_uid: str = "", explicit_instance: str = ""):
+    if cfg.channel == "weixin":
+        tok = json.loads(cfg.weixin_token_file.read_text("utf-8")) if cfg.weixin_token_file.exists() else {}
+        uid = (explicit_uid or tok.get("ilink_user_id") or "").strip()
+        inst = (explicit_instance or tok.get("ilink_bot_id") or "").strip()
+        return uid, inst
+    uid = (explicit_uid or (cfg.allowed_users[0] if cfg.allowed_users else "")).strip()
+    inst = (explicit_instance or cfg.bot_id or "").strip()
+    return uid, inst
+
+
+def cli_rebind_owner(cfg: Config, new_owner_uid: str = "", new_instance: str = "") -> int:
+    from domains.family_identity import FamilyIdentity
+    from domains.identity import IdentityService
+    from storage.db import Database
+    uid, inst = _cli_resolve_instance_and_owner(cfg, new_owner_uid, new_instance)
+    db = Database(cfg.data_dir, vault_dir=cfg.vault)
+    profiles = IdentityService(db, cfg.household, cfg.members)
+    fid = FamilyIdentity(db, profiles.household_id, cfg.channel, cfg.family_assistant)
+    actor = fid.rebind_owner(uid, inst)
+    print(f"✓ 已完成主人换绑：channel={actor.channel}, member={actor.member}, household={actor.household}")
+    return 0
+
+
+def cli_migrate_instance(cfg: Config, new_owner_uid: str = "", new_instance: str = "") -> int:
+    from domains.family_identity import FamilyIdentity
+    from domains.identity import IdentityService
+    from storage.db import Database
+    uid, inst = _cli_resolve_instance_and_owner(cfg, new_owner_uid, new_instance)
+    db = Database(cfg.data_dir, vault_dir=cfg.vault)
+    profiles = IdentityService(db, cfg.household, cfg.members)
+    fid = FamilyIdentity(db, profiles.household_id, cfg.channel, cfg.family_assistant)
+    count = fid.migrate_instance(uid, inst)
+    print(f"✓ 已完成机器人实例迁移（共重建 {count} 个成员绑定）：channel={cfg.channel}, household={profiles.household_id}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="微信 / 企业微信机器人 → Obsidian 知识库")
     ap.add_argument("-c", "--config", default=str(BASE_DIR / "config.toml"))
     ap.add_argument("--check", action="store_true", help="只检查配置和知识库路径")
     ap.add_argument("--login", action="store_true", help="用微信扫码绑定（普通微信通道）")
+    ap.add_argument("--rebind-owner", nargs="?", const="", default=None, metavar="UID",
+                    help="换绑家庭主人渠道账号（留空时自动读取当前微信扫码凭证或企微白名单首人）")
+    ap.add_argument("--migrate-instance", action="store_true",
+                    help="迁移机器人实例（微信重登 ilink_bot_id 变化或企微重建机器人后重建全家绑定）")
+    ap.add_argument("--instance-id", default="", help="配合 --rebind-owner / --migrate-instance 指定实例 ID")
     ap.add_argument("--needs-login", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--merge-config", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -951,6 +1082,10 @@ def main():
     if args.login:
         import weixin_channel
         sys.exit(weixin_channel.login(cfg))
+    if args.rebind_owner is not None:
+        sys.exit(cli_rebind_owner(cfg, new_owner_uid=args.rebind_owner, new_instance=args.instance_id))
+    if args.migrate_instance:
+        sys.exit(cli_migrate_instance(cfg, new_instance=args.instance_id))
     if args.check:
         sys.exit(check(cfg))
     errs = cfg.validate()
