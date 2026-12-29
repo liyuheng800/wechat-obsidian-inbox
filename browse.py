@@ -19,6 +19,7 @@
 import hashlib
 import os
 import re
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -96,12 +97,24 @@ class Browser:
     def _visible(name: str) -> bool:
         return not name.startswith(".")
 
+    def _inside_root(self, p: Path) -> bool:
+        try:
+            rp = p.resolve()
+            root = self.root.resolve()
+            return rp == root or root in rp.parents
+        except OSError:
+            return False
+
     def _all_md(self):
         for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = [d for d in dirnames if self._visible(d)]
+            dirnames[:] = [
+                d for d in dirnames
+                if self._visible(d) and self._inside_root(Path(dirpath) / d)
+            ]
             for f in filenames:
-                if f.endswith(".md") and self._visible(f):
-                    yield Path(dirpath) / f
+                fp = Path(dirpath) / f
+                if f.endswith(".md") and self._visible(f) and self._inside_root(fp):
+                    yield fp
 
     # ───────── 列表 ─────────
     def _set_list(self, s, items, title, kind="browse"):
@@ -136,13 +149,16 @@ class Browser:
         for e in os.scandir(d):
             if not self._visible(e.name):
                 continue
+            ep = Path(e.path)
+            if not self._inside_root(ep):
+                continue
             if e.is_dir():
-                n = sum(1 for x in os.scandir(e.path) if self._visible(x.name))
-                dirs.append({"type": "dir", "rel": self._rel(Path(e.path)), "label": f"📁 {e.name}（{n}）"})
+                n = sum(1 for x in os.scandir(e.path) if self._visible(x.name) and self._inside_root(Path(x.path)))
+                dirs.append({"type": "dir", "rel": self._rel(ep), "label": f"📁 {e.name}（{n}）"})
             elif e.is_file():
                 icon = "📄" if e.name.endswith(".md") else ("🖼" if re.search(r"\.(png|jpe?g|gif|webp|heic)$", e.name, re.I) else "📎")
                 name = e.name[:-3] if e.name.endswith(".md") else e.name
-                files.append((e.stat().st_mtime, {"type": "file", "rel": self._rel(Path(e.path)),
+                files.append((e.stat().st_mtime, {"type": "file", "rel": self._rel(ep),
                                                   "label": f"{icon} {name}"}))
         dirs.sort(key=lambda x: x["label"])
         files.sort(key=lambda x: -x[0])  # 最新的在前
@@ -222,9 +238,16 @@ class Browser:
         return p, raw
 
     def _write(self, s, p: Path, raw: str):
-        tmp = p.with_name(f".{p.name}.tmp")
-        tmp.write_text(raw, "utf-8")
-        tmp.replace(p)
+        fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            tmp.replace(p)
+        finally:
+            tmp.unlink(missing_ok=True)
         s["note"]["fp"] = _fingerprint(raw)
 
     def append(self, s, content):

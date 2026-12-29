@@ -646,8 +646,8 @@ def _push_meals(cfg, now, st):
         log.warning("只读查询当日菜单失败")
         return
 
-    # 2. 若已落地 background_jobs 任务队列，则仅投递幂等任务由主进程 JobRunner 执行；否则轻量广播
-    if has_jobs_tbl:
+    # 2. 若已开启异步任务队列（async_publish=True）且存在 background_jobs 表，则投递幂等任务由主进程 JobRunner 执行；否则只读轻量广播
+    if has_jobs_tbl and menu.get("async_publish") is True:
         try:
             with _family_db(cfg, write=True) as db:
                 if morning and st.get("last_menu_push") != day_str:

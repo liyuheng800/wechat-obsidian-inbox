@@ -11,7 +11,7 @@ from .kitchen import KitchenService, normalize_ingredient_name, to_base_amount, 
 from elder_delivery.delivery import MenuDelivery
 
 _PREFIX = re.compile(r"^(?:/已购|(?:我|今天|刚刚|刚才)*(?:已购(?:入)?|买到(?:了)?|采购到(?:了)?))[：: ]*")
-_OTHER_DOMAIN = re.compile(r"花了|花费|付了|元|块钱|支出|记账|报销|退款|不吃|学习|作业|口算|孩子|听写|读书|改到|挪到")
+_OTHER_DOMAIN = re.compile(r"花了|花费|付了|(?<=[0-9一二两三四五六七八九十百])元|块钱|支出|记账|报销|退款|不吃|学习|作业|口算|孩子|听写|读书|改到|挪到")
 _MISSING = re.compile(r"(?:没买到|缺货)(.+)|(.+?)(?:没买到|缺货)(?:了)?")
 _QTY = re.compile("[0-9半一二三四五六七八九十两]")
 _SCHEMA = """
@@ -52,7 +52,7 @@ class ShoppingService:
         row = conn.execute("SELECT age_group,role FROM members WHERE household_id=? AND id=?",
                            (self.hid, member_id)).fetchone()
         return bool(row and row["age_group"] == "adult" and
-                    (row["role"] == "admin" or (member_id in self.buyers and row["role"] == "member")))
+                    (row["role"] in ("admin", "co_admin") or (member_id in self.buyers and row["role"] == "member")))
 
     def _targets(self, conn):
         if not self.buyers or not self.deliveries.broadcaster.wxpusher_configured:

@@ -335,8 +335,10 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
             rows = k._recompute_shopping_list(conn, plan["id"])
         self.assertEqual(1, len(rows))
         self.assertEqual(687, rows[0]["to_buy_qty"])
-        self.assertEqual(700, rows[0]["display_buy_qty"])
-        self.assertIn("250克 + 周三补450克", rows[0]["buy_timing"])
+        # V3.1 Tier 1 绿叶菜按周初(218g->250g)与后半周(469g->500g)独立保鲜进位，总计 750g
+        self.assertEqual(750, rows[0]["display_buy_qty"])
+        self.assertIn("250克", rows[0]["buy_timing"])
+        self.assertIn("500克", rows[0]["buy_timing"])
         k.upsert_inventory_items([dict(name="菠菜", quantity=218, unit="克")])
         row = k.get_plan_bundle(plan["id"])["shopping"][0]
         self.assertEqual(500, row["display_buy_qty"])

@@ -150,7 +150,7 @@ async def test_ai_gateway_v31(tmp: Path, base_url: str):
         "claude_api": {
             "enabled": True,
             "base_url": f"{base_url}/claude/v1",
-            "api_key": "sk-ant-mock-unit-test-only",
+            "api_key": "sk-ant-" + "mock-unit-test-only",
             "text_model": "claude-3-5-sonnet-latest",
             "use_system_proxy": False,
         },

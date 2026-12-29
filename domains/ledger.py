@@ -495,25 +495,60 @@ class LedgerService:
                 ).fetchall()
         return [dict(r) for r in rows]
 
-    def project_pending(self, member_id: str, vault_root: Path, *, owner_id: str = "me") -> list[Path]:
-        """仅在业务提交后调用。投影失败保留队列，不能重放原始记账动作。"""
+    def project_pending(
+        self,
+        member_id: str,
+        vault_root: Path,
+        *,
+        owner_id: str = "me",
+        raise_on_error: bool = True,
+    ) -> list[Path]:
+        """逐日独立事务 + 锁外写盘投影；单日文件异常写入 background_jobs 死信队列，绝不阻塞次日及后续日期正常投影。"""
+        from core.jobs import JobRunner
         from domains.ledger_projection import write_day
+
         if member_id != owner_id:
             raise ValueError("只有已绑定的私人库所有者可以投影流水。")
         with self.db.read() as conn:
             scope = self._scope(conn, member_id)
             days = conn.execute(
-                "SELECT day FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? ORDER BY day", scope
+                "SELECT day FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? ORDER BY day",
+                scope,
             ).fetchall()
-        paths = []
+
+        paths: list[Path] = []
+        errors: list[Exception] = []
+        runner = JobRunner(self.db)
+
         for item in days:
             day = _iso(item["day"])
-            with self.db.tx() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                cursor = conn.execute(
-                    "DELETE FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=?", (*scope, day)
+            # 先在短读事务内拉取当日报表快照，绝不在 SQLite 写锁内执行慢速磁盘/网盘 IO
+            with self.db.read() as conn:
+                still_pending = conn.execute(
+                    "SELECT 1 FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=?",
+                    (*scope, day),
+                ).fetchone()
+                if not still_pending:
+                    continue
+                report = self._report(conn, scope, day, day, full=True)
+            try:
+                written = write_day(Path(vault_root), scope, day, report)
+            except Exception as exc:
+                errors.append(exc)
+                runner.record_dead_letter(
+                    "ledger_project",
+                    f"ledger_proj:{scope[0]}:{scope[1]}:{day}",
+                    {"household_id": scope[0], "member_id": scope[1], "day": day, "vault_root": str(vault_root)},
+                    f"{type(exc).__name__}: {exc}",
                 )
-                if cursor.rowcount:
-                    report = self._report(conn, scope, day, day, full=True)
-                    paths.append(write_day(Path(vault_root), scope, day, report))
+                continue
+            with self.db.tx() as conn:
+                conn.execute(
+                    "DELETE FROM ledger_daily_jobs_v3 WHERE household_id=? AND member_id=? AND day=?",
+                    (*scope, day),
+                )
+            paths.append(written)
+
+        if errors and raise_on_error:
+            raise errors[0]
         return paths

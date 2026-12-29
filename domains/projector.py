@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
@@ -15,10 +17,29 @@ AUTO_END_MARKER = "<!-- AUTO-GENERATED-MENU-END -->"
 
 def _atomic_write_markdown(target: Path, content: str) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.tmp"
-    tmp.write_text(content, "utf-8")
-    tmp.replace(target)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return target
+
+
+def _escape_md_cell(val: Any) -> str:
+    return str(val or "").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _yaml_scalar(val: Any) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ")
+    if re.search(r"[:#\[\]{}&*!|>'\"%@`]", s) or s.strip() != s:
+        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return s
 
 
 def _sha1(text: str) -> str:
@@ -94,8 +115,8 @@ class VaultProjector:
             for r in inv:
                 q_str = kitchen._human_stock_str(r["std_name"], float(r["quantity"]), r["unit"])
                 lines.append(
-                    f"| {r['std_name']} | {r['category']} | {q_str} | {r['storage_zone']} | "
-                    f"{tier_badge.get(int(r['freshness_tier']), 'Tier2')} | {r['updated_at'][:16]} |"
+                    f"| {_escape_md_cell(r['std_name'])} | {_escape_md_cell(r['category'])} | {_escape_md_cell(q_str)} | {_escape_md_cell(r['storage_zone'])} | "
+                    f"{tier_badge.get(int(r['freshness_tier']), 'Tier2')} | {_escape_md_cell(r['updated_at'][:16])} |"
                 )
         return _atomic_write_markdown(target, "\n".join(lines) + "\n")
 
@@ -237,10 +258,10 @@ class VaultProjector:
 
         fm = "\n".join([
             "---",
-            f"plan_id: {week_key}",
-            f"household_id: {self.household_id}",
-            f"week_start: {bundle['week_start']}",
-            f"status: {bundle['status']}",
+            f"plan_id: {_yaml_scalar(week_key)}",
+            f"household_id: {_yaml_scalar(self.household_id)}",
+            f"week_start: {_yaml_scalar(bundle['week_start'])}",
+            f"status: {_yaml_scalar(bundle['status'])}",
             f"revision: {bundle.get('revision', 1)}",
             f"auto_sha1: {new_sha}",
             f"updated: {now}",

@@ -29,7 +29,7 @@ FONT_CANDIDATES = (
 FFMPEG_CANDIDATES = (
     "/opt/homebrew/bin/ffmpeg",
     "/usr/local/bin/ffmpeg",
-    "/Users/lyh/work/tool/ffmpeg",
+    "/usr/bin/ffmpeg",
 )
 
 
@@ -411,7 +411,11 @@ class ElderMediaPipeline:
                 "-shortest",
                 str(seg_out),
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                log.warning("视频编码器 %s 单片段超时（60s），尝试切换备选编码器", codec_args[1])
+                continue
             if r.returncode == 0 and seg_out.exists() and seg_out.stat().st_size > 512:
                 return True
             log.info("视频编码器 %s 未能在当前环境创建会话，尝试下一备选编码器：%s", codec_args[1], (r.stderr or "")[:120])
@@ -470,7 +474,12 @@ class ElderMediaPipeline:
                         "-shortest",
                         str(seg),
                     ]
-                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                    try:
+                        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                    except subprocess.TimeoutExpired:
+                        log.warning("编码器 %s 在片段 %d 超时（60s），整体切换软件备选编码器", codec_args[1], idx)
+                        codec_failed = True
+                        break
                     if r.returncode == 0 and seg.exists() and seg.stat().st_size > 512:
                         seg_files.append(seg)
                     else:
@@ -503,7 +512,11 @@ class ElderMediaPipeline:
                     "+faststart",
                     str(tmp_mp4),
                 ]
-                r2 = subprocess.run(cmd_concat, capture_output=True, text=True, timeout=60)
+                try:
+                    r2 = subprocess.run(cmd_concat, capture_output=True, text=True, timeout=60)
+                except subprocess.TimeoutExpired:
+                    log.warning("视频拼接超时（60s），降级保留文字与轮播页")
+                    continue
                 if r2.returncode == 0 and tmp_mp4.exists() and tmp_mp4.stat().st_size > 1024:
                     tmp_mp4.replace(out_mp4)
                     return out_mp4

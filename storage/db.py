@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Optional, Set
 
-ALLOWED_MEDIA_CACHE_EXTS = {".png", ".jpg", ".jpeg", ".mp3", ".m4a", ".mp4", ".wav", ".aiff", ".tmp"}
+ALLOWED_MEDIA_CACHE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".mp3", ".m4a", ".mp4", ".wav", ".aiff", ".tmp"}
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -192,11 +192,47 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     FOREIGN KEY (event_id) REFERENCES life_events(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS background_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_type TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    last_error TEXT NOT NULL DEFAULT '',
+    run_after TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recipe_visual_steps (
+    recipe_slug TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    step_title TEXT NOT NULL,
+    image_path TEXT NOT NULL,
+    source TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (recipe_slug, step_index)
+);
+
+CREATE TABLE IF NOT EXISTS household_unit_overrides (
+    household_id TEXT NOT NULL,
+    std_name TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    grams_per_unit REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (household_id, std_name, unit)
+);
+
 CREATE INDEX IF NOT EXISTS idx_inv_household ON ingredients_inventory(household_id, status);
 CREATE INDEX IF NOT EXISTS idx_plan_household_date ON meal_plans(household_id, status, week_start, week_end);
 CREATE INDEX IF NOT EXISTS idx_plan_items_date ON meal_plan_items(plan_id, meal_date);
+CREATE INDEX IF NOT EXISTS idx_shopping_plan_id ON shopping_list_items(plan_id);
 CREATE INDEX IF NOT EXISTS idx_ai_logs_time ON ai_call_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_ledger_date ON ledger_entries(household_id, tx_date);
+CREATE INDEX IF NOT EXISTS idx_bg_jobs_poll ON background_jobs(status, run_after);
 """
 
 

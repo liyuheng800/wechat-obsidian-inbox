@@ -190,10 +190,15 @@ async def check_trial_week(db, root, monday):
         previous = set(names)
     rows = plan["shopping"]
     assert len(rows) >= 15 and "待买" in preview, preview
-    pages = [k.format_shopping_list(rows, n, week_start=plan["week_start"]) for n in (1, 2)]
-    assert "/采购单 下周 2" in pages[0] and "下一页" not in pages[1]
-    assert "已抵6个" in pages[0]
-    assert all(sum(p.count("\n· " + r["std_name"] + " ") for p in pages) == 1 for r in rows)
+    pages = [k.format_shopping_list(rows, 1, week_start=plan["week_start"])]
+    while "下一页" in pages[-1]:
+        pages.append(k.format_shopping_list(rows, len(pages) + 1, week_start=plan["week_start"]))
+    assert len(pages) >= 2 and "/采购单 下周 2" in pages[0] and "下一页" not in pages[-1]
+    assert any("已抵6个" in p for p in pages)
+    assert all(
+        sum(p.count("\n· " + r["std_name"] + ("" if r.get("is_staple_check") else " ")) for p in pages) == 1
+        for r in rows
+    )
     # V3.1 单一真源：鸡蛋 6个=330克，豆腐 2盒=700克
     assert balances(k) == {("鸡蛋", "克"): 330, ("豆腐", "克"): 700}
 

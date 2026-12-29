@@ -11,9 +11,11 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from ai_gateway.router import AdaptiveAIRouter
 from ai_gateway.usage import current_request
+from core.jobs import JobRunner
 from domains.identity import WEEKDAYS, IdentityService
 from domains.kitchen import KitchenService
 from domains.projector import VaultProjector
+from domains.recipe_visuals import RecipeVisualLibrary
 from domains.shopping import ShoppingService
 from elder_delivery.delivery import MenuDelivery
 from elder_delivery.media_pipeline import ElderMediaPipeline
@@ -110,7 +112,11 @@ class KitchenHubController:
                                         audit_tts=self.deliveries.audit_tts)
         self.menu_push_cfg = menu_push_cfg or {}
         self.owner_member_id = owner_member_id
+        self.async_publish = bool(self.menu_push_cfg.get("async_publish", False))
         self.shopping = ShoppingService(self.kitchen, self.deliveries, self.menu_push_cfg)
+        self.recipe_visuals = RecipeVisualLibrary(self.db, ai_router=self.ai)
+        self.jobs = JobRunner(self.db)
+        self._register_background_job_handlers()
         web_host = str(self.menu_push_cfg.get("web_host", "127.0.0.1")).strip() or "127.0.0.1"
         web_port = int(self.menu_push_cfg.get("web_port", 8765))
         pub_url = str(self.menu_push_cfg.get("public_base_url", "")).strip()
@@ -167,7 +173,75 @@ class KitchenHubController:
                         allowed.add(str(ir["audio_path"]))
         return allowed
 
+    def _register_background_job_handlers(self) -> None:
+        """注册全部持久化后台任务处理器，确保重 IO 彻底解耦且进程重启可续跑。"""
+        def _handle_kitchen_project(payload: Dict[str, Any]) -> None:
+            pid = str(payload.get("plan_id") or "")
+            if pid:
+                bundle = self.kitchen.get_plan_bundle(pid)
+                if bundle and bundle["status"] == "published":
+                    self._project_published(bundle)
+                    return
+            self.projector.project_inventory_snapshot(self.kitchen)
+
+        async def _handle_menu_media(payload: Dict[str, Any]) -> None:
+            pid = str(payload.get("plan_id") or "")
+            rev = int(payload.get("revision") or 1)
+            bundle = self.kitchen.get_plan_bundle(pid)
+            if not bundle or bundle["status"] != "published" or int(bundle.get("revision") or 1) != rev:
+                return
+            assets = await self.media.build_plan_media_assets(bundle, household_id=self.identity.household_id)
+            with self.db.tx() as conn:
+                conn.execute(
+                    """UPDATE meal_plans SET video_path = ?
+                       WHERE id = ? AND household_id = ? AND revision = ? AND status = 'published'""",
+                    (assets.get("video_rel") or "", pid, self.identity.household_id, rev),
+                )
+                for it in bundle["items"]:
+                    rel_img, rel_aud = assets.get("item_assets", {}).get(int(it["id"]), ("", ""))
+                    if rel_img or rel_aud:
+                        conn.execute(
+                            """UPDATE meal_plan_items SET image_path = ?, audio_path = ?
+                               WHERE id = ? AND plan_id = ?""",
+                            (rel_img, rel_aud, int(it["id"]), pid),
+                        )
+
+        def _handle_menu_push(payload: Dict[str, Any]) -> None:
+            day_str = str(payload.get("day") or "").strip()
+            if day_str:
+                self.push_daily_meal_card(date.fromisoformat(day_str))
+                return
+            pid = str(payload.get("plan_id") or "")
+            rev = int(payload.get("revision") or 1)
+            bundle = self.kitchen.get_plan_bundle(pid)
+            if not bundle or bundle["status"] != "published" or int(bundle.get("revision") or 1) != rev:
+                return
+            self.deliveries.dispatch(bundle, None, self.mobile_reachable_elder_url())
+
+        def _handle_shopping_remind(payload: Dict[str, Any]) -> None:
+            pid = str(payload.get("plan_id") or "")
+            bundle = self.kitchen.get_plan_bundle(pid) if pid else None
+            if self.shopping.buyers:
+                self.shopping.remind(date.today(), bundle)
+
+        async def _handle_recipe_step_image(payload: Dict[str, Any]) -> None:
+            await self.recipe_visuals.generate_step_image_with_ai(
+                dish_name=str(payload.get("dish_name") or ""),
+                step_index=int(payload.get("step_index") or 1),
+                step_title=str(payload.get("step_title") or ""),
+                ingredients=payload.get("ingredients") or [],
+                total_steps=int(payload.get("total_steps") or 3),
+            )
+
+        self.jobs.register("kitchen_project", _handle_kitchen_project)
+        self.jobs.register("menu_media", _handle_menu_media)
+        self.jobs.register("menu_push", _handle_menu_push)
+        self.jobs.register("shopping_remind", _handle_shopping_remind)
+        self.jobs.register("recipe_step_image", _handle_recipe_step_image)
+
     def start_background_services(self) -> None:
+        if self.async_publish:
+            self.jobs.start()
         if self.web_enabled:
             try:
                 self.web_server.start()
@@ -175,6 +249,7 @@ class KitchenHubController:
                 log.warning("适老化菜单 Web 服务启动失败（端口可能被占用）：%s", e)
 
     def stop_background_services(self) -> None:
+        self.jobs.stop()
         self.web_server.stop()
 
     def elder_url(self) -> str:
@@ -384,14 +459,12 @@ class KitchenHubController:
             deny = self._require_role(userid, bot_owner_uid, min_role="member")
             if deny:
                 return deny
-            sp = rest.split(None, 2)
-            if len(sp) < 2:
+            sel, diners_expr, spec = self._split_override_args(rest)
+            if not sel or not diners_expr:
                 return "用法：`/临时排班 <[本周|下周]星期+餐次 或 YYYY-MM-DD餐次> <成员列表|不做>`\n例：`/临时排班 周三晚餐 老婆,奶奶,宝宝`"
-            sel, diners_expr = sp[0], sp[1]
-            spec = sp[2] if len(sp) > 2 else ""
             target_d, mt = self._resolve_override_date_and_meal(sel)
             if not target_d or not mt:
-                return "未能识别日期与餐次，示例：`/临时排班 周三晚餐 奶奶,宝宝` 或 `/临时排班 2026-12-16晚餐 不做`"
+                return "未能识别日期与餐次，示例：`/临时排班 周三晚餐 奶奶,宝宝` 或 `/临时排班 2026-12-16 晚餐 不做`"
             async with self._get_write_lock():
                 ok, msg = self.identity.set_date_override(target_d, mt, diners_expr, spec)
             return msg
@@ -530,11 +603,11 @@ class KitchenHubController:
             deny = self._require_role(userid, bot_owner_uid, min_role="member")
             if deny:
                 return deny
-            sp = rest.split(None, 1)
-            if len(sp) < 2:
+            slot_sel, req_expr = self._split_swap_args(rest)
+            if not slot_sel or not req_expr:
                 return "用法：`/换菜 <[本周|下周]星期+餐次> <新菜要求>`\n例：`/换菜 周三晚餐 换成清蒸鲈鱼和清炒菠菜`"
             async with self._get_write_lock():
-                return await self.kitchen.swap_single_meal(sp[0], sp[1])
+                return await self.kitchen.swap_single_meal(slot_sel, req_expr)
 
         if cmd in ("推送状态", "补发菜单"):
             deny = self._require_role(userid, bot_owner_uid, min_role="admin")
@@ -568,6 +641,63 @@ class KitchenHubController:
             return "✓ 已重置 AI 路由节点熔断计数。\n\n" + self.ai.format_status_report()
 
         return None
+
+    @staticmethod
+    def _split_swap_args(rest: str):
+        """兼容周前缀与餐位之间存在空格：如 `下周 周三晚餐 换成清蒸鲈鱼` 或 `周三 晚餐 换成清蒸鲈鱼`。"""
+        tokens = (rest or "").strip().split()
+        if len(tokens) < 2:
+            return "", ""
+        idx = 0
+        sel_parts: List[str] = []
+        if tokens[idx] in ("本周", "这周", "下周", "次周"):
+            sel_parts.append(tokens[idx])
+            idx += 1
+        if idx < len(tokens):
+            sel_parts.append(tokens[idx])
+            idx += 1
+            # 若前一个词只有星期没有餐次，且下一个词是纯餐次（早/午/晚/早餐/午餐/晚餐）则合并
+            if (
+                idx < len(tokens)
+                and not re.search(r"早|午|中|晚", sel_parts[-1])
+                and re.fullmatch(r"(?:早餐|早饭|早|午餐|午饭|中餐|中饭|午|晚餐|晚饭|晚)", tokens[idx])
+            ):
+                sel_parts.append(tokens[idx])
+                idx += 1
+        if idx >= len(tokens):
+            return "", ""
+        return "".join(sel_parts), " ".join(tokens[idx:]).strip()
+
+    @staticmethod
+    def _split_override_args(rest: str):
+        """兼容 `/临时排班 2026-12-16 晚餐 不做`、`/临时排班 下周 周三晚餐 奶奶,宝宝 1荤1素` 等带空格格式。"""
+        tokens = (rest or "").strip().split()
+        if len(tokens) < 2:
+            return "", "", ""
+        idx = 0
+        sel_parts: List[str] = []
+        if tokens[idx] in ("本周", "这周", "下周", "次周"):
+            sel_parts.append(tokens[idx])
+            idx += 1
+        if idx < len(tokens):
+            sel_parts.append(tokens[idx])
+            idx += 1
+            if (
+                idx < len(tokens)
+                and (
+                    re.fullmatch(r"\d{4}-\d{2}-\d{2}", sel_parts[-1])
+                    or sel_parts[-1] in ("今天", "明天")
+                    or not re.search(r"早|午|中|晚", sel_parts[-1])
+                )
+                and re.fullmatch(r"(?:早餐|早饭|早|午餐|午饭|中餐|中饭|午|晚餐|晚饭|晚)", tokens[idx])
+            ):
+                sel_parts.append(tokens[idx])
+                idx += 1
+        if idx >= len(tokens):
+            return "", "", ""
+        diners_expr = tokens[idx]
+        spec = " ".join(tokens[idx + 1 :]).strip() if idx + 1 < len(tokens) else ""
+        return "".join(sel_parts), diners_expr, spec
 
     def _resolve_override_date_and_meal(self, expr: str):
         """解析临时排班的目标日期：优先对齐当前正在编辑的活跃草稿周（若有），支持显式 '本周'/'下周' 或具体日期。"""
@@ -603,18 +733,21 @@ class KitchenHubController:
             return monday + timedelta(days=offset), meals[0]
         return None, None
 
-    async def publish_and_deliver_latest_plan(self, week_hint: str = "") -> str:
+    async def publish_and_deliver_latest_plan(self, week_hint: str = "", *, async_mode: Optional[bool] = None) -> str:
         async with self._get_write_lock():
-            return await self._publish_and_deliver_locked(week_hint=week_hint)
+            return await self._publish_and_deliver_locked(week_hint=week_hint, async_mode=async_mode)
 
-    async def _publish_and_deliver_locked(self, week_hint: str = "") -> str:
+    async def _publish_and_deliver_locked(self, week_hint: str = "", *, async_mode: Optional[bool] = None) -> str:
         """
-        在家庭写锁保护下执行定稿全闭环：
-        1. 先与最新排班和最新库存做一次一致性对齐（防止排班中新增了未排菜餐次或库存已变更）；
-        2. 在独立的版本缓存目录生成每餐海报 PNG、语音与有声 MP4 短视频；
-        3. 原子将草稿切换为该周正式 `:pub` 已发布版本（并清理草稿副本），旧发布版本在此之前始终可读；
-        4. 保护用户备注投影至 Obsidian，并在后台线程异步向 WxPusher 广播（不向手机发送 127.0.0.1 死链）。
+        在家庭写锁保护下执行定稿闭环：
+        - 异步模式（`async_mode=True` 或配置 `async_publish=True`）：
+          1) 校验最新排班、食安门禁与库存差额；
+          2) 在单个 SQLite 事务内原子将草稿升级为 `:pub`，并将 `kitchen_project`/`menu_media`/`menu_push`/`recipe_step_image`/`shopping_remind`
+             持久化入队 `background_jobs` 后立即秒回（<200ms）；
+        - 兼容同步模式（未启用 `async_publish` 且未显式指定 `async_mode=True`）：
+          保留原有同步渲染与推送返回格式，并在完成后写入 `background_jobs` 审计完成记录。
         """
+        use_async = self.async_publish if async_mode is None else bool(async_mode)
         bundle = self.kitchen.get_plan_bundle(week_hint=week_hint)
         if not bundle:
             return "当前没有待定稿的菜单，请先发 `/生成菜单`。"
@@ -622,7 +755,6 @@ class KitchenHubController:
         week_key = bundle["week_key"]
         source_uid = bundle["id"]
         if bundle["status"] == "published":
-            # Recover a crash between publication and the first outbound claim.
             if any(status == "pending" for _, status, _ in self.deliveries.results(bundle, None)):
                 await asyncio.to_thread(self.deliveries.dispatch, bundle, None, self.mobile_reachable_elder_url())
             note = "该版本已定稿发布。"
@@ -630,7 +762,6 @@ class KitchenHubController:
                 note += self._project_published(bundle)
             return note + "\n" + self.deliveries.report(bundle, None)
 
-        # 若定稿源是草稿，先同步最新排班与最新库存差额
         if bundle["status"] == "draft":
             with self.db.tx() as conn:
                 missing_slots = self.kitchen.sync_draft_with_latest_schedule(conn, source_uid)
@@ -650,6 +781,99 @@ class KitchenHubController:
         if bundle["week_end"] < date.today().isoformat():
             return "该周已结束，请重新生成本周或下周菜单。"
 
+        pub_uid = self.kitchen.make_plan_uid(week_key, "published")
+        rev = int(bundle.get("revision") or 1)
+        now_iso = self.db.now_iso()
+
+        if use_async:
+            with self.db.tx() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = self.kitchen.get_plan_bundle(source_uid, conn=conn)
+                if not current or current["status"] != "draft" or current["items"] != bundle["items"] or (
+                    current["revision"] != bundle["revision"] or current["week_end"] < date.today().isoformat()
+                ):
+                    return "草稿已变化或过期，未发布。请核对最新版。"
+                problem = self.kitchen.validate_bundle(current)
+                if problem:
+                    return f"无法定稿，{problem}。请核对并重新排菜。"
+                conn.execute(
+                    """INSERT OR REPLACE INTO meal_plans(
+                       id, household_id, week_key, week_start, week_end, status, revision,
+                       low_stock_alert, low_stock_reason, plan_json, obsidian_path, video_path, created_at, published_at)
+                       VALUES (?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, '', '', ?, ?)""",
+                    (
+                        pub_uid,
+                        self.identity.household_id,
+                        week_key,
+                        bundle["week_start"],
+                        bundle["week_end"],
+                        rev,
+                        bundle["low_stock_alert"],
+                        bundle["low_stock_reason"],
+                        bundle["plan_json"],
+                        bundle["created_at"],
+                        now_iso,
+                    ),
+                )
+                conn.execute("DELETE FROM meal_plan_items WHERE plan_id = ?", (pub_uid,))
+                for it in bundle["items"]:
+                    conn.execute(
+                        """INSERT INTO meal_plan_items(
+                           plan_id, meal_date, weekday_key, meal_type, diners_json, spec,
+                           dishes_json, elder_kid_tip, audio_path, image_path)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '')""",
+                        (
+                            pub_uid,
+                            it["meal_date"],
+                            it["weekday_key"],
+                            it["meal_type"],
+                            it["diners_json"],
+                            it["spec"],
+                            it["dishes_json"],
+                            it["elder_kid_tip"],
+                        ),
+                    )
+                self.kitchen._recompute_shopping_list(conn, pub_uid)
+                if source_uid != pub_uid:
+                    conn.execute("DELETE FROM meal_plans WHERE id = ?", (source_uid,))
+
+                # 同一事务内幂等入队全部重耗时后置任务（确保崩溃重启零丢失）
+                self.jobs.enqueue(
+                    "kitchen_project",
+                    f"kitchen_proj:{pub_uid}:r{rev}",
+                    {"plan_id": pub_uid, "revision": rev},
+                    conn=conn,
+                )
+                self.jobs.enqueue(
+                    "menu_media",
+                    f"menu_media:{pub_uid}:r{rev}",
+                    {"plan_id": pub_uid, "revision": rev},
+                    conn=conn,
+                )
+                self.jobs.enqueue(
+                    "menu_push",
+                    f"menu_push:{pub_uid}:r{rev}",
+                    {"plan_id": pub_uid, "revision": rev},
+                    conn=conn,
+                )
+                if self.shopping.buyers:
+                    self.jobs.enqueue(
+                        "shopping_remind",
+                        f"shop_remind:{pub_uid}:r{rev}",
+                        {"plan_id": pub_uid, "revision": rev},
+                        conn=conn,
+                    )
+                step_jobs = self.recipe_visuals.enqueue_missing_steps_for_bundle(self.jobs, bundle, conn=conn)
+
+            mobile_url = self.mobile_reachable_elder_url()
+            lines = [
+                f"🎉 【{week_key} 一周菜单已定稿发布（第 {rev} 版）】",
+                f"⚡ 已秒级生效，后台队列正在异步完成：Obsidian 归档、语音视频合成、WxPusher 推送及 {step_jobs} 张菜谱步骤图缓存。",
+            ]
+            if mobile_url:
+                lines.append(f"🔊 老人大字步骤图轮播页：{mobile_url}")
+            return "\n".join(lines)
+
         try:
             assets = await self.media.build_plan_media_assets(
                 bundle,
@@ -660,12 +884,9 @@ class KitchenHubController:
             assets = {"item_assets": {}, "video_rel": "", "video_failed": True,
                       "tts_degraded_count": len(bundle["items"])}
 
-        pub_uid = self.kitchen.make_plan_uid(week_key, "published")
-        now_iso = self.db.now_iso()
-
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = self.kitchen.get_plan_bundle(source_uid)
+            current = self.kitchen.get_plan_bundle(source_uid, conn=conn)
             if not current or current["status"] != "draft" or current["items"] != bundle["items"] or (
                 current["revision"] != bundle["revision"] or current["week_end"] < date.today().isoformat()
             ):
@@ -684,7 +905,7 @@ class KitchenHubController:
                     week_key,
                     bundle["week_start"],
                     bundle["week_end"],
-                    int(bundle.get("revision") or 1),
+                    rev,
                     bundle["low_stock_alert"],
                     bundle["low_stock_reason"],
                     bundle["plan_json"],
@@ -716,7 +937,6 @@ class KitchenHubController:
                     ),
                 )
             self.kitchen._recompute_shopping_list(conn, pub_uid)
-            # 草稿已正式升级为 published，移除同周草稿记录
             if source_uid != pub_uid:
                 conn.execute("DELETE FROM meal_plans WHERE id = ?", (source_uid,))
 
@@ -736,6 +956,7 @@ class KitchenHubController:
         await asyncio.to_thread(self.deliveries.dispatch, pub_bundle, None, mobile_url)
         if self.shopping.buyers:
             await asyncio.to_thread(self.shopping.remind, date.today(), pub_bundle)
+        self.jobs.mark_done_record("menu_publish", f"menu_pub:{pub_uid}:r{rev}", {"plan_id": pub_uid, "revision": rev})
 
         lines = [
             f"🎉 【{week_key} 一周菜单已定稿发布（第 {pub_bundle.get('revision', 1)} 版）】",
