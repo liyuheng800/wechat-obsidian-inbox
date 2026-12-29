@@ -209,8 +209,10 @@ class KitchenHubController:
         role = self.identity.resolve_actor_role(userid, bot_owner_uid=bot_owner_uid)
         if min_role == "admin" and role != "admin":
             return "⛔ 权限不足：该操作仅限家庭管理员执行。"
-        if min_role == "member" and role not in ("admin", "member"):
-            return "⛔ 权限不足：您尚未绑定为本家庭成员，无法修改厨房数据。"
+        if min_role == "co_admin" and role not in ("admin", "co_admin"):
+            return "⛔ 权限不足：该操作仅限家庭管理员或共同管理员执行。"
+        if min_role == "member" and role not in ("admin", "co_admin", "member"):
+            return "⛔ 权限不足：您尚未绑定为本家庭成员，无法访问或修改厨房数据。"
         return None
 
     async def handle_pending_or_media(

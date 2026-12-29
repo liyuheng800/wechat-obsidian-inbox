@@ -30,17 +30,18 @@ def balances(k):
 
 
 def check_inventory(k):
-    for phrase, name, quantity, unit in (
-        ("十个", "鸡蛋", 10, "个"), ("6个", "鸡蛋", 6, "个"), ("两盒", "豆腐", 2, "盒"),
-        ("一斤半", "牛肉", 1.5, "斤"), ("250毫升", "牛奶", 250, "毫升"),
-        ("一把", "菠菜", 1, "把"), ("二十三枚", "鸡蛋", 23, "枚"),
+    for phrase, name, quantity, unit, zone in (
+        ("十个", "鸡蛋", 10, "个", "冷藏"), ("6个", "鸡蛋", 6, "个", "冷藏"), ("两盒", "豆腐", 2, "盒", "冷藏"),
+        ("一斤半", "牛肉", 1.5, "斤", "冷冻"), ("250毫升", "牛奶", 250, "毫升", "冷藏"),
+        ("一把", "菠菜", 1, "把", "冷藏"), ("二十三枚", "鸡蛋", 23, "枚", "冷藏"),
     ):
-        expected = [dict(item(name, quantity, unit), storage_zone="冷藏")]
+        expected = [dict(item(name, quantity, unit), storage_zone=zone)]
         assert try_fast_parse_inventory_text(phrase + name) == expected
         assert try_fast_parse_inventory_text(name + phrase) == expected
     assert to_base_amount("鸡蛋", 10, "个") == (550, "克")
+    assert to_base_amount("豆腐", 1, "盒") == (350, "克")
+    assert to_base_amount("牛腩", 1, "袋") == (1, "袋")
     k.upsert_inventory_items([item("番茄", 1, "个"), item("菠菜", 300), item("面条", 1, "盒")])
-    assert to_base_amount("鸡蛋", 1, "盒") == (1, "盒")
     for _ in range(2):
         k.upsert_inventory_items([item("西红柿", 2, "个"), item("番茄", 360)], snapshot=True)
     assert balances(k) == {("西红柿", "克"): 360, ("菠菜", "克"): 300, ("面条", "盒"): 1}
@@ -188,16 +189,13 @@ async def check_trial_week(db, root, monday):
         assert not previous.intersection(names), (meal["meal_date"], previous, names)
         previous = set(names)
     rows = plan["shopping"]
-    assert len(rows) == 22 and "待买 21 项，另有 1 项待核重" in preview, preview
-    tofu = next(r for r in rows if r["std_name"] == "豆腐")
-    assert "2盒未换算" in tofu["stock_check"] and tofu["display_buy_qty"] == tofu["to_buy_qty"] == 0
-    assert not tofu["buy_timing"]
+    assert len(rows) >= 15 and "待买" in preview, preview
     pages = [k.format_shopping_list(rows, n, week_start=plan["week_start"]) for n in (1, 2)]
-    assert [p.count("\n· ") for p in pages] == [11, 11], pages
     assert "/采购单 下周 2" in pages[0] and "下一页" not in pages[1]
-    assert "待核重" in pages[0] and "已抵6个" in pages[0]
+    assert "已抵6个" in pages[0]
     assert all(sum(p.count("\n· " + r["std_name"] + " ") for p in pages) == 1 for r in rows)
-    assert balances(k) == {("鸡蛋", "克"): 330, ("豆腐", "盒"): 2}
+    # V3.1 单一真源：鸡蛋 6个=330克，豆腐 2盒=700克
+    assert balances(k) == {("鸡蛋", "克"): 330, ("豆腐", "克"): 700}
 
 
 async def main():

@@ -11,7 +11,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ai_gateway.planning import MEAL_INGREDIENTS
 from ai_gateway.router import AdaptiveAIRouter
 from ai_gateway.types import AIResult, TaskProfile, validate_against_schema
-from domains.recipes import RecipeGap, build_template_menu, check_dish_safety, forbidden_term
+from domains.recipes import (
+    RecipeGap,
+    SAFE_SPLIT_RE as SAFE_SPLIT,
+    SPICY_KEYWORDS,
+    build_template_menu,
+    check_dish_safety,
+    forbidden_term,
+)
 from domains.identity import (
     MEAL_CN,
     MEAL_TYPES,
@@ -20,100 +27,17 @@ from domains.identity import (
     IdentityService,
     ResolvedMealSlot,
 )
-from storage.db import Database
-
-INGREDIENT_SYNONYMS: Dict[str, str] = {
-    "番茄": "西红柿",
-    "洋柿子": "西红柿",
-    "马铃薯": "土豆",
-    "洋芋": "土豆",
-    "花菜": "菜花",
-    "有机花菜": "菜花",
-    "鸡翅中": "鸡中翅",
-    "翅中": "鸡中翅",
-    "青虾": "鲜虾",
-    "大虾": "鲜虾",
-    "基围虾": "鲜虾",
-    "冻虾仁": "虾仁",
-    "青菜": "上海青",
-    "小油菜": "上海青",
-    "鸡子": "鸡蛋",
-    "土鸡蛋": "鸡蛋",
-    "蒜头": "大蒜",
-    "蒜瓣": "大蒜",
-    "蒜末": "大蒜",
-    "老姜": "生姜",
-    "姜": "生姜",
-    "姜片": "生姜",
-    "葱": "小葱",
-    "香葱": "小葱",
-    "葱花": "小葱",
-}
-
-STAPLE_SEASONINGS = {
-    "小葱", "大葱", "生姜", "大蒜", "香菜", "小米辣", "干辣椒",
-    "盐", "食盐", "生抽", "老抽", "酱油", "蚝油", "料酒", "醋", "香醋", "陈醋",
-    "白糖", "冰糖", "淀粉", "玉米淀粉", "食用油", "香油", "芝麻油", "番茄酱", "黑胡椒",
-}
-
-# (category, aisle_category, freshness_tier, default_storage, approx_grams_per_whole_unit)
-INGREDIENT_CATALOG: Dict[str, Tuple[str, str, int, str, float]] = {
-    "菠菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "生菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "油麦菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "上海青": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "小白菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "空心菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "茼蒿": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0),
-    "韭菜": ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 250.0),
-    "鲈鱼": ("肉禽水产", "🥩 肉禽水产区", 1, "冷藏", 500.0),
-    "鳕鱼": ("肉禽水产", "🥩 肉禽水产区", 1, "冷冻", 300.0),
-    "鲜虾": ("肉禽水产", "🥩 肉禽水产区", 1, "冷藏", 400.0),
-    "鲫鱼": ("肉禽水产", "🥩 肉禽水产区", 1, "冷藏", 450.0),
-    "豆腐": ("蛋奶豆制", "🥚 蛋奶豆制品区", 1, "冷藏", 350.0),
-    "嫩豆腐": ("蛋奶豆制", "🥚 蛋奶豆制品区", 1, "冷藏", 350.0),
-    "西红柿": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 180.0),
-    "黄瓜": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 200.0),
-    "西兰花": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 350.0),
-    "菜花": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 400.0),
-    "茄子": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 250.0),
-    "青椒": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 100.0),
-    "香菇": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 200.0),
-    "金针菇": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 200.0),
-    "四季豆": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 300.0),
-    "冬瓜": ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 500.0),
-    "猪肉": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 500.0),
-    "里脊肉": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 350.0),
-    "肉末": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 300.0),
-    "排骨": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 500.0),
-    "鸡胸肉": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 300.0),
-    "鸡腿": ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏", 220.0),
-    "土豆": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "常温/冷藏", 200.0),
-    "胡萝卜": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "冷藏", 150.0),
-    "山药": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "常温/冷藏", 350.0),
-    "大白菜": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "冷藏", 800.0),
-    "娃娃菜": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "冷藏", 400.0),
-    "洋葱": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "常温", 200.0),
-    "南瓜": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "常温", 500.0),
-    "白萝卜": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "冷藏", 500.0),
-    "玉米": ("根茎耐储", "🥬 鲜蔬菌菇区", 3, "冷藏", 250.0),
-    "牛腩": ("肉禽水产", "🥩 肉禽水产区", 3, "冷冻", 500.0),
-    "牛肉": ("肉禽水产", "🥩 肉禽水产区", 3, "冷冻", 400.0),
-    "肥牛": ("肉禽水产", "🥩 肉禽水产区", 3, "冷冻", 350.0),
-    "鸡中翅": ("肉禽水产", "🥩 肉禽水产区", 3, "冷冻", 400.0),
-    "虾仁": ("肉禽水产", "🥩 肉禽水产区", 3, "冷冻", 250.0),
-    "巴沙鱼": ("肉禽水产", "🥩 肉禽水产区", 3, "冷冻", 350.0),
-    "鸡蛋": ("蛋奶豆制", "🥚 蛋奶豆制品区", 3, "冷藏", 55.0),
-    "牛奶": ("蛋奶豆制", "🥚 蛋奶豆制品区", 3, "冷藏", 250.0),
-}
-
-# 精准辛辣词表（避免裸 "水煮" 误伤清淡的《水煮蛋》《水煮虾》）
-SPICY_KEYWORDS = (
-    "麻辣", "水煮鱼", "水煮肉", "水煮牛", "剁椒", "辣子", "香辣", "酸辣",
-    "小米辣", "干辣椒", "辣椒", "朝天椒", "二荆条", "尖椒", "虎皮青椒", "泡椒", "藤椒",
+from knowledge.cn_parser import parse_cn_number as _parse_cn_number_expr, parse_inventory_items as try_fast_parse_inventory_text
+from knowledge.ingredients import (
+    INGREDIENT_CATALOG,
+    INGREDIENT_SYNONYMS,
+    STAPLE_SEASONINGS,
+    classify_ingredient,
+    format_purchase_suggestion,
+    normalize_ingredient_name,
+    to_base_amount,
 )
-SAFE_SPLIT = re.compile(r"(?:先盛|先分|另盛|分盛|单独).{0,12}(?:孩子|小孩|老幼|宝宝|儿童|免辣|清淡|小朋友)"
-                        r"|(?:孩子|小孩|老幼|宝宝|儿童|小朋友).{0,8}(?:免辣|不放辣|不加辣|单独盛)")
+from storage.db import Database
 
 INVENTORY_EXTRACT_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -199,180 +123,7 @@ SINGLE_MEAL_SWAP_SCHEMA: Dict[str, Any] = {
 }
 
 
-def normalize_ingredient_name(raw: str) -> str:
-    s = re.sub(r"[（）()\[\]【】\s]+", "", (raw or "").strip())
-    for prefix in ("新鲜", "冷冻", "冰鲜", "有机", "精选", "鲜活"):
-        if s.startswith(prefix) and len(s) > len(prefix):
-            s = s[len(prefix):]
-    return INGREDIENT_SYNONYMS.get(s, s)
-
-
-def classify_ingredient(std_name: str) -> Tuple[str, str, int, str, float]:
-    if std_name in INGREDIENT_CATALOG:
-        return INGREDIENT_CATALOG[std_name]
-    if std_name in STAPLE_SEASONINGS:
-        return ("常备调料", "🧂 常备辅料核对区", 3, "常温", 15.0)
-    if any(k in std_name for k in ("菜", "苗", "叶", "笋", "芹")):
-        return ("绿叶蔬菜", "🥬 鲜蔬菌菇区", 1, "冷藏", 300.0)
-    if any(k in std_name for k in ("鱼", "虾", "蟹", "贝", "蛤")):
-        return ("肉禽水产", "🥩 肉禽水产区", 1, "冷藏", 400.0)
-    if any(k in std_name for k in ("肉", "牛", "羊", "猪", "鸡", "鸭", "排", "翅", "腿")):
-        return ("肉禽水产", "🥩 肉禽水产区", 2, "冷藏/冷冻", 400.0)
-    if any(k in std_name for k in ("蛋", "奶", "豆", "腐")):
-        return ("蛋奶豆制", "🥚 蛋奶豆制品区", 2, "冷藏", 250.0)
-    if any(k in std_name for k in ("米", "面", "粉", "馒头", "包", "饺", "粥", "燕麦")):
-        return ("主食粮油", "🍚 主食干货区", 3, "常温/冷冻", 200.0)
-    return ("瓜茄菌菇", "🥬 鲜蔬菌菇区", 2, "冷藏", 250.0)
-
-
-def to_base_amount(std_name: str, qty: float, unit: str) -> Tuple[float, str]:
-    """
-    严密量纲归一化函数：
-    - 常见质量、液体容量、鸡蛋枚数（1个=55g）及标准整件厨房量词统一折算为 ('克')，彻底消除鸡蛋 '个' 与 '克' 混加或牛奶 '250毫升' 被盲乘 250g 的算术 Bug；
-    - 小辅料量词（瓣/片/勺）按实际小克重（8~15g）折算；
-    - 无法识别的自定义单位保留原单位独立核算，绝不盲目乘以整份重量。
-    """
-    u = (unit or "份").strip().lower()
-    _, _, _, _, approx_g = classify_ingredient(std_name)
-
-    if u in ("g", "克"):
-        return float(qty), "克"
-    if u in ("kg", "千克", "公斤"):
-        return float(qty) * 1000.0, "克"
-    if u in ("斤",):
-        return float(qty) * 500.0, "克"
-    if u in ("两",):
-        return float(qty) * 50.0, "克"
-    if u in ("ml", "毫升"):
-        return float(qty) * 1.0, "克"
-    if u in ("l", "升"):
-        return float(qty) * 1000.0, "克"
-    # 小量词（姜片、蒜瓣、调料勺）
-    if u in ("瓣", "片", "小勺", "茶匙"):
-        return float(qty) * 8.0, "克"
-    if u in ("勺", "汤匙", "大勺"):
-        return float(qty) * 15.0, "克"
-    # 鸡蛋统一按每枚 55 克折入基准克重，展示阶段再换算回整数枚
-    if std_name == "鸡蛋" and u in ("个", "颗", "只", "枚"):
-        return float(qty) * 55.0, "克"
-    # 明确受支持的整件自然量词
-    if std_name in INGREDIENT_CATALOG and u in ("个", "颗", "根", "把", "块", "条", "只", "枚", "棵"):
-        return float(qty) * approx_g, "克"
-
-    # 未知单位：保持原始单位维度，不猜算放大
-    return float(qty), u
-
-
-def format_purchase_suggestion(std_name: str, exact_val: float, base_unit: str) -> Tuple[float, str]:
-    """
-    在展示阶段将精确差额克重转换为方便买菜的建议采购规格（一律向上取整防少买！）：
-    - 鸡蛋自动折回整数 '个'（55g/个）；
-    - 克重食材按 50g 档位向上取整（如缺 124g 建议买 150g，绝不向下舍入成 100g 造成不够做）。
-    """
-    if base_unit == "克" and std_name == "鸡蛋":
-        eggs = max(1, int(math.ceil(exact_val / 55.0 - 1e-6)))
-        return float(eggs), "个"
-    if base_unit == "克":
-        up_50 = max(50.0, float(math.ceil(exact_val / 50.0 - 1e-6) * 50.0))
-        return up_50, "克"
-    return max(0.01, math.ceil(exact_val * 100 - 1e-6) / 100), base_unit
-
-
-CN_NUM_MAP: Dict[str, float] = {
-    "半": 0.5, "一": 1.0, "二": 2.0, "两": 2.0, "三": 3.0, "四": 4.0,
-    "五": 5.0, "六": 6.0, "七": 7.0, "八": 8.0, "九": 9.0, "十": 10.0,
-}
-
-
-def _parse_cn_number_expr(num_str: str) -> Optional[float]:
-    s = num_str.strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    if s in CN_NUM_MAP:
-        return CN_NUM_MAP[s]
-    tens = re.fullmatch(r"([一二三四五六七八九]?)十([一二三四五六七八九]?)", s)
-    if tens:
-        return 10 * CN_NUM_MAP.get(tens[1], 1.0) + CN_NUM_MAP.get(tens[2], 0.0)
-    return None
-
-
-def try_fast_parse_inventory_text(text: str) -> Optional[List[Dict[str, Any]]]:
-    """
-    Tier 0 零模型快速食材文本解析器：
-    完整支持：
-    - 名称+数字+单位：'牛腩500克'、'牛奶250毫升'
-    - 数字/中文数词+单位+名称：'两块牛腩'、'一把菠菜'、'半颗大白菜'、'一斤半排骨'
-    - 名称+中文数词+单位（口语后置）：'菠菜一把'、'鸡蛋两个'、'番茄半斤'、'排骨一斤半'
-    - 纯食材名（严禁含数词或量词字，含未匹配数词时返回 None 转交 AI）
-    """
-    cleaned = re.sub(r"^(食材|库存|加菜|买菜|录入|添加|冰箱里还有|冰箱还有|家里还有)[：:\s]*", "", text.strip())
-    if not cleaned:
-        return None
-    parts = [p.strip() for p in re.split(r"[,，、;；\n]+", cleaned) if p.strip()]
-    if not parts:
-        return None
-
-    parsed: List[Dict[str, Any]] = []
-    unit_pat = r"(千克|公斤|毫升|ml|kg|克|g|升|l|斤|两|个|颗|根|把|盒|块|条|袋|包|份|只|枚|棵|瓣|片)"
-    cn_num_pat = r"(?:\d+(?:\.\d+)?|[一二三四五六七八九]?十[一二三四五六七八九]?|[半一二两三四五六七八九])"
-
-    for seg in parts:
-        zone = "冷冻" if ("冷冻" in seg or "冻" in seg) else "冷藏"
-        s = re.sub(r"^(冷冻室有|冷藏室有|还有|有)", "", seg).strip()
-
-        # 特殊口语复合量词：X斤半（如 一斤半排骨 / 排骨一斤半 / 1斤半牛肉）
-        m_half_before = re.fullmatch(rf"({cn_num_pat})\s*斤半(?:的)?\s*([\u4e00-\u9fa5A-Za-z]+)", s)
-        if m_half_before:
-            qv = _parse_cn_number_expr(m_half_before.group(1))
-            if qv is not None:
-                parsed.append({"name": m_half_before.group(2), "quantity": qv + 0.5, "unit": "斤", "storage_zone": zone})
-                continue
-
-        m_half_after = re.fullmatch(rf"([\u4e00-\u9fa5A-Za-z]+?)\s*({cn_num_pat})\s*斤半", s)
-        if m_half_after:
-            qv = _parse_cn_number_expr(m_half_after.group(2))
-            if qv is not None:
-                parsed.append({"name": m_half_after.group(1), "quantity": qv + 0.5, "unit": "斤", "storage_zone": zone})
-                continue
-
-        # 模式 A: 食材名 + 阿拉伯数字/中文数词 + 单位（如 牛腩500克 / 菠菜一把 / 鸡蛋两个 / 番茄半斤）
-        m1 = re.fullmatch(rf"([\u4e00-\u9fa5A-Za-z]+?)\s*({cn_num_pat})\s*{unit_pat}儿?", s, re.I)
-        if m1 and m1.group(1):
-            qv = _parse_cn_number_expr(m1.group(2))
-            if qv is not None and qv > 0:
-                parsed.append({"name": m1.group(1), "quantity": qv, "unit": m1.group(3), "storage_zone": zone})
-                continue
-
-        # 模式 B: 阿拉伯数字/中文数词 + 单位 + 食材名（如 4个西红柿 / 两块牛腩 / 一把菠菜 / 半斤猪肉）
-        m2 = re.fullmatch(rf"({cn_num_pat})\s*{unit_pat}(?:的)?\s*([\u4e00-\u9fa5A-Za-z]+)", s, re.I)
-        if m2:
-            amount, unit, name = m2.groups()
-            # “两盒儿豆腐”中的儿化属于量词。只剥离已知食材前的儿化，保留“儿童…”等原名。
-            if name.startswith("儿"):
-                food = name[1:].removeprefix("的")
-                if normalize_ingredient_name(food) in INGREDIENT_CATALOG:
-                    name = food
-            qv = _parse_cn_number_expr(amount)
-            if qv is not None and qv > 0:
-                parsed.append({"name": name, "quantity": qv, "unit": unit, "storage_zone": zone})
-                continue
-
-        # 模式 C: 纯短食材名（严格禁止包含任何数字、中文数词或量词字，防止将 '菠菜两捆' 误作名称）
-        if (
-            re.fullmatch(r"[\u4e00-\u9fa5]{2,5}", s)
-            and not re.search(r"[半一二两三四五六七八九十百千万斤克两升把盒块条袋包瓶罐颗枚只个根]", s)
-            and not any(v in s for v in ("今天", "明天", "买了", "吃了", "怎么", "录入", "添加"))
-        ):
-            parsed.append({"name": s, "quantity": 1.0, "unit": "份", "storage_zone": zone})
-            continue
-
-        return None
-
-    return parsed if parsed else None
+# 食材归一化、分类、克重换算与防脏切分解析已统一迁移至单一真源 knowledge/ingredients.py 与 knowledge/cn_parser.py
 
 
 class KitchenService:

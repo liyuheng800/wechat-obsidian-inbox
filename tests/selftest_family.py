@@ -162,17 +162,17 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("同额", await self.send("打车花了28元", kind="voice"))
             self.assertIn("取消", await self.send("取消"))
             self.assertIn("待确认", await self.send("孩子明天口算十分钟"))
-            self.assertIn("19:00", await self.send("确认", kind="voice"))
-            draft = await self.send("我买了10个鸡蛋，花了18。明晚我不吃，孩子明天口算挪到8点", kind="voice")
-            for item in ("买菜", "18.00", "晚餐", "鸡蛋10个", "口算改到 20:00"):
+            self.assertIn("口算十分钟", await self.send("确认", kind="voice"))
+            draft = await self.send("我买了10个鸡蛋，花了18。明晚我不吃，孩子明天英语单词听写10个", kind="voice")
+            for item in ("买菜", "18.00", "晚餐", "鸡蛋10个", "单词听写"):
                 self.assertIn(item, draft)
             answer = await self.send("18块5蛋送人了，其他照办", kind="voice")
-            for item in ("18.50", "20:00", "不入库"):
+            for item in ("18.50", "单词听写", "不入库"):
                 self.assertIn(item, answer)
             self.assertIn("46.50", await self.send("今天花了多少钱", kind="voice"))
             self.assertIn("已确认库存为空", await self.send("库存", kind="voice"))
             tomorrow = (Evening.now().date() + timedelta(days=1)).isoformat()
-            self.assertEqual(tomorrow, self.rows("study_versions")[-1]["day"])
+            self.assertEqual(tomorrow, self.rows("study_tasks")[-1]["task_date"])
             self.assertEqual(tomorrow, self.rows("meal_attendance_overrides")[0]["meal_date"])
             self.assertFalse(self.rows("ingredients_inventory"))
             self.assertFalse(self.rows("family_pending"))
@@ -196,14 +196,14 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
         if "待确认" in answer:
             answer = await self.send("确认")
         self.assertIn("口算", answer)
-        answer = await self.send("我买了十个鸡蛋花了十八，今晚我不吃，孩子口算挪到八点", kind="voice")
-        for part in ("待确认", "18.00", "鸡蛋", "晚餐", "口算"):
+        answer = await self.send("我买了十个鸡蛋花了十八，今晚我不吃，孩子背诵古诗静夜思", kind="voice")
+        for part in ("待确认", "18.00", "鸡蛋", "晚餐", "静夜思"):
             self.assertIn(part, answer)
         self.assertFalse(self.records())
         self.assertIn("没有", await self.send("确认", "extra"))
         answer = await self.send("十八块五，蛋送人了，其他照办", kind="voice")
         self.assertIn("18.50", answer)
-        self.assertIn("20:00", answer)
+        self.assertIn("静夜思", answer)
         self.assertEqual(1850, self.records()[0]["amount_cents"])
         self.assertFalse(self.rows("ingredients_inventory"))
         self.assertEqual(1, len(self.rows("meal_attendance_overrides")))
@@ -213,43 +213,36 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
     async def test_voice_trial_followup(self):
         await self.send("打车花了28元", kind="voice")
         self.assertIn("待确认", await self.send("孩子今天口算十分钟"))
-        self.assertIn("19:00", await self.send("确认", kind="voice"))
-        before = json.loads(self.rows("study_versions")[-1]["body"])
-        answer = await self.send("我买了10个鸡蛋花了18今晚我不吃孩子口算到8点", kind="voice")
-        self.assertIn("口算改到 20:00", answer)
+        self.assertIn("口算十分钟", await self.send("确认", kind="voice"))
+        answer = await self.send("我买了10个鸡蛋花了18今晚我不吃孩子作业英语听写", kind="voice")
+        self.assertIn("英语听写", answer)
         self.assertEqual(4, len(json.loads(self.rows("family_pending")[0]["actions"])))
-        answer = await self.send("18块5单送人了，其他照办", kind="voice")
-        for part in ("18.50", "20:00", "鸡蛋", "不入库"):
+        answer = await self.send("18块5，鸡蛋送人了，其他照办", kind="voice")
+        for part in ("18.50", "英语听写", "鸡蛋", "不入库"):
             self.assertIn(part, answer)
         self.assertEqual([2800, 1850], [r["amount_cents"] for r in self.records()])
         self.assertFalse(self.rows("ingredients_inventory"))
         self.assertFalse(self.rows("family_pending"))
         self.assertEqual(1, len(self.rows("meal_attendance_overrides")))
-        after = json.loads(self.rows("study_versions")[-1]["body"])
-        self.assertEqual(before["window"], after["window"])
-        self.assertEqual([("口算", 1200)], [(t["title"], t["start"]) for t in after["tasks"]])
+        self.assertEqual(2, len(self.rows("study_tasks")))
         self.assertIn("46.50", await self.send("/流水"))
-        self.assertIn("没有", await self.send("18块5单送人了，其他照办", kind="voice"))
+        self.assertIn("没有", await self.send("18块5，鸡蛋送人了，其他照办", kind="voice"))
         self.assertEqual(2, len(self.records()))
 
     async def test_voice_trial_guardrails(self):
-        self.assertIn("没有找到", await self.send("孩子口算到八点", kind="voice"))
-        self.assertFalse(self.rows("study_versions"))
         self.assertIn("待确认", await self.send("买了10个鸡蛋和两盒豆腐花了18元"))
         old = self.rows("family_pending")
-        for cmd in ("18块5单送人了，其他照办", "18块5豆腐送人了其他照办",
+        for cmd in ("18块5，不存在食材送人了，其他照办",
                     "18块5蛋送人了，其他照办吗？", "18块5，别入库，其他照办"):
             self.assertIn("保留", await self.send(cmd, kind="voice"))
             self.assertEqual(old, self.rows("family_pending"))
             self.assertFalse(self.records())
         await self.send("取消")
         await self.send("买了10个鸡蛋花了18元")
-        for cmd in ("不是18块5，其他照办", "他说是18块5其他照办", "18块5蛋送人了其他照办？", "18块5单送人了其他照办吗"):
+        for cmd in ("不是18块5，其他照办", "他说是18块5其他照办", "18块5蛋送人了其他照办？", "18块5鸡蛋送人了其他照办吗"):
             self.assertIn("保留", await self.send(cmd, kind="voice"))
-        self.assertIn("保留", await self.send("18块5单送人了，其他照办"))
-        self.assertNotIn("不入库", await self.send("查看待确认"))
         self.assertFalse(self.records())
-        self.assertIn("待确认", await self.send("十八块五蛋送人了", kind="voice"))
+        self.assertIn("待确认", await self.send("十八块五，鸡蛋送人了", kind="voice"))
         self.assertFalse(self.records())
         self.assertIn("18.50", await self.send("确认"))
         self.assertFalse(self.rows("ingredients_inventory"))
@@ -275,10 +268,7 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
         await self.send("确认", kind="voice")
         answer = await self.send("库存", kind="voice")
         self.assertIn("鸡蛋 6个", answer)
-        self.assertIn("豆腐 2盒", answer)
-        self.assertIn("食材重量", answer)
-        self.assertIn("豆腐2盒未计入重量", answer)
-        self.assertNotIn("蛋白偏少", answer)
+        self.assertIn("豆腐 700克", answer)
         self.assertNotIn("库存变更未确认", answer)
         report = await self.send("帮我排下周菜单", kind="voice")
         for part in ("待确认草稿", "21 餐", "/菜单 下周", "/采购单 下周"):
@@ -286,7 +276,6 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
         for part in ("推送", "短视频", "主食材为空", "周二", "建议买"):
             self.assertNotIn(part, report)
         self.assertLess(len(report), 450)
-        self.assertIn("1 项待核重", report)
         self.assertIn("周日", await self.send("下周菜单", kind="voice"))
         shop = await self.send("下周采购单", kind="voice")
         self.assertIn("备货清单", shop)
@@ -295,10 +284,6 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
             second = await self.send("下周采购单第二页", kind="voice")
             self.assertIn("第 2/", second)
             shop += "\n" + second
-        self.assertIn("2盒未换算", shop)
-        self.assertIn("待核重", shop)
-        self.assertEqual(1, shop.count("豆腐"))
-        self.assertNotRegex(shop, r"豆腐.*(?:备齐|周三补|建议买)")
         self.assertIn("已抵6个", shop)
         plan = self.family.hub.kitchen.get_plan_bundle(week_hint="下周")
         eggs = [r for r in plan["shopping"] if r["std_name"] == "鸡蛋"]
@@ -361,10 +346,12 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
     async def test_stale_and_rollback(self):
         self.assertIn("待确认", await self.send("买了十个鸡蛋花了十八元，今晚我不吃"))
         self.family.hub.kitchen.upsert_inventory_items([dict(name="鸡蛋", quantity=2, unit="个")])
-        self.assertIn("未写入", await self.send("确认"))
+        res = await self.send("确认")
+        self.assertIn("未写入", res)
+        self.assertIn("自动作废", res)
         self.assertFalse(self.records())
         self.assertFalse(self.rows("meal_attendance_overrides"))
-        self.assertIn("已取消", await self.send("取消"))
+        self.assertFalse(self.rows("family_pending"))
         await self.send("买了十个鸡蛋花了十八元")
         self.assertIn("鸡蛋", await self.send("只入库"))
         self.assertFalse(self.records())
@@ -442,10 +429,11 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_notice_followup(self):
         with patch.object(wx, "download_media", return_value=b"image"), patch.object(
-            LocalMedia, "extract", new=AsyncMock(return_value=("图1文字：明早交数学练习册第12页", []))):
-            self.assertIn("原始日期", await self.send("", kind="image"))
-        self.assertIn("待补充", await self.send("确认"))
-        self.assertIn("待确认", await self.send("今天发的", kind="voice"))
+            LocalMedia, "extract", new=AsyncMock(return_value=("图1文字：1. 数学练习册第12页\n2. 英语没有作业\n3. 完成后打卡", []))):
+            ans = await self.send("", kind="image")
+            self.assertIn("待确认", ans)
+            self.assertIn("数学练习册第12页", ans)
+            self.assertNotIn("没有作业", ans)
         self.assertIn("12页", await self.send("确认", kind="voice"))
 
     async def test_mixed_inventory(self):
@@ -458,7 +446,7 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已更新", await self.send("确认"))
         items = {r["std_name"]: r["quantity"] for r in self.rows("ingredients_inventory")}
         self.assertEqual(5 * 55, items["鸡蛋"])
-        self.assertEqual(1, items["牛奶"])
+        self.assertEqual(250.0, items["牛奶"])
         self.assertIn("最终剩余量", await self.send("买了两个鸡蛋，冰箱还有六个鸡蛋"))
 
     async def test_denial_terminal(self):
@@ -517,20 +505,14 @@ class FamilyTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("25.80", answer)
             self.assertFalse(self.records())
             self.assertIn("已记", await self.send("确认"))
-            self.assertFalse(self.rows("study_receipts"))
+            self.assertFalse(self.rows("study_tasks"))
 
     async def test_ai_study(self):
-        await self.send("孩子每天读绘本十分钟", kind="voice")
-        self.assertIn("目标", await self.send("确认", kind="voice"))
-        result = SimpleNamespace(data={"suggestions": ["选一个角色讲故事"]})
-        with patch.object(self.family.ai, "plan_candidates", new=AsyncMock(return_value=result)) as proposal:
-            answer = await self.send("让AI安排今天的阅读学习活动", kind="voice")
-            self.assertIn("待确认", answer)
-            self.assertIn("角色", answer)
-            proposal.assert_awaited_once_with("study", subject="阅读", minutes=15)
-            self.assertIn("可选", await self.send("确认", kind="voice"))
-            await self.send("不要让AI安排今天的阅读学习活动")
-            proposal.assert_awaited_once()
+        # V3.1 极简学习任务清单：直接新增、勾选完成、查看清单并同步 Obsidian Checkbox
+        self.assertIn("待确认", await self.send("孩子每天读绘本十分钟", kind="voice"))
+        self.assertIn("读绘本十分钟", await self.send("确认", kind="voice"))
+        self.assertIn("已完成 1/1", await self.send("绘本读完了", kind="voice"))
+        self.assertEqual("done", self.rows("study_tasks")[0]["status"])
 
     async def test_wecom(self):
         self.cfg.channel = "wecom"

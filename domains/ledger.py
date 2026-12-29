@@ -102,13 +102,17 @@ class LedgerService:
             # 口述金额不精确时只记录事件。未补齐金额前，绝不进入消费汇总。
             db._ensure_column(conn, "ledger_records_v3", "pending_amount",
                               "INTEGER NOT NULL DEFAULT 0 CHECK(pending_amount=0 OR (pending_amount=1 AND kind='event'))")
-            conn.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES ('ledger_version','3.0')")
+            db._ensure_column(conn, "ledger_records_v3", "visibility",
+                              "TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private','shared'))")
+            # 历史已分享记录同步为 visibility='shared'
+            conn.execute("UPDATE ledger_records_v3 SET visibility='shared' WHERE shared=1 AND visibility!='shared'")
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key,value) VALUES ('ledger_version','3.1')")
 
     def _scope(self, conn: sqlite3.Connection, member_id: str) -> tuple[str, str]:
         scope = self.hid, member_id
         if not member_id or not conn.execute(
             """SELECT 1 FROM members WHERE household_id=? AND id=?
-               AND age_group!='child' AND role IN ('admin','member')""", scope
+               AND age_group!='child' AND role IN ('admin','co_admin','member')""", scope
         ).fetchone():
             raise ValueError("当前身份未绑定该家庭。")
         return scope
@@ -134,6 +138,9 @@ class LedgerService:
         sql = "SELECT * FROM ledger_records_v3 WHERE household_id=? AND member_id=? AND active=1"
         if a["kind"] == "ledger_complete":
             sql += " AND pending_amount=1"
+        elif a["kind"] == "ledger_void" and "id" in a:
+            # 支持按编号撤销普通日记（kind='event'）及财务账目
+            pass
         else:
             sql += " AND (kind!='event' OR pending_amount=1)"
         args = list(scope)
@@ -238,7 +245,12 @@ class LedgerService:
 
     @staticmethod
     def _label(row):
-        amount = "金额待补" if row["pending_amount"] else f"{money(row['amount_cents'])} 元"
+        if row["pending_amount"]:
+            amount = "金额待补"
+        elif row["amount_cents"] is None:
+            amount = "日记"
+        else:
+            amount = f"{money(row['amount_cents'])} 元"
         return f"#{row['id']} {row['day']} {row['category']} {amount}"
 
     @staticmethod
@@ -262,12 +274,14 @@ class LedgerService:
         if not isinstance(evidence, str) or not 0 < len(evidence.strip()) <= 4096:
             raise ValueError("缺少可核对的流水原文。")
         # 编号只在自己的记录里递增，不向成员暴露全家的流水数量。
+        vis = "shared" if (a.get("visibility") == "shared" and kind == "expense") else "private"
+        shared_flag = 1 if vis == "shared" else 0
         conn.execute(
             """INSERT INTO ledger_records_v3(household_id,member_id,id,day,kind,category,amount_cents,
-               evidence,original_id,created_at,pending_amount)
-               SELECT ?,?,COALESCE(MAX(id),0)+1,?,?,?,?,?,?,?,? FROM ledger_records_v3
+               evidence,original_id,created_at,pending_amount,shared,visibility)
+               SELECT ?,?,COALESCE(MAX(id),0)+1,?,?,?,?,?,?,?,?,?,? FROM ledger_records_v3
                WHERE household_id=? AND member_id=?""",
-            (*scope, a["date"], kind, cat, amount, evidence, original, now.isoformat(), int(pending), *scope)
+            (*scope, a["date"], kind, cat, amount, evidence, original, now.isoformat(), int(pending), shared_flag, vis, *scope)
         )
         return conn.execute("SELECT id FROM ledger_records_v3 WHERE rowid=last_insert_rowid()").fetchone()[0]
 
@@ -282,16 +296,17 @@ class LedgerService:
         amount = old["amount_cents"]
         new_amount = a["amount_cents"] if kind in ("ledger_edit", "ledger_complete") else amount
         shared = int(kind == "ledger_share")
+        vis = "shared" if shared else "private"
         record_type = "expense" if kind == "ledger_complete" else old["kind"]
         active, category = kind != "ledger_void", old["category"]
         if a.get("keep_diary"):
             record_type, new_amount, active = "event", None, True
             category = {"交通": "出行", "买菜": "家务"}.get(category, "其他")
         updated = conn.execute(
-            """UPDATE ledger_records_v3 SET active=?, shared=?, amount_cents=?, version=version+1,
+            """UPDATE ledger_records_v3 SET active=?, shared=?, visibility=?, amount_cents=?, version=version+1,
                pending_amount=0, kind=?, category=?
                WHERE household_id=? AND member_id=? AND id=? AND version=? AND active=1""",
-            (int(active), shared, new_amount, record_type, category, *scope, old["id"], old["version"])
+            (int(active), shared, vis, new_amount, record_type, category, *scope, old["id"], old["version"])
         )
         if updated.rowcount != 1:
             raise ValueError("账目版本已变化，请重新核对。")
@@ -302,6 +317,8 @@ class LedgerService:
             rid = self._insert(conn, scope, refund, now, original=old["id"])
             self._mark_dirty(conn, scope, a["date"])
             receipt = f"已记退款 #{rid} {money(a['amount_cents'])} 元，关联 {label}"
+            if old["shared"]:
+                receipt += "，已停止分享"
             return rid, 1, amount, a["amount_cents"], receipt
         if kind == "ledger_edit":
             receipt = f"已将 {label} 改为 {money(new_amount)} 元"
@@ -360,7 +377,8 @@ class LedgerService:
             content = action["text"] if current is None else f"{MONEY_TYPES[kind]} {money(current)} 元"
             if kind == "expense_pending":
                 content += f"（金额待补，未计消费，可说“{action['category']}补记”加金额或用 /改账 {rid} 金额）"
-            receipt = f"已记 #{rid} {day} {action['category']} · {content}，仅自己可见"
+            vis_note = "，家庭公共可见" if action.get("visibility") == "shared" and kind == "expense" else "，仅自己可见"
+            receipt = f"已记 #{rid} {day} {action['category']} · {content}{vis_note}"
             self._mark_dirty(conn, scope, day)
         conn.execute(
             """INSERT INTO ledger_changes_v3(household_id,member_id,source_id,fingerprint,record_id,
@@ -388,7 +406,7 @@ class LedgerService:
         sql += " AND day BETWEEN ? AND ?"
         args.extend([start, end])
         if category != "其他":
-            if category not in CATEGORIES:
+            if category not in CATEGORIES and category not in EVENTS:
                 raise ValueError("查询分类无效。")
             sql += " AND category=?"
             args.append(category)
@@ -426,6 +444,56 @@ class LedgerService:
             stats.extend(f"{cat} {money(total)} 元" for cat, total in sorted(cats.items()))
             stats.extend(f"{MONEY_TYPES[k]} {money(v)} 元" for k, v in totals.items() if k != "expense")
         return "\n".join([title, *details] + ([" · ".join(stats)] if stats else []))
+
+    def query_entries_for_actor(
+        self,
+        member_id: str,
+        *,
+        view: str = "mine",
+        owner_filter: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """
+        服务端强约束行级账本查询（供 PWA 与内部 API 调用）：
+        - 若请求查看他人私账（owner_filter != member_id 且 view == 'private'），直接抛出 PermissionError (403)；
+        - view='shared' 仅返回 visibility='shared' 的家庭公共账；
+        - view='mine' 返回本人全部有效账目（私密 + 本人公共账），绝不返回配偶私账。
+        """
+        if owner_filter and owner_filter != member_id and view in ("private", "mine"):
+            raise PermissionError("禁止访问家庭其他成员的私人账本。")
+        with self.db.read() as conn:
+            scope = self._scope(conn, member_id)
+            if view == "shared":
+                rows = conn.execute(
+                    """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
+                              r.amount_cents, r.evidence, r.visibility, r.created_at
+                       FROM ledger_records_v3 r
+                       LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
+                       WHERE r.household_id=? AND (r.visibility='shared' OR r.shared=1) AND r.active=1
+                       ORDER BY r.day DESC, r.id DESC LIMIT ?""",
+                    (scope[0], int(limit)),
+                ).fetchall()
+            elif view == "private":
+                rows = conn.execute(
+                    """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
+                              r.amount_cents, r.evidence, r.visibility, r.created_at
+                       FROM ledger_records_v3 r
+                       LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
+                       WHERE r.household_id=? AND r.member_id=? AND r.visibility='private' AND r.active=1
+                       ORDER BY r.day DESC, r.id DESC LIMIT ?""",
+                    (*scope, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
+                              r.amount_cents, r.evidence, r.visibility, r.created_at
+                       FROM ledger_records_v3 r
+                       LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
+                       WHERE r.household_id=? AND r.member_id=? AND r.active=1
+                       ORDER BY r.day DESC, r.id DESC LIMIT ?""",
+                    (*scope, int(limit)),
+                ).fetchall()
+        return [dict(r) for r in rows]
 
     def project_pending(self, member_id: str, vault_root: Path, *, owner_id: str = "me") -> list[Path]:
         """仅在业务提交后调用。投影失败保留队列，不能重放原始记账动作。"""

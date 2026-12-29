@@ -5,23 +5,19 @@ import json
 import re
 from typing import Iterable, Tuple
 
+from knowledge.ingredients import ALL_FOOD_NAMES
+
 from .types import TaskProfile
 
-MEAL_INGREDIENTS = frozenset("""
-鸡蛋 牛奶 豆腐 豆浆 大米 小米 燕麦 米饭 面条 面粉 馒头 面包 玉米 红薯 山药 南瓜
-鸡肉 鸡腿 鸡胸肉 猪肉 瘦肉 排骨 牛肉 牛腩 羊肉 鱼肉 鳕鱼 鲈鱼 三文鱼 虾 虾仁
-番茄 西红柿 土豆 马铃薯 胡萝卜 白萝卜 黄瓜 冬瓜 丝瓜 西葫芦 茄子 洋葱 西兰花 菜花
-白菜 大白菜 小白菜 青菜 上海青 油菜 菠菜 生菜 娃娃菜 包菜 芹菜 豆角 青椒 西芹 莲藕
-香菇 蘑菇 金针菇 木耳 海带 紫菜 黄豆 毛豆 豌豆 豆芽 葱 姜 蒜 香蕉 苹果 橙子 梨 酸奶
-""".split())
-STUDY_SUBJECTS = frozenset("语文 数学 英语 阅读 口算 识字 书写 听力 朗读 科学 美术 音乐 体育 编程".split())
+MEAL_INGREDIENTS = ALL_FOOD_NAMES | frozenset({"面包", "米饭", "蘑菇", "黄豆"})
+STUDY_SUBJECTS = frozenset("语文 数学 英语 阅读 口算 识字 书写 听力 朗读 科学 美术 音乐 体育 编程 作文 默写 书法 钢琴".split())
 
 
 def _check_result(data):
     items = data.get("suggestions")
     if not isinstance(items, list) or not 1 <= len(items) <= 5:
         return "候选数量不符"
-    if any(not isinstance(x, str) or not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 、，。（）]{1,48}", x)
+    if any(not isinstance(x, str) or not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 、，。（）:：\-·]{1,48}", x)
            or not x.strip() for x in items):
         return "候选名称无效"
     if set(data) - {"suggestions", "confidence"}:

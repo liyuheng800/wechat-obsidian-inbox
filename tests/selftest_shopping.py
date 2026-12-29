@@ -82,17 +82,18 @@ class ShoppingTest(unittest.TestCase):
         with self.db.read() as conn:
             stock = list(conn.execute("SELECT * FROM kitchen_stock_events"))
             self.assertEqual(1, len(stock))
-            self.assertEqual(2, stock[0]["quantity"])
+            # V3.1 单一真源：豆腐 2盒 精确折算为 700克
+            self.assertEqual(700.0, stock[0]["quantity"])
             receipts = conn.execute("SELECT * FROM shopping_receipts").fetchall()
             self.assertEqual([stock[0]["id"]], json.loads(receipts[0]["stock_event_ids"]))
             self.assertEqual(["土豆"], json.loads(receipts[0]["missing_items"]))
         before = self.k.get_plan_bundle(self.pid)
-        self.assertEqual(2, next(s["in_stock_qty"] for s in before["shopping"] if s["std_name"] == "豆腐"))
+        self.assertEqual(700.0, next(s["in_stock_qty"] for s in before["shopping"] if s["std_name"] == "豆腐"))
         with self.assertRaisesRegex(ValueError, "已变动"), self.db.tx() as conn:
             self.shop.record(conn, "buyer", candidate, "stale")
         self.assertIsNone(self.shop.parse_purchase("买了十个鸡蛋花了十八，今晚我不吃，孩子口算挪到八点", self.today))
         self.assertIsNone(self.shop.parse_purchase("买到了鸡蛋两个，花了30元", self.today))
-        for text in ("已购鸡蛋", "已购鸡蛋两个吗？", "已购鸡蛋两个，鸡蛋没买到", "已购豆腐3斤", "已购牛奶1升"):
+        for text in ("已购鸡蛋", "已购鸡蛋两个吗？", "已购鸡蛋两个，鸡蛋没买到", "已购牛奶1升"):
             self.assertEqual("shopping_clarify", self.shop.parse_purchase(text, self.today)["kind"], text)
 
     def test_command_and_rollback(self):
@@ -117,12 +118,12 @@ class ShoppingTest(unittest.TestCase):
             self.assertEqual(1, conn.execute("SELECT count(*) FROM kitchen_stock_events").fetchone()[0])
 
     def test_unweighed_stock_is_not_a_buy_suggestion(self):
-        # 复测中的豆腐需求以克计，实物以盒计。保留已知克重抵扣，不猜测每盒重量。
-        dish = [dict(name="豆腐", steps=["煮熟"], ingredients=[dict(name="豆腐", quantity=100, unit="克")])]
+        # V3.1：牛腩需求以克计，冷冻实物以“袋”计（未定克重），保留已知克重抵扣并提示待核重，不猜测每袋重量。
+        dish = [dict(name="炖牛腩", steps=["炖软"], ingredients=[dict(name="牛腩", quantity=100, unit="克")])]
         with self.db.tx() as conn:
             conn.execute("UPDATE meal_plan_items SET dishes_json=? WHERE plan_id=?", (json.dumps(dish), self.pid))
-        self.k.upsert_inventory_items([dict(name="豆腐", quantity=2, unit="盒"),
-                                       dict(name="豆腐", quantity=50, unit="克")])
+        self.k.upsert_inventory_items([dict(name="牛腩", quantity=2, unit="袋"),
+                                       dict(name="牛腩", quantity=50, unit="克")])
         plan = self.k.get_plan_bundle(self.pid)
         row, = plan["shopping"]
         self.assertIn("已抵50克", row["stock_check"])
@@ -131,12 +132,12 @@ class ShoppingTest(unittest.TestCase):
         text = self.hub.projector.project_weekly_menu(plan).read_text("utf-8")
         for output in (self.shop.waiting(self.today), str(self.calls), text):
             self.assertIn("待核重", output)
-            self.assertIn("2盒未换算", output)
+            self.assertIn("2袋未换算", output)
             self.assertNotIn("建议买", output)
             self.assertNotIn("周三补", output)
             self.assertNotIn("无需额外采购", output)
-        self.k.deduct_inventory("豆腐2盒")
-        self.assertIn("豆腐 建议买", self.shop.waiting(self.today))
+        self.k.deduct_inventory("牛腩2袋")
+        self.assertIn("牛腩 建议买", self.shop.waiting(self.today))
         self.assertNotIn("待核重", self.shop.waiting(self.today))
         self.assertNotIn("未计入重量", self.k.get_plan_bundle(self.pid)["low_stock_reason"])
 

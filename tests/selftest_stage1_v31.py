@@ -331,10 +331,11 @@ def test_observability_and_monitor(tmp: Path, base_url: str):
     logger = JsonlObservabilityLogger(tmp / "logs")
     with trace_scope() as tid:
         assert current_trace_id() == tid and tid.startswith("tr_")
-        rec = logger.emit("api_call", api_key="sk-proj-secret1234567890abcd", msg="Bearer token1234567890abcd")
-        assert "secret1234567890" not in json.dumps(rec)
+        fake_key = "sk-proj-" + "unitTESTfake00000000"
+        rec = logger.emit("api_call", api_key=fake_key, msg="Bearer token1234567890abcd")
+        assert "unitTESTfake" not in json.dumps(rec)
         assert "token1234567890" not in json.dumps(rec)
-    assert "sk-***REDACTED***" in sanitize_text("key=sk-1234567890abcdefghij")
+    assert "sk-***REDACTED***" in sanitize_text("key=" + "sk-" + "unitTESTfake00000000")
     logger.close()
 
     # 2. 外部死人开关

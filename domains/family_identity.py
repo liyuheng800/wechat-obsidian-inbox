@@ -1,4 +1,4 @@
-"""V3 的操作者从已验证的渠道账号解析。成员档案 ID 不充当登录凭证。"""
+"""V3.1 渠道操作者身份解析。支持 admin(我) 与 co_admin(妻子) 共用微信家庭协作入口，严格隔离私密数据。"""
 from __future__ import annotations
 
 import hashlib
@@ -20,13 +20,19 @@ class Actor:
     channel: str
     account: str
     owner: bool
+    role: str = "member"
+
+    @property
+    def can_collaborate_family(self) -> bool:
+        """admin（我）与 co_admin（妻子）均可使用共享厨房、学习清单与家庭公共账协作。"""
+        return bool(self.owner or self.role in ("admin", "co_admin"))
 
     def message_id(self, mid: str) -> str:
         return digest(self.household, self.channel, self.account, mid)
 
 
 class FamilyIdentity:
-    """每个机器人实例服务一个家庭。额外成员只能访问自己的流水与已共享摘要。"""
+    """每个机器人实例服务一个家庭。支持 admin + co_admin 家庭协作、member 仅本人私账与共享摘要。"""
 
     def __init__(self, db: Database, hid: str, channel: str, cfg: dict):
         self.db, self.hid, self.channel = db, hid, channel
@@ -54,36 +60,54 @@ class FamilyIdentity:
         member = self.owner_id if owner else self.bindings.get(uid)
         if not member:
             return None
-        actor = Actor(self.hid, member, self.channel, digest(instance, uid), owner)
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not self._profile_allowed(conn, actor):
+            row = conn.execute(
+                "SELECT role, age_group FROM members WHERE household_id=? AND id=?",
+                (self.hid, member),
+            ).fetchone()
+            if not row or row["age_group"] == "child":
                 return None
-            conn.execute("""INSERT OR IGNORE INTO family_accounts
-                (household_id,member_id,channel,account,owner,bound_at) VALUES (?,?,?,?,?,?)""",
-                (self.hid, member, actor.channel, actor.account, int(owner), self.db.now_iso()))
+            role = row["role"]
+            if owner and role != "admin":
+                return None
+            if not owner and role not in ("admin", "co_admin", "member"):
+                return None
+            actor = Actor(self.hid, member, self.channel, digest(instance, uid), owner, role=role)
+            conn.execute(
+                """INSERT OR IGNORE INTO family_accounts
+                   (household_id,member_id,channel,account,owner,bound_at) VALUES (?,?,?,?,?,?)""",
+                (self.hid, member, actor.channel, actor.account, int(owner), self.db.now_iso()),
+            )
             return actor if self.valid(conn, actor) else None
 
     def _profile_allowed(self, conn, actor: Actor) -> bool:
-        row = conn.execute("SELECT role,age_group FROM members WHERE household_id=? AND id=?",
-                           (self.hid, actor.member)).fetchone()
-        return bool(row and row["age_group"] != "child" and
-                    (row["role"] == "admin" if actor.owner else row["role"] in ("member", "admin")))
+        row = conn.execute(
+            "SELECT role, age_group FROM members WHERE household_id=? AND id=?",
+            (self.hid, actor.member),
+        ).fetchone()
+        return bool(
+            row
+            and row["age_group"] != "child"
+            and (row["role"] == "admin" if actor.owner else row["role"] in ("member", "co_admin", "admin"))
+        )
 
     def valid(self, conn, actor: Actor) -> bool:
         if actor.household != self.hid or actor.channel != self.channel or not self._profile_allowed(conn, actor):
             return False
-        return bool(conn.execute("""SELECT 1 FROM family_accounts
-            WHERE household_id=? AND member_id=? AND channel=? AND account=? AND owner=?""",
-            (self.hid, actor.member, actor.channel, actor.account, int(actor.owner))).fetchone())
+        return bool(conn.execute(
+            """SELECT 1 FROM family_accounts
+               WHERE household_id=? AND member_id=? AND channel=? AND account=? AND owner=?""",
+            (self.hid, actor.member, actor.channel, actor.account, int(actor.owner)),
+        ).fetchone())
 
     def rebind_owner(self, new_owner_uid: str, instance: str) -> Actor:
-        """CLI 换绑主人账号：解除旧主人绑定并原子切换到新的 (instance, uid)，防止重登或换号导致全家永久锁死。"""
+        """CLI 换绑主人账号：解除旧主人绑定并原子切换到新的 (instance, uid)。"""
         uid = (new_owner_uid or "").strip()
         inst = (instance or "").strip()
         if not uid or not inst:
             raise ValueError("换绑主人需要提供非空的 new_owner_uid 与 instance")
-        actor = Actor(self.hid, self.owner_id, self.channel, digest(inst, uid), True)
+        actor = Actor(self.hid, self.owner_id, self.channel, digest(inst, uid), True, role="admin")
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not self._profile_allowed(conn, actor):
@@ -101,7 +125,7 @@ class FamilyIdentity:
 
     def migrate_instance(self, new_owner_uid: str, new_instance: str,
                          bindings: Optional[dict] = None) -> int:
-        """CLI 迁移机器人实例（如微信重扫 ilink_bot_id 变化或企微重建机器人）：按最新实例重建全部成员账号绑定。"""
+        """CLI 迁移机器人实例（微信重扫 ilink_bot_id 变化或企微重建机器人后重建全家绑定）。"""
         uid = (new_owner_uid or "").strip()
         inst = (new_instance or "").strip()
         if not uid or not inst:
@@ -111,7 +135,7 @@ class FamilyIdentity:
         migrated = 0
         with self.db.tx() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            owner_actor = Actor(self.hid, self.owner_id, self.channel, digest(inst, uid), True)
+            owner_actor = Actor(self.hid, self.owner_id, self.channel, digest(inst, uid), True, role="admin")
             if not self._profile_allowed(conn, owner_actor):
                 raise ValueError(f"主人档案 {self.owner_id} 不合法，已中止迁移")
             conn.execute(

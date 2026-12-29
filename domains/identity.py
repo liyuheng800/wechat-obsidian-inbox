@@ -400,7 +400,7 @@ class IdentityService:
         if bot_owner_uid and uid == bot_owner_uid:
             return "admin"
         matches = [m for m in self.list_members() if m.weixin_uid == uid]
-        if len(matches) == 1 and matches[0].role in ("admin", "member") and matches[0].age_group != "child":
+        if len(matches) == 1 and matches[0].role in ("admin", "co_admin", "member") and matches[0].age_group != "child":
             return matches[0].role
         return "guest"
 
