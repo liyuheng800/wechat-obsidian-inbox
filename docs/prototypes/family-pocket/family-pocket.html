@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>家庭助手 · 手机交互原型</title>
+<style>
+body{margin:0;background:light-dark(#fafbf9,#141817);background-image:radial-gradient(circle,light-dark(#1b45351a,#eaf5f014) .8px,transparent .8px);background-size:16px 16px}
+
+#fh-wrap-61{container:fhframe / inline-size;padding:clamp(12px,4vw,40px) 0 24px;overflow:visible}
+#fh-flow-61{
+  --paper:light-dark(#fff,#242927);--bg:light-dark(#f6f7f3,#191d1b);--ink:light-dark(#1a2b26,#f3f7f4);
+  --secondaryInk:light-dark(#5f716b,#b5c5be);--hair:light-dark(#e2e8e4,#3c4843);
+  --greenInk:light-dark(#086149,#89dfbf);--mint:light-dark(#e4f3ec,#223f36);
+  --honey:light-dark(#fff1cf,#473919);--ochre:light-dark(#875314,#ffcf80);
+  --sea:light-dark(#dfeff8,#233c4b);--seaInk:light-dark(#2c607e,#a3d3f0);
+  --hero:light-dark(#125747,#104637);--heroInk:light-dark(#fffefa,#f3fcf6);
+  --wechat:light-dark(#ebeeec,#181c1c);--bubble:light-dark(#9ae873,#90d775);
+  --shade:light-dark(#194e3d0f,#0003);--curve:22px;--space:16px;
+  font:400 14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink);font-variant-numeric:tabular-nums;max-width:712px;margin:auto;padding:0 6px;
+}
+#fh-flow-61 *{box-sizing:border-box}
+#fh-flow-61 :is(h2,h3,h4,p){margin:0;letter-spacing:normal;font-family:inherit;color:inherit}
+#fh-flow-61 :is(h2,h3,h4,b,strong){font-weight:600}
+#fh-flow-61 button{appearance:none;color:inherit;font:inherit;border:none;background:transparent;padding:0;margin:0;cursor:pointer;text-align:inherit;line-height:1.45}
+#fh-flow-61 button:focus-visible{outline:2px solid var(--seaInk);outline-offset:2px}
+#fh-flow-61 svg.fh-i{display:block;flex:none;width:19px;height:19px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+#fh-flow-61 nav{display:grid;grid-template-columns:repeat(6,1fr);background:var(--paper);border-radius:17px;border:1px solid var(--hair);max-width:554px;padding:4px;margin:0 auto 15px;box-shadow:0 3px 12px var(--shade)}
+#fh-flow-61 nav button{display:flex;align-items:center;justify-content:center;gap:6px;min-height:42px;border-radius:13px;color:var(--secondaryInk)}
+#fh-flow-61 nav button[aria-pressed=true]{background:var(--hero);color:var(--heroInk);font-weight:600}
+#fh-flow-61 .fh-stage{display:grid;grid-template-columns:minmax(0,0.86fr) minmax(0,1.14fr);gap:15px;align-items:start}
+#fh-flow-61 :is(.fh-chat,.fh-sheet){border:1px solid var(--hair);border-radius:var(--curve);box-shadow:0 6px 18px var(--shade);min-width:0;overflow:hidden}
+#fh-flow-61 .fh-chat{background:var(--wechat);padding-bottom:19px}
+#fh-flow-61 .fh-chathd{display:flex;gap:9px;align-items:center;justify-content:center;font-weight:600;font-size:15px;padding:15px;background:color-mix(in srgb,var(--paper) 30%,var(--wechat));border-bottom:1px solid color-mix(in srgb,var(--ink) 9%,transparent)}
+#fh-flow-61 .fh-chathd svg{color:var(--greenInk);width:21px;height:21px}
+#fh-flow-61 .fh-at{font-size:12px;color:var(--secondaryInk);margin:15px 0 8px;text-align:center}
+#fh-flow-61 .fh-you,#fh-flow-61 .fh-reply{position:relative;padding:10px 13px;border-radius:10px;width:fit-content;max-width:85%;font-size:14px}
+#fh-flow-61 .fh-you{background:var(--bubble);color:#112811;margin:0 16px 12px auto}
+#fh-flow-61 .fh-reply{background:var(--paper);margin:0 auto 0 16px;min-width:74%;padding-bottom:0}
+#fh-flow-61 :is(.fh-you,.fh-reply):before{content:"";display:block;width:9px;height:9px;position:absolute;top:15px;background:inherit;transform:rotate(45deg);border-radius:2px}
+#fh-flow-61 .fh-you:before{right:-4px}
+#fh-flow-61 .fh-reply:before{left:-4px}
+#fh-flow-61 .fh-reply button{border-top:1px solid var(--hair);margin-top:9px;display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:40px;font-size:13px;font-weight:500;color:var(--greenInk)}
+#fh-flow-61 .fh-reply button svg{width:16px}
+#fh-flow-61 .fh-sheet{background:var(--bg);padding:var(--space) var(--space) 18px}
+#fh-flow-61 .fh-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;gap:8px}
+#fh-flow-61 .fh-hd h2{font-size:20px;line-height:1.25;letter-spacing:-.3px}
+#fh-flow-61 .fh-hd .fh-back{display:none}
+#fh-flow-61 .fh-minor{font-size:12px;line-height:1.6;color:var(--secondaryInk);display:inline-flex;align-items:center;gap:4px}
+#fh-flow-61 .fh-minor svg{width:14px;height:14px}
+#fh-flow-61 .fh-hero{background:var(--hero);color:var(--heroInk);position:relative;isolation:isolate;overflow:hidden;border-radius:calc(var(--curve) * .76);padding:18px 19px}
+#fh-flow-61 .fh-pattern{position:absolute;top:0;right:0;z-index:-1;width:48%;height:auto}
+#fh-flow-61 .fh-over{color:#d0eee1;font-size:13px;font-weight:500}
+#fh-flow-61 .fh-value{font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;font-size:40px;line-height:1.22;font-weight:600;letter-spacing:-1.5px;margin:6px 0 15px;display:flex;align-items:baseline;gap:4px}
+#fh-flow-61 .fh-value span{font-size:22px;font-weight:500;letter-spacing:normal}
+#fh-flow-61 .fh-value small{font-size:16px;font-weight:500;letter-spacing:normal;padding-left:2px}
+#fh-flow-61 .fh-bar{display:flex;height:7px;border-radius:7px;gap:3px;overflow:hidden;background:#ffffff26}
+#fh-flow-61 .fh-bar span{background:#8cddbb;border-radius:1px}
+#fh-flow-61 .fh-bar span+span{background:#f6c274}
+#fh-flow-61 .fh-key{display:flex;gap:10px;justify-content:space-between;margin-top:10px;font-size:13px}
+#fh-flow-61 .fh-key span{display:flex;align-items:center;gap:5px}
+#fh-flow-61 .fh-key span:before{content:"";width:8px;height:8px;border-radius:3px;background:#8cddbb}
+#fh-flow-61 .fh-key span+span:before{background:#f6c274}
+#fh-flow-61 .fh-group{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:18px 2px 9px}
+#fh-flow-61 .fh-group h3{font-size:15px}
+#fh-flow-61 .fh-panel{border-radius:calc(var(--curve) * .7);background:var(--paper);padding:0 14px;box-shadow:0 2px 6px var(--shade)}
+#fh-flow-61 .fh-panel>*+*{border-top:1px solid var(--hair)}
+#fh-flow-61 .fh-row{display:flex;width:100%;align-items:center;gap:11px;min-height:56px;padding:14px 0}
+#fh-flow-61 .fh-row .fh-grow{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;overflow-wrap:anywhere}
+#fh-flow-61 .fh-row b{font-size:15px}
+#fh-flow-61 .fh-amount{font:600 17px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;letter-spacing:-.3px}
+#fh-flow-61 .fh-symbol{display:grid;place-items:center;width:39px;height:39px;border-radius:14px;background:var(--mint);color:var(--greenInk);flex:none}
+#fh-flow-61 .fh-symbol svg{width:21px;height:21px}
+#fh-flow-61 .fh-symbol.gold{background:var(--honey);color:var(--ochre)}
+#fh-flow-61 .fh-symbol.blue{background:var(--sea);color:var(--seaInk)}
+#fh-flow-61 .fh-row>svg{color:var(--secondaryInk);width:15px;height:15px}
+#fh-flow-61 .fh-row[aria-expanded=true]>svg{transform:rotate(180deg)}
+#fh-flow-61 .fh-info{padding:11px 13px;margin:0 0 14px;font-size:13px;color:var(--secondaryInk);background:var(--bg);border-radius:12px;line-height:1.7}
+#fh-flow-61 .fh-info div{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+#fh-flow-61 .fh-info strong{color:var(--ink);font-weight:500}
+#fh-flow-61 .fh-info p{margin-top:4px;color:var(--greenInk)}
+#fh-flow-61 .fh-note{display:flex;align-items:flex-start;gap:7px;padding:12px 13px;border-radius:13px;background:var(--honey);color:var(--ochre);font-size:13px;margin:12px 0 0}
+#fh-flow-61 .fh-note svg{width:17px;height:17px;margin-top:1px}
+#fh-flow-61 .fh-date{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:12px;color:var(--secondaryInk);font-size:13px}
+#fh-flow-61 .fh-date small{font-size:12px}
+#fh-flow-61 .fh-sheet .fh-textlink{display:flex;align-items:center;justify-content:center;gap:6px;margin:12px 0 0;background:var(--mint);color:var(--greenInk);width:100%;min-height:44px;border-radius:12px;font-weight:600}
+#fh-flow-61 .fh-textlink svg{width:16px}
+#fh-flow-61 .fh-hero h3{font-size:23px;line-height:1.3;margin:6px 0}
+#fh-flow-61 .fh-hero p{font-size:13px;color:#dcf6eb}
+#fh-flow-61 .fh-days{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin:0 0 14px}
+#fh-flow-61 .fh-days button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;border-radius:13px;padding:8px 0;color:var(--secondaryInk);font-size:12px}
+#fh-flow-61 .fh-days button b{font-size:16px;color:var(--ink);font-weight:500}
+#fh-flow-61 .fh-days button[aria-pressed=true]{background:var(--hero);color:var(--heroInk)}
+#fh-flow-61 .fh-days button[aria-pressed=true] b{color:inherit;font-weight:600}
+#fh-flow-61 .fh-meal .fh-grow{flex-direction:column-reverse;gap:4px}
+#fh-flow-61 .fh-meal .fh-grow b{font-weight:500;font-size:15px;line-height:1.6}
+#fh-flow-61 .fh-check{width:21px;height:21px;border:1.5px solid var(--secondaryInk);border-radius:7px;display:grid;place-items:center;flex-shrink:0}
+#fh-flow-61 .fh-check svg{width:16px;height:16px;stroke-width:2.3}
+#fh-flow-61 .fh-row[aria-pressed=true] .fh-check{color:var(--paper);background:var(--greenInk);border-color:var(--greenInk)}
+#fh-flow-61 .fh-row[aria-pressed=true] :is(b,strong){text-decoration:line-through;color:var(--secondaryInk)}
+#fh-flow-61 .fh-buy .fh-row{min-height:49px;padding:11px 0}
+#fh-flow-61 .fh-buy .fh-row b{font-size:14px;font-weight:500}
+#fh-flow-61 .fh-time{font:600 15px/1.5 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;min-width:48px}
+#fh-flow-61 .fh-tag{font-size:12px;border-radius:8px;background:var(--mint);color:var(--greenInk);font-weight:500;padding:4px 7px}
+#fh-flow-61 .fh-tag.gold{color:var(--ochre);background:var(--honey)}
+#fh-flow-61 .fh-tag.gray{color:var(--secondaryInk);background:var(--bg)}
+@media(hover:hover){
+  #fh-flow-61 button:hover{cursor:pointer;filter:brightness(.94)}
+  #fh-flow-61 .fh-panel button:hover,#fh-flow-61 .fh-reply button:hover{color:var(--greenInk)}
+  #fh-flow-61 nav button[aria-pressed=false]:hover{background:var(--bg)}
+}
+@media(pointer:coarse){
+  #fh-flow-61 .fh-reply button,#fh-flow-61 nav button,#fh-flow-61 .fh-hd button{min-height:44px}
+}
+@container fhframe (max-width:625px){
+  #fh-flow-61{max-width:410px;padding:0 2px}
+  #fh-flow-61 nav{margin-bottom:10px}
+  #fh-flow-61 nav button{flex-direction:column;gap:3px;font-size:12px;padding:5px 0}
+  #fh-flow-61 .fh-stage{display:block}
+  #fh-flow-61 .fh-chat,#fh-flow-61[data-mode=chat] .fh-sheet{display:none}
+  #fh-flow-61[data-mode=chat] .fh-chat{display:block}
+  #fh-flow-61 .fh-hd .fh-back{display:flex;align-items:center;gap:1px;color:var(--greenInk);font-size:13px;padding-right:5px}
+  #fh-flow-61 .fh-back svg{width:15px}
+  #fh-flow-61 .fh-hd h2{font-size:17px}
+  #fh-flow-61 .fh-sheet{padding-top:12px}
+  #fh-flow-61 .fh-hd{margin-bottom:10px}
+}
+@container fhframe (max-width:365px){
+  #fh-flow-61 .fh-sheet{padding:10px 11px 14px}
+  #fh-flow-61 .fh-panel{padding:0 11px}
+  #fh-flow-61 .fh-hero{padding:16px}
+  #fh-flow-61 .fh-row{gap:8px}
+  #fh-flow-61 .fh-symbol{width:34px;height:34px;border-radius:12px}
+  #fh-flow-61 .fh-key{font-size:12px}
+  #fh-flow-61 .fh-minor{font-size:11.5px}
+  #fh-flow-61 .fh-hd h2{font-size:16px}
+}
+</style>
+</head>
+<body>
+<noscript>请在启用 JavaScript 的浏览器中打开此交互原型。</noscript>
+<div id="fh-wrap-61">
+  <div id="fh-flow-61" lang="zh-CN" aria-label="家庭助手手机设计">
+    <nav aria-label="切换对话场景" data-scenes></nav>
+    <div class="fh-stage">
+      <section aria-label="微信回复示例" class="fh-chat"></section>
+      <section aria-label="手机详情示例" aria-live="polite" class="fh-sheet"></section>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const el=document.getElementById('fh-flow-61')
+  const nav=el.querySelector('nav'),chat=el.querySelector('.fh-chat'),sheet=el.querySelector('.fh-sheet')
+  const paths={
+    cost:'M20 8H5a2 2 0 0 1 0-4h12v4M3 6v12q0 2 2 2h15V8m1 4h-5v4h5Z',
+    study:'M12 6C9 4 6 4 2 5v14q6-2 10 1 4-3 10-1V5q-6-1-10 1v14',
+    menu:'M3 13h18a9.5 9.5 0 0 1-18 0Zm5 8h8M6 9c-3-3 3-3 0-6m6 6c-3-3 3-3 0-7m6 7c-3-3 3-3 0-6',
+    shop:'M3 9h18l-2 11H5zM7 9l4-6m6 6-4-6M9 13v3m6-3v3',
+    stock:'M6 3Q4 3 4 5v14q0 2 2 2h12q2 0 2-2V5q0-2-2-2ZM4 10h16M8 6v1m0 6v3',
+    home:'M3 10 12 3l9 7v10H3zM9 20v-7h6v7',
+    chat:'M3 16q-2-2-2-5C1 2 14 0 18 7 M3 16l-1 4 5-2 M10 15a6.5 5.5 0 1 0 13 0 6.5 5.5 0 1 0-13 0 M21 19l1 3-4-2M6 10h.3m4.7 0h.3M14 15h.2m4.8 0h.2',
+    right:'m9 6 6 6-6 6',down:'m6 9 6 6 6-6',left:'m15 6-6 6 6 6',arrow:'M4 12h16m-6-6 6 6-6 6',
+    lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2',
+    check:'m5 12 4 4L19 6',info:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v5m0-9v.5',
+    car:'M3 10.5h18V18H3zM4 10.5 7 5h10l3 5.5M7 14h.7m8.6 0h.7M5 18v2m14-2v2',
+    egg:'M19 14c0-4-3.5-12-7-12S5 10 5 14a7 7 0 0 0 14 0ZM8.5 14c0 2 1 3 2 3.3',
+    clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2',
+    moon:'M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z',
+    sun:'M17 12a5 5 0 1 0-10 0 5 5 0 0 0 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19',
+    dawn:'M2 17h20M6 17a6 6 0 0 1 12 0M12 3v4M3 8l3 3m12 0 3-3M6 21h12',
+    tofu:'m3 8 9-5 9 5v9l-9 5-9-5Zm0 0 9 5 9-5M12 13v9M8 5.5l9 5'
+  }
+  const icon=k=>'<svg class="fh-i" aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[k]+'"/></svg>'
+  const queries={
+    cost:['支出','我的账本',[
+      ['21:35','打车花了 28 元','已记交通费 28.00 元。','查看这笔支出'],
+      ['21:39','今天花了多少钱？','今天花了 46.50 元，共 2 笔。','查看今日支出']]],
+    study:['学习','学习安排',[
+      ['21:36','孩子明天口算十分钟','已确认，明晚 7 点开始口算，练 10 分钟。','查看原安排'],
+      ['21:38','口算挪到晚上 8 点','已改到明晚 8 点，时长不变。','查看调整后的安排']]],
+    menu:['菜单','下周菜单',[
+      ['21:41','下周三晚上吃什么？','香菇鸡丁、清蒸南瓜和蒸土豆，2 人份。','查看周三晚餐'],
+      ['21:42','看看下周菜单','12 月 21 日至 27 日，共 21 餐，等你定稿。','按天看菜单']]],
+    shop:['采购','下周采购单',[
+      ['21:43','家里的豆腐够用吗？','现有 2 盒，下周需 200 克。先核对每盒净重。','查看待核重食材'],
+      ['21:44','下周要买什么？','待买 21 项，豆腐还要核重。','打开采购单']]],
+    stock:['库存','冰箱库存',[
+      ['21:39','冰箱有 6 个鸡蛋和两盒豆腐','待确认盘点，鸡蛋 6 个、豆腐 2 盒。回复“确认”后更新。','核对盘点内容'],
+      ['21:40','确认','已更新 2 项库存。豆腐建议优先用。','查看当前库存']]],
+    home:['家庭','明天的安排',[
+      ['21:45','明晚几个人吃饭？','明晚 1 人在家吃饭。','查看晚餐安排'],
+      ['21:46','明天家里有什么事？','晚餐 1 人，晚上 8 点有 10 分钟口算。','查看明天的安排']]]
+  }
+  const dishes=[
+    ['蒸红薯配水煮蛋','番茄炒蛋 · 米饭','土豆焖鸡 · 清炒菠菜 · 米饭'],
+    ['番茄鸡蛋面','香菇鸡丁 · 蒸红薯','胡萝卜炖牛肉 · 清炒西兰花 · 米饭'],
+    ['南瓜小米粥','肉末豆腐 · 蒸红薯','香菇鸡丁 · 清蒸南瓜 · 蒸土豆'],
+    ['山药大米粥','番茄炖牛腩 · 米饭','白菜炖肉 · 清炒上海青 · 蒸红薯'],
+    ['红薯燕麦粥','番茄炒蛋 · 蒸土豆','土豆焖鸡 · 清炒大白菜 · 米饭'],
+    ['牛奶燕麦粥','胡萝卜炖牛肉 · 清炒菠菜 · 米饭','肉末豆腐 · 清炒西兰花 · 蒸土豆'],
+    ['菠菜鸡丝面','菠菜蒸蛋 · 清炒西兰花 · 米饭','香菇鸡丁 · 清蒸南瓜 · 蒸红薯']
+  ]
+  const shelves=[
+    ['蛋奶豆制品',[['鸡蛋','4 个','需要 10 个，已有 6 个'],['牛奶','350 克']]],
+    ['肉禽水产',[['牛肉','300 克'],['牛腩','100 克'],['猪肉','350 克'],['鸡胸肉','650 克']]],
+    ['蔬菜菌菇',[['上海青','200 克'],['南瓜','600 克'],['土豆','1.1 千克'],['大白菜','400 克'],['山药','150 克'],['红薯','1.7 千克'],['胡萝卜','400 克'],['菠菜','800 克','分两次买，300 克和 500 克'],['西兰花','400 克'],['西红柿','350 克'],['香菇','200 克']]],
+    ['主食干货',[['大米','550 克'],['小米','100 克'],['燕麦','150 克'],['面条','250 克']]]
+  ]
+  const ids=shelves.flatMap((s,i)=>s[1].map((_,j)=>i+'-'+j))
+  const art='<svg class="fh-pattern" viewBox="0 0 176 118" aria-hidden="true"><circle cx="127" cy="29" r="18" fill="#ffdca1"/><path fill="#307d66" d="M176 26Q141 37 125 56T70 78Q130 83 176 66Z"/><path fill="#60af90" opacity=".8" d="M176 55Q142 49 106 69T12 91Q83 99 176 86Z"/><path fill="#1d6954" d="M176 79Q134 67 85 84T0 92Q72 108 176 100Z"/><path fill="none" stroke="#ffe3ac" stroke-width="1.1" stroke-linecap="round" d="M71 41q4-1 8 3 1-5 6-6m1-11q4-1 7 2 2-5 6-5" opacity=".93"/></svg>'
+  const symbol=(k,t='')=>'<span class="fh-symbol '+t+'">'+icon(k)+'</span>'
+  const label=(t,s='')=>'<span class="fh-grow"><b>'+t+'</b>'+(s?'<span class="fh-minor">'+s+'</span>':'')+'</span>'
+  const panel=(contents,style='')=>'<div class="fh-panel '+style+'">'+contents+'</div>'
+  const group=(t,s='')=>'<div class="fh-group"><h3>'+t+'</h3><span class="fh-minor">'+s+'</span></div>'
+  const note=t=>'<div class="fh-note">'+icon('info')+'<span>'+t+'</span></div>'
+  const tag=(t,c='')=>'<span class="fh-tag '+c+'">'+t+'</span>'
+  const hero=(when,main,extra)=>'<div class="fh-hero">'+art+'<div class="fh-over">'+when+'</div><h3>'+main+'</h3><p>'+extra+'</p></div>'
+  const route=(k,t)=>'<button class="fh-textlink" data-to="'+k+'">'+t+icon('arrow')+'</button>'
+  const row=(content)=>'<div class="fh-row">'+content+'</div>'
+  const info=(rows,t='')=>'<div class="fh-info">'+rows.map(x=>'<div><span>'+x[0]+'</span><strong>'+x[1]+'</strong></div>').join('')+(t?'<p>'+t+'</p>':'')+'</div>'
+  let scene='cost', mode='page', which=1, expanded=-1, day=0, dept=-1
+  const checked=new Set()
+  function fold(i,content,detail,cl=''){
+    const open=expanded===i
+    return '<div><button class="fh-row '+cl+'" data-fold="'+i+'" aria-expanded="'+open+'">'+content+icon('down')+'</button>'+(open?detail:'')+'</div>'
+  }
+  function balance(){
+    const taxi=fold(0,symbol('car')+label('打车','交通')+'<span class="fh-amount">−28.00</span>',info([['流水号','#1'],['记录方式','微信语音'],['日期','12 月 16 日']],'“打车花了 28 元”'))
+    const egg=fold(1,symbol('egg','gold')+label('买鸡蛋','买菜 · 已更正')+'<span class="fh-amount">−18.50</span>',info([['流水号','#2'],['数量','10 个'],['金额更正','18.00 → 18.50 元']],'鸡蛋已送人，没有计入冰箱库存。'))
+    if(!which)return hero('12 月 16 日 · 交通','¥ 28.00','打车 · 已记账')+group('支出详情','流水 #1')+panel(row(symbol('car')+label('打车','微信语音')+tag('已记录'))+row(label('原话','打车花了 28 元')))+route('cost','查看今日全部支出')
+    return '<div class="fh-hero">'+art+'<div class="fh-over">12 月 16 日 · 今日支出</div><div class="fh-value"><span>¥</span>46.50</div><div class="fh-bar" aria-hidden="true"><span style="flex:28"></span><span style="flex:18.5"></span></div><div class="fh-key"><span>交通 60.2%</span><span>买菜 39.8%</span></div></div>'+group('支出明细','共 2 笔 · 元')+panel(egg+taxi)
+  }
+  function study(){
+    const hour=which?'20':'19'
+    return hero('明天 · 12 月 17 日',hour+':00 – '+hour+':10','口算练习 · 10 分钟')+group('学习计划','已完成 0 / 1')+
+      panel(row(symbol('study')+label('口算','家长安排 · 必做')+tag('待完成','gold'))+
+        row(symbol('clock','blue')+label('可用时间','任务间隔 5 分钟')+'<strong>19:00 – 21:00</strong>'))+
+      (which?group('调整记录')+panel(row(label('开始时间','时长保持 10 分钟')+'<strong>19:00 → 20:00</strong>')):route('study','查看调整后的安排'))
+  }
+  function menu(){
+    let out='<div class="fh-date"><span>12 月 21 日 – 27 日 · 21 餐</span>'+tag('待定稿','gold')+'</div>'
+    out+='<div class="fh-days">'+'一二三四五六日'.split('').map((w,i)=>'<button aria-pressed="'+(day===i)+'" data-day="'+i+'">周'+w+'<b>'+(21+i)+'</b></button>').join('')+'</div>'
+    out+=panel(dishes[day].map((item,i)=>{
+      const n=i===1&&day<5?1:2
+      const title=['早餐','午餐','晚餐'][i]
+      const items=item.split(' · ')
+      const more=info(items.map((v,j)=>[items.length===1?'餐点':j===items.length-1?'主食':j===0?'主菜':'配菜',v]),'在微信说“把下周'+'一二三四五六日'[day]+title+'换成……”')
+      return fold(i,symbol(['dawn','sun','moon'][i],['gold','','blue'][i])+label(item,title+' · '+n+' 人'),more,'fh-meal')
+    }).join(''))
+    return out+route('shop','查看这周的采购单')
+  }
+  function shop(){
+    if(!which)return hero('12 月 21 日 – 27 日','豆腐需 200 克','现有 2 盒，暂不列入待买清单')+
+      group('预计用量')+panel(row(label('周三午餐','肉末豆腐')+'<b>80 克</b>')+row(label('周六晚餐','肉末豆腐')+'<b>120 克</b>'))+
+      note('先看包装上的净含量。两盒合计够 200 克，就不用再买。')+route('shop','返回采购单')
+    const n=checked.size
+    let out='<div class="fh-hero">'+art+'<div class="fh-over">12 月 21 日 – 27 日</div><div class="fh-value">'+(21-n)+'<small>项待买</small></div><div class="fh-bar"><span style="width:'+100*n/21+'%"></span></div><div class="fh-keyline" style="margin-top:9px;font-size:13px">已勾选 '+n+' / 21 · 另有 1 项待核重</div></div>'
+    out+=group('先核对')+panel('<button data-link="0" class="fh-row">'+symbol('tofu','gold')+label('豆腐 · 需 200 克','已有 2 盒，核重后再买')+icon('right')+'</button>')
+    out+=group('按卖场分区','勾选不会入库')
+    return out+panel(shelves.map(([name,items],i)=>{
+      const open=i===dept
+      const count=items.filter((_,j)=>checked.has(i+'-'+j)).length
+      return '<div><button class="fh-row" data-dept="'+i+'" aria-expanded="'+open+'">'+label(name)+'<span class="fh-minor">'+count+' / '+items.length+'</span>'+icon('down')+'</button>'+
+      (open?'<div class="fh-buy">'+items.map(([food,qty,detail],j)=>{
+        const id=i+'-'+j,done=checked.has(id)
+        return '<button class="fh-row" data-check="'+id+'" aria-pressed="'+done+'"><span class="fh-check">'+(done?icon('check'):'')+'</span>'+label(food,detail)+'<strong>'+qty+'</strong></button>'
+      }).join('')+'</div>':'')+'</div>'
+    }).join(''))
+  }
+  function stock(){
+    const items=row(symbol('tofu','gold')+label('豆腐','冷藏 · 优先用')+'<b>2 盒</b>')+row(symbol('egg')+label('鸡蛋','冷藏 · 约 330 克')+'<b>6 个</b>')
+    return (which?hero('已确认 · 12 月 16 日','冰箱里有 2 项','先吃豆腐，鸡蛋可以稍后用'):hero('盘点时 · 尚未确认','2 项待核对','仅更新本次提到的食材'))+
+      group(which?'在库食材':'盘点预览',which?'按使用顺序':'未计入库存')+panel(items)+
+      (which?route('shop','查看还需要买什么'):note('回到微信说“确认”或“取消”。未确认的盘点不会影响采购单。')+route('stock','查看确认后的库存'))
+  }
+  function home(){
+    const dinner=fold(0,'<span class="fh-time">晚餐</span>'+label('1 人在家吃饭','已调整用餐人数'),info([['原计划','2 人'],['本次调整','减少 1 人']],'你明晚不在家吃饭。'))
+    if(!which)return hero('12 月 17 日 · 周四','晚餐按 1 人准备','你明晚不在家吃饭')+group('用餐人数')+panel(row(symbol('menu')+label('晚餐')+'<strong>2 人 → 1 人</strong>'))+route('home','查看明天的全部安排')
+    return hero('12 月 17 日 · 周四','晚上有 2 件事','晚餐少做一份，8 点练口算')+group('明天晚上')+
+      panel(dinner+'<button class="fh-row" data-to="study"><span class="fh-time">20:00</span>'+label('口算练习','10 分钟 · 待完成')+icon('right')+'</button>')+
+      group('家里的事')+panel('<button class="fh-row" data-to="stock">'+symbol('stock')+label('冰箱里有 2 项','豆腐优先用')+icon('right')+'</button><button class="fh-row" data-to="menu">'+symbol('menu','gold')+label('下周菜单','21 餐 · 待定稿')+icon('right')+'</button>')
+  }
+  const renderers={cost:balance,study,menu,shop,stock,home}
+  function render(){
+    el.dataset.mode=mode
+    nav.innerHTML=Object.entries(queries).map(([k,[title]])=>'<button aria-pressed="'+(scene===k)+'" data-scene="'+k+'">'+icon(k)+title+'</button>').join('')
+    const [label,title,pairs]=queries[scene]
+    chat.innerHTML='<div class="fh-chathd">'+icon('chat')+'微信 · 家庭助手</div>'+pairs.map(([at,q,a,link],i)=>'<div class="fh-at">'+at+'</div><div class="fh-you">'+q+'</div><div class="fh-reply">'+a+'<button data-link="'+i+'">'+link+icon('right')+'</button></div>').join('')
+    const meta=scene==='cost'?icon('lock')+'仅自己可见':scene==='study'?'孩子的计划':scene==='shop'?'按草稿估算':'家庭共享'
+    sheet.innerHTML='<div class="fh-hd"><button class="fh-back" data-wechat>'+icon('left')+'微信</button><h2>'+title+'</h2><span class="fh-minor">'+meta+'</span></div>'+renderers[scene]()
+    el.querySelectorAll('button').forEach(b=>b.type='button')
+  }
+  function open(k,i=1){
+    scene=k;which=i;mode='page';expanded=-1
+    day=scene==='menu'&&!which?2:0
+    if(day===2)expanded=2
+    if(scene==='shop')dept=0
+  }
+  el.addEventListener('click',ev=>{
+    const b=ev.target.closest('button')
+    if(!b||!el.contains(b))return
+    const d=b.dataset
+    const inChat=chat.contains(b)
+    const keyboard=ev.detail===0
+    if(d.scene)open(d.scene)
+    else if(d.to)open(d.to)
+    else if(d.link!==undefined)open(scene,Number(d.link))
+    else if(d.wechat!==undefined)mode='chat'
+    else if(d.fold!==undefined)expanded=expanded===+d.fold?-1:+d.fold
+    else if(d.day!==undefined){day=+d.day;expanded=-1}
+    else if(d.dept!==undefined)dept=dept===+d.dept?-1:+d.dept
+    else if(d.check){if(checked.has(d.check))checked.delete(d.check);else checked.add(d.check)}
+    render()
+    if(inChat||d.to||d.scene){
+      if(!matchMedia('(prefers-reduced-motion: reduce)').matches)sheet.animate([{opacity:.68,transform:'translateY(3px)'},{opacity:1,transform:'none'}],{duration:175})
+    }
+    if(keyboard){
+      const k=Object.keys(d)[0]
+      const target=(inChat?chat:el).querySelector('[data-'+k+'="'+d[k]+'"]')
+      if(target?.getClientRects().length)target.focus({preventScroll:true})
+      else (mode==='chat'?chat.querySelector('button'):sheet.querySelector('button:not(.fh-back)'))?.focus({preventScroll:true})
+    }
+  })
+  render()
+})()
+</script>
+</body>
+</html>
