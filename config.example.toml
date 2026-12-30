@@ -202,8 +202,8 @@ price_version = "2026-v31"
 [ai.local_ollama]
 enabled = true
 endpoint = "http://127.0.0.1:11434/api/chat"
-model = "qwen3-vl:4b"
-think = false       # 关闭 Qwen3/Qwen3-VL 长思维链，将本地结构化 JSON 响应从 25s+ 降至数秒
+model = "qwen3-vl:4b-instruct"  # 务必使用 instruct 非思考版（默认 qwen3-vl:4b 为 Thinking 版，配 JSON Schema 易耗尽额度）
+think = false       # 关闭长思维链，将本地结构化 JSON 响应控制在数秒内
 num_predict = 1024  # 结构化输出 token 上限
 timeout_seconds = 60
 keep_alive = "5m"   # 空闲 5 分钟自动释放 Mac mini 统一内存

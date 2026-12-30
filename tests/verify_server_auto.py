@@ -145,12 +145,12 @@ def check_env(cfg_path: Path) -> List[Tuple[str, bool, str]]:
 
 
 def check_local_models(cfg_path: Path) -> List[Tuple[str, bool, str]]:
-    print("\n=== [2/4] 真机验证 Layer 2 本地模型（Ollama qwen3-vl:4b 与 Whisper） ===")
+    print("\n=== [2/4] 真机验证 Layer 2 本地模型（Ollama qwen3-vl:4b-instruct 与 Whisper） ===")
     results: List[Tuple[str, bool, str]] = []
     cfg = _load_config(cfg_path)
     ollama_cfg = (cfg.get("ai") or {}).get("local_ollama") or {}
     endpoint = str(ollama_cfg.get("endpoint") or "http://127.0.0.1:11434/api/chat").strip()
-    model = str(ollama_cfg.get("model") or "qwen3-vl:4b").strip()
+    model = str(ollama_cfg.get("model") or "qwen3-vl:4b-instruct").strip()
     base = endpoint.rsplit("/api/", 1)[0] if "/api/" in endpoint else "http://127.0.0.1:11434"
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
