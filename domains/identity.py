@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -442,17 +443,28 @@ class IdentityService:
         age_group: str = "adult",
         dietary_notes: str = "",
         child_age_years: Optional[int] = None,
-        role: str = "profile_only",
+        role: Optional[str] = None,
         allergies: Optional[List[str]] = None,
     ) -> MemberProfile:
-        """新增或修改家庭成员，保留未显式覆盖的原有过敏原、角色、绑定微信与推送 UID。"""
+        """新增或修改家庭成员，支持通用 4 角色分配（admin/co_admin/elder/helper/member/profile_only），保留未覆盖字段。"""
         age_map = {
             "成年": "adult", "成人": "adult", "成年人": "adult", "大人": "adult", "adult": "adult",
             "老人": "elder", "长辈": "elder", "老年": "elder", "elder": "elder",
             "小孩": "child", "儿童": "child", "孩子": "child", "宝宝": "child", "幼儿": "child", "child": "child",
         }
-        norm_age = age_map.get(age_group.strip().lower(), "adult")
-        mid = member_id.strip()
+        norm_age = age_map.get((age_group or "adult").strip().lower(), "adult")
+        valid_roles = {"admin", "co_admin", "elder", "helper", "member", "profile_only"}
+        req_role = (role or "").strip().lower() if role is not None else ""
+        if req_role and req_role not in valid_roles:
+            raise ValueError(f"不支持的成员角色：{req_role}")
+        mid = (member_id or "").strip()
+        if not mid:
+            prefix = req_role if req_role in ("co_admin", "elder", "helper") else ("kid" if norm_age == "child" else "member")
+            mid = f"{prefix}_{secrets.token_hex(3)}"
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", mid):
+            raise ValueError("成员 ID 仅支持 1~32 位字母、数字、下划线或短横线。")
+        if not (display_name or "").strip():
+            raise ValueError("成员显示名称不能为空。")
         parsed_alg, cleaned_notes = extract_allergies_from_notes(dietary_notes)
 
         now = self.db.now_iso()
@@ -462,9 +474,21 @@ class IdentityService:
                 (self.household_id, mid),
             ).fetchone()
             old_prof = MemberProfile.from_row(old_row) if old_row else None
-            effective_role = old_prof.role if old_prof else role
-            if norm_age == "child" and (effective_role == "admin" or mid == "me"):
-                raise ValueError("管理员/家庭主人成员不可设为儿童(child)，以防止触发账号自锁。")
+            if old_prof:
+                if old_prof.role == "admin":
+                    # 主管理员角色不可通过普通表单降权，防止系统无主
+                    effective_role = "admin"
+                elif req_role and req_role != "admin":
+                    effective_role = req_role
+                else:
+                    effective_role = old_prof.role
+            else:
+                if req_role == "admin":
+                    raise ValueError("系统仅允许保留唯一主管理员(admin)，请将其他成人设为共同管理员(co_admin)。")
+                effective_role = req_role or ("elder" if norm_age == "elder" else "profile_only")
+
+            if norm_age == "child" and (effective_role in ("admin", "co_admin") or mid == "me"):
+                raise ValueError("管理员/共同管理员成员不可设为儿童(child)，以防止触发账号自锁。")
 
             if allergies is not None:
                 final_allergies = list(allergies)
@@ -496,7 +520,7 @@ class IdentityService:
                 household_id=self.household_id,
                 display_name=display_name.strip(),
                 age_group=norm_age,
-                role=old_prof.role if old_prof else role,
+                role=effective_role,
                 child_age_years=final_child_age,
                 weixin_uid=old_prof.weixin_uid if old_prof else "",
                 wxpusher_uid=old_prof.wxpusher_uid if old_prof else "",
@@ -511,8 +535,8 @@ class IdentityService:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(household_id,id) DO UPDATE SET
                      display_name=excluded.display_name, age_group=excluded.age_group,
-                     child_age_years=excluded.child_age_years, dietary_prefs=excluded.dietary_prefs,
-                     updated_at=excluded.updated_at""",
+                     role=excluded.role, child_age_years=excluded.child_age_years,
+                     dietary_prefs=excluded.dietary_prefs, updated_at=excluded.updated_at""",
                 (
                     prof.id,
                     self.household_id,
@@ -528,6 +552,17 @@ class IdentityService:
             )
             self._bump_schedule_version(conn)
         return prof
+
+    def set_member_weixin_uid(self, member_id: str, weixin_uid: str) -> bool:
+        """更新成员绑定的微信 UID（多账号扫码绑定或解绑时同步写回）。"""
+        now = self.db.now_iso()
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                """UPDATE members SET weixin_uid = ?, updated_at = ?
+                   WHERE household_id = ? AND id = ?""",
+                ((weixin_uid or "").strip(), now, self.household_id, (member_id or "").strip()),
+            )
+            return cur.rowcount > 0
 
     def remove_member(self, identifier: str) -> Tuple[bool, str]:
         target = self._resolve_single_member(identifier)

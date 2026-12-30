@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 from ai_gateway.router import AdaptiveAIRouter  # noqa: E402
 from ai_gateway.types import TaskProfile  # noqa: E402
+from bot import SSL_CTX  # noqa: E402
 from domains.family_assistant import FamilyAssistant  # noqa: E402
 from domains.family_identity import Actor  # noqa: E402
 from domains.family_intent import FamilyIntent  # noqa: E402
@@ -111,7 +112,7 @@ async def main() -> None:
             "gemini_cli": {"enabled": False},
             "codex_cli": {"enabled": False},
         }
-        router = AdaptiveAIRouter(db, ai_cfg=ai_cfg, use_proxy=False)
+        router = AdaptiveAIRouter(db, ai_cfg=ai_cfg, ssl_ctx=SSL_CTX, use_proxy=False)
         kitchen = KitchenService(db, ident, router, vault)
         ledger = LedgerService(db, ident.household_id)
         study = StudyTasksService(db, ident.household_id)

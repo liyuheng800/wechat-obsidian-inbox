@@ -359,6 +359,9 @@ def build_healthz_payload(
 
     return {
         "ok": overall_ok,
+        "status": "ok" if overall_ok else "degraded",
+        "db_ok": checks.get("sqlite", {}).get("ok", False),
+        "channel": checks["channel"].get("state", "unknown"),
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "pid": os.getpid(),
         "checks": checks,
@@ -390,5 +393,39 @@ def ping_dead_man_switch(
         return False
 
 
-# 全局默认指标注册表（单进程共享）
+# 全局默认指标注册表与脱敏 JSONL 运行日志器（单进程共享）
 GLOBAL_METRICS = MetricsRegistry()
+_OBS_LOCK = threading.Lock()
+_GLOBAL_OBS_LOGGER: Optional[JsonlObservabilityLogger] = None
+
+
+def init_obs_logger(log_dir: Path) -> JsonlObservabilityLogger:
+    """初始化（或切换）进程级脱敏 JSONL 日志器，输出到 data_dir/logs/family_hub.jsonl。"""
+    global _GLOBAL_OBS_LOGGER
+    target = Path(log_dir).expanduser().resolve()
+    with _OBS_LOCK:
+        if _GLOBAL_OBS_LOGGER is not None:
+            try:
+                if _GLOBAL_OBS_LOGGER.log_dir.resolve() == target:
+                    return _GLOBAL_OBS_LOGGER
+            except Exception:
+                pass
+        logger = JsonlObservabilityLogger(target)
+        _GLOBAL_OBS_LOGGER = logger
+        return logger
+
+
+def get_obs_logger() -> Optional[JsonlObservabilityLogger]:
+    with _OBS_LOCK:
+        return _GLOBAL_OBS_LOGGER
+
+
+def emit_obs_event(event: str, level: str = "INFO", **fields: Any) -> Optional[Dict[str, Any]]:
+    """向进程级 JSONL 日志写入一条自动脱敏的结构化观测事件；未初始化时静默返回 None。"""
+    logger = get_obs_logger()
+    if logger is None:
+        return None
+    try:
+        return logger.emit(event, level=level, **fields)
+    except Exception:
+        return None

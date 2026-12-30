@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS device_sessions (
     role TEXT NOT NULL,
     scopes_json TEXT NOT NULL,
     device_label TEXT NOT NULL DEFAULT '',
+    user_agent_hint TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL DEFAULT '',
     expires_at TEXT NOT NULL,
     revoked_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -47,6 +49,7 @@ CREATE TABLE IF NOT EXISTS magic_tickets (
     role TEXT NOT NULL,
     scopes_json TEXT NOT NULL,
     device_label TEXT NOT NULL DEFAULT '',
+    session_ttl_days INTEGER NOT NULL DEFAULT 0,
     expires_at TEXT NOT NULL,
     used_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -80,6 +83,46 @@ def _hash_secret(raw: str) -> str:
     return hashlib.sha256(str(raw).encode("utf-8")).hexdigest()
 
 
+def parse_device_ua(user_agent: str, *, is_internal: bool = False) -> str:
+    """将 HTTP User-Agent 解析为一眼看懂的设备与浏览器短名（如 macOS · Chrome（本机） / iPhone · Safari）。"""
+    ua = (user_agent or "").strip()
+    low = ua.lower()
+    if "ipad" in low:
+        os_name = "iPad"
+    elif "iphone" in low:
+        os_name = "iPhone"
+    elif "harmonyos" in low or "huawei" in low:
+        os_name = "华为手机"
+    elif "android" in low:
+        os_name = "安卓手机"
+    elif "mac os x" in low or "macintosh" in low:
+        os_name = "macOS"
+    elif "windows" in low:
+        os_name = "Windows"
+    elif "linux" in low:
+        os_name = "Linux"
+    else:
+        os_name = "浏览器"
+
+    if "micromessenger" in low:
+        browser = "微信内置"
+    elif "edg/" in low or "edga/" in low or "edgios/" in low:
+        browser = "Edge"
+    elif "crios/" in low or ("chrome/" in low and "edg" not in low):
+        browser = "Chrome"
+    elif "firefox/" in low or "fxios/" in low:
+        browser = "Firefox"
+    elif "safari/" in low and "chrome" not in low:
+        browser = "Safari"
+    elif "python-urllib" in low or "curl/" in low:
+        browser = "客户端"
+    else:
+        browser = "Web"
+
+    suffix = "（本机内网）" if is_internal and os_name in ("macOS", "Windows", "Linux") else ""
+    return f"{os_name} · {browser}{suffix}"
+
+
 @dataclass(frozen=True)
 class SessionPrincipal:
     session_id: str
@@ -106,6 +149,13 @@ class SessionManager:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(device_sessions)").fetchall()}
             if "device_id" not in cols:
                 conn.execute("ALTER TABLE device_sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+            if "user_agent_hint" not in cols:
+                conn.execute("ALTER TABLE device_sessions ADD COLUMN user_agent_hint TEXT NOT NULL DEFAULT ''")
+            if "last_seen_at" not in cols:
+                conn.execute("ALTER TABLE device_sessions ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT ''")
+            t_cols = {r["name"] for r in conn.execute("PRAGMA table_info(magic_tickets)").fetchall()}
+            if "session_ttl_days" not in t_cols:
+                conn.execute("ALTER TABLE magic_tickets ADD COLUMN session_ttl_days INTEGER NOT NULL DEFAULT 0")
             # 为历史记录回填非敏感 device_id（基于 session_id 单向哈希截断，绝不泄漏原凭证）
             for r in conn.execute("SELECT session_id FROM device_sessions WHERE device_id = ''").fetchall():
                 dev_id = "dev_" + _hash_secret(str(r["session_id"]))[:16]
@@ -153,6 +203,7 @@ class SessionManager:
         device_label: str = "",
         scopes: Optional[Sequence[str]] = None,
         ticket_ttl_seconds: int = 60,
+        session_ttl_days: int = 0,
         household_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """签发一次性 60 秒 Magic Ticket（数据库仅存 SHA-256 哈希，绝不落盘明文票据）。"""
@@ -173,20 +224,22 @@ class SessionManager:
         t_hash = _hash_secret(raw_ticket)
         now = datetime.now()
         expires = now + timedelta(seconds=max(10, int(ticket_ttl_seconds)))
+        ttl_days = max(0, min(90, int(session_ttl_days or 0)))
 
         with self.db.tx() as conn:
             conn.execute(
                 """INSERT INTO magic_tickets(
                    ticket_hash, household_id, member_id, role, scopes_json,
-                   device_label, expires_at, used_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)""",
+                   device_label, session_ttl_days, expires_at, used_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)""",
                 (
                     t_hash,
                     hid,
                     str(member_id),
                     clean_role,
                     json.dumps(final_scopes, ensure_ascii=False),
-                    str(device_label or f"{member_id} 的设备")[:64],
+                    str(device_label or "")[:64],
+                    ttl_days,
                     expires.isoformat(timespec="seconds"),
                     now.isoformat(timespec="seconds"),
                 ),
@@ -199,13 +252,41 @@ class SessionManager:
             "expires_at": expires.isoformat(timespec="seconds"),
         }
 
+    def peek_magic_ticket(self, raw_ticket: str) -> Optional[Dict[str, Any]]:
+        """只读校验一次性票据是否仍有效（用于 GET 确认页展示，绝不消费票据，彻底防微信复制/预抓取误烧）。"""
+        if not raw_ticket or len(raw_ticket) < 16:
+            return None
+        t_hash = _hash_secret(raw_ticket.strip())
+        now = datetime.now()
+        now_iso = now.isoformat(timespec="seconds")
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM magic_tickets WHERE ticket_hash = ? AND household_id = ?",
+                (t_hash, self.household_id),
+            ).fetchone()
+        if not row or row["used_at"] or str(row["expires_at"]) < now_iso:
+            return None
+        try:
+            rem_s = max(1, int((datetime.fromisoformat(str(row["expires_at"])) - now).total_seconds()))
+        except Exception:
+            rem_s = 30
+        return {
+            "member_id": str(row["member_id"]),
+            "role": str(row["role"]),
+            "device_label": str(row["device_label"] or ""),
+            "expires_at": str(row["expires_at"]),
+            "remaining_seconds": rem_s,
+            "session_ttl_days": int(row["session_ttl_days"] or 0),
+        }
+
     def redeem_magic_ticket(
         self,
         raw_ticket: str,
         *,
         device_label_override: str = "",
+        user_agent_hint: str = "",
     ) -> Optional[SessionPrincipal]:
-        """原子消费一次性 Magic Ticket 并签发长期设备会话（admin/co_admin/elder 30天，helper 7天）。"""
+        """原子消费一次性 Magic Ticket 并签发长期设备会话（admin/co_admin/elder 30天，helper 默认7天可自选）。"""
         if not raw_ticket or len(raw_ticket) < 16:
             return None
         t_hash = _hash_secret(raw_ticket.strip())
@@ -233,11 +314,21 @@ class SessionManager:
                 return None
 
             role = str(row["role"])
-            ttl_days = 7 if role == "helper" else 30
+            custom_days = int(row["session_ttl_days"] or 0)
+            ttl_days = custom_days if custom_days > 0 else (7 if role == "helper" else 30)
             sess_expires = (now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
             session_id = secrets.token_urlsafe(32)
             device_id = "dev_" + secrets.token_hex(8)
-            label = (device_label_override or row["device_label"] or f"{row['member_id']} 的设备")[:64]
+            base_label = (device_label_override or row["device_label"] or "").strip()
+            ua_hint = (user_agent_hint or "").strip()[:64]
+            if base_label and ua_hint and ua_hint not in base_label:
+                label = f"{base_label} · {ua_hint}"[:64]
+            elif base_label:
+                label = base_label[:64]
+            elif ua_hint:
+                label = f"{row['member_id']} · {ua_hint}"[:64]
+            else:
+                label = f"{row['member_id']} 的设备"[:64]
             scopes_list = json.loads(row["scopes_json"] or "[]")
             if role == "helper":
                 pol = conn.execute(
@@ -250,8 +341,8 @@ class SessionManager:
             conn.execute(
                 """INSERT INTO device_sessions(
                    session_id, device_id, household_id, member_id, role, scopes_json,
-                   device_label, expires_at, revoked_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)""",
+                   device_label, user_agent_hint, last_seen_at, expires_at, revoked_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)""",
                 (
                     session_id,
                     device_id,
@@ -260,6 +351,8 @@ class SessionManager:
                     role,
                     json.dumps(scopes_list, ensure_ascii=False),
                     label,
+                    ua_hint,
+                    now_iso,
                     sess_expires,
                     now_iso,
                 ),
@@ -319,14 +412,58 @@ class SessionManager:
             )
             return cur.rowcount > 0
 
-    def list_sessions(self, *, household_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """返回设备会话列表（绝不暴露活跃 session_id 凭证，仅暴露非敏感 device_id 用于展示与吊销）。"""
+    def revoke_member_sessions(self, member_id: str, *, household_id: Optional[str] = None) -> int:
+        """移除成员时一并秒级吊销该成员名下全部活跃设备会话。"""
+        hid = household_id or self.household_id
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                """UPDATE device_sessions SET revoked_at = ?
+                   WHERE household_id = ? AND member_id = ? AND revoked_at = ''""",
+                (now_iso, hid, str(member_id).strip()),
+            )
+            return int(cur.rowcount or 0)
+
+    def rename_session(self, device_id: str, new_label: str, *, household_id: Optional[str] = None) -> bool:
+        """允许管理员修改已授权设备备注名（如“Mac mini 书房”“妈妈的红米”）。"""
+        hid = household_id or self.household_id
+        did = str(device_id or "").strip()
+        label = str(new_label or "").strip()[:64]
+        if not did or not label:
+            return False
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                """UPDATE device_sessions SET device_label = ?
+                   WHERE device_id = ? AND household_id = ?""",
+                (label, did, hid),
+            )
+            return cur.rowcount > 0
+
+    def touch_session(self, device_id: str, *, household_id: Optional[str] = None) -> None:
+        hid = household_id or self.household_id
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        try:
+            with self.db.tx() as conn:
+                conn.execute(
+                    "UPDATE device_sessions SET last_seen_at = ? WHERE device_id = ? AND household_id = ?",
+                    (now_iso, device_id, hid),
+                )
+        except Exception:
+            pass
+
+    def list_sessions(
+        self,
+        *,
+        household_id: Optional[str] = None,
+        current_device_id: str = "",
+    ) -> List[Dict[str, Any]]:
+        """返回设备会话列表（绝不暴露活跃 session_id 凭证，仅暴露非敏感 device_id 与当前设备标记）。"""
         hid = household_id or self.household_id
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self.db.read() as conn:
             rows = conn.execute(
                 """SELECT device_id, household_id, member_id, role, scopes_json,
-                          device_label, expires_at, revoked_at, created_at
+                          device_label, user_agent_hint, last_seen_at, expires_at, revoked_at, created_at
                    FROM device_sessions
                    WHERE household_id = ?
                    ORDER BY created_at DESC LIMIT 50""",
@@ -335,16 +472,20 @@ class SessionManager:
         out: List[Dict[str, Any]] = []
         for r in rows:
             active = (not r["revoked_at"]) and (str(r["expires_at"]) >= now_iso)
+            did = str(r["device_id"])
             out.append({
-                "device_id": str(r["device_id"]),
+                "device_id": did,
                 "member_id": str(r["member_id"]),
                 "role": str(r["role"]),
                 "scopes": json.loads(r["scopes_json"] or "[]"),
                 "device_label": str(r["device_label"] or ""),
+                "user_agent_hint": str(r["user_agent_hint"] or ""),
+                "last_seen_at": str(r["last_seen_at"] or r["created_at"] or ""),
                 "expires_at": str(r["expires_at"]),
                 "revoked_at": str(r["revoked_at"]),
                 "created_at": str(r["created_at"]),
                 "active": active,
+                "is_current": bool(current_device_id and did == current_device_id),
             })
         return out
 

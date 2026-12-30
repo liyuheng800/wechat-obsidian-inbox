@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +26,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -268,7 +270,7 @@ def save_token(token_file: Path, st: dict, base: str):
 
 
 def qr_png(content: str):
-    """生成二维码 PNG（用于邮件）；缺少依赖时返回 None。"""
+    """生成二维码 PNG（用于邮件与 PWA 离线扫码）；缺少依赖时返回 None。"""
     try:
         import io
         import qrcode
@@ -279,6 +281,361 @@ def qr_png(content: str):
     except Exception as e:
         log.debug("生成二维码图片失败：%s", e)
         return None
+
+
+def qr_data_url(content: str) -> str:
+    """将二维码编码为本机离线 data:image/png;base64 URL，零第三方外发依赖。"""
+    raw = qr_png(content)
+    if not raw:
+        return ""
+    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+
+def member_weixin_accounts_root(data_dir: Path) -> Path:
+    root = Path(data_dir).expanduser() / "weixin_accounts"
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return root
+
+
+def member_weixin_dir(data_dir: Path, member_id: str) -> Path:
+    mid = (member_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", mid):
+        raise ValueError(f"非法的成员 ID：{member_id!r}")
+    acc_dir = member_weixin_accounts_root(data_dir) / mid
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(acc_dir, 0o700)
+    except OSError:
+        pass
+    return acc_dir
+
+
+def list_member_weixin_accounts(data_dir: Path, primary_status_file: Optional[Path] = None, owner_member_id: str = "me") -> list:
+    """汇总主账号与所有已绑定扩展成员微信账号的脱敏在线状态（绝不返回 bot_token）。"""
+    accounts = []
+    # 主管理员账号（根目录 weixin_token.json + status.json）
+    p_tok = core.BASE_DIR / "weixin_token.json"
+    p_st_file = primary_status_file or (core.BASE_DIR / "status.json")
+    if p_tok.is_file():
+        bound_at = ""
+        try:
+            td = json.loads(p_tok.read_text("utf-8"))
+            bound_at = str(td.get("bound_at") or "")
+        except Exception:
+            pass
+        st = {}
+        if p_st_file.is_file():
+            try:
+                st = json.loads(p_st_file.read_text("utf-8"))
+            except Exception:
+                pass
+        accounts.append({
+            "member_id": owner_member_id,
+            "is_primary": True,
+            "bound": True,
+            "bound_at": bound_at,
+            "state": str(st.get("state") or "unknown"),
+            "last_ok": float(st.get("last_ok") or 0.0),
+            "detail": str(st.get("detail") or ""),
+        })
+
+    root = Path(data_dir).expanduser() / "weixin_accounts"
+    if root.is_dir():
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            tf = sub / "token.json"
+            if not tf.is_file():
+                continue
+            mid = sub.name
+            bound_at = ""
+            try:
+                td = json.loads(tf.read_text("utf-8"))
+                bound_at = str(td.get("bound_at") or "")
+            except Exception:
+                pass
+            st = {}
+            sf = sub / "status.json"
+            if sf.is_file():
+                try:
+                    st = json.loads(sf.read_text("utf-8"))
+                except Exception:
+                    pass
+            accounts.append({
+                "member_id": mid,
+                "is_primary": False,
+                "bound": True,
+                "bound_at": bound_at,
+                "state": str(st.get("state") or "starting"),
+                "last_ok": float(st.get("last_ok") or 0.0),
+                "detail": str(st.get("detail") or ""),
+            })
+    return accounts
+
+
+def unbind_member_weixin(data_dir: Path, member_id: str) -> bool:
+    """移除指定非主管理员成员的独立微信凭证、游标与心跳目录。"""
+    mid = (member_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", mid):
+        return False
+    acc_dir = Path(data_dir).expanduser() / "weixin_accounts" / mid
+    if not acc_dir.exists():
+        return False
+    shutil.rmtree(acc_dir, ignore_errors=True)
+    return True
+
+
+class WeixinQRBindManager:
+    """供 PWA 管理端内网网页扫码绑定任意家庭成员微信机器人的会话状态机（支持验证码回填与自动热加载）。"""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        api_base: str = DEFAULT_API_BASE,
+        *,
+        on_bound_callback=None,
+        use_system_proxy: bool = False,
+    ):
+        self.data_dir = Path(data_dir).expanduser()
+        self.api_base = (api_base or DEFAULT_API_BASE).strip()
+        self.on_bound_callback = on_bound_callback
+        self.use_system_proxy = bool(use_system_proxy)
+        self._lock = threading.Lock()
+        self._sessions: dict = {}
+
+    def start_bind(self, member_id: str, member_name: str = "") -> dict:
+        mid = (member_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", mid):
+            raise ValueError("非法的成员 ID")
+        core.USE_SYSTEM_PROXY = self.use_system_proxy
+        acc_dir = member_weixin_dir(self.data_dir, mid)
+        token_file = acc_dir / "token.json"
+        qr = request_qr(self.api_base, _old_tokens(token_file))
+        link = qr["qrcode_img_content"]
+        bind_id = "wxbind_" + secrets.token_hex(8)
+        sess = {
+            "bind_id": bind_id,
+            "member_id": mid,
+            "member_name": member_name or mid,
+            "qrcode_key": qr["qrcode"],
+            "qr_link": link,
+            "qr_data_url": qr_data_url(link),
+            "status": "waiting",
+            "message": "请让该成员用本人手机微信扫描二维码并在手机上点击确认",
+            "verify_code": None,
+            "created_at": time.time(),
+            "expires_at": time.time() + 300,
+        }
+        with self._lock:
+            # 清理过期旧会话，防止内存堆积
+            now = time.time()
+            stale = [k for k, v in self._sessions.items() if now - v["created_at"] > 600]
+            for k in stale:
+                self._sessions.pop(k, None)
+            self._sessions[bind_id] = sess
+
+        t = threading.Thread(target=self._poll_worker, args=(bind_id, token_file), daemon=True, name=f"wx-bind-{mid}")
+        t.start()
+        return self._public_view(sess)
+
+    def _public_view(self, sess: dict) -> dict:
+        return {
+            "bind_id": sess["bind_id"],
+            "member_id": sess["member_id"],
+            "member_name": sess["member_name"],
+            "status": sess["status"],
+            "message": sess["message"],
+            "qr_data_url": sess["qr_data_url"] if sess["status"] in ("waiting", "scanned", "need_verifycode") else "",
+            "remaining_seconds": max(0, int(sess["expires_at"] - time.time())),
+        }
+
+    def get_status(self, bind_id: str):
+        with self._lock:
+            sess = self._sessions.get(bind_id)
+            return self._public_view(sess) if sess else None
+
+    def submit_verify_code(self, bind_id: str, code: str) -> bool:
+        c = (code or "").strip()
+        if not c:
+            return False
+        with self._lock:
+            sess = self._sessions.get(bind_id)
+            if not sess or sess["status"] != "need_verifycode":
+                return False
+            sess["verify_code"] = c
+            sess["message"] = "已提交验证码，等待微信确认…"
+            return True
+
+    def _poll_worker(self, bind_id: str, token_file: Path) -> None:
+        poll_base = self.api_base
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            with self._lock:
+                sess = self._sessions.get(bind_id)
+                if not sess or sess["status"] in ("confirmed", "expired", "error"):
+                    return
+                qkey = sess["qrcode_key"]
+                vcode = sess.get("verify_code")
+                if vcode is not None:
+                    sess["verify_code"] = None
+            try:
+                st = poll_qr(poll_base, qkey, vcode)
+            except Exception as exc:
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "error"
+                        self._sessions[bind_id]["message"] = f"轮询微信扫码状态失败：{type(exc).__name__}"
+                return
+
+            status = st.get("status")
+            if status == "scaned":
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "scanned"
+                        self._sessions[bind_id]["message"] = "已扫码，请在手机微信上点击“确认登录”…"
+            elif status == "need_verifycode":
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "need_verifycode"
+                        self._sessions[bind_id]["message"] = "微信要求安全验证：请在下方输入手机微信上显示的数字验证码"
+                # 等待用户输入验证码
+                wait_end = time.time() + 120
+                while time.time() < wait_end:
+                    with self._lock:
+                        cur = self._sessions.get(bind_id)
+                        if not cur or cur.get("verify_code"):
+                            break
+                    time.sleep(0.5)
+                continue
+            elif status == "verify_code_blocked":
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "error"
+                        self._sessions[bind_id]["message"] = "验证码输错次数过多，请稍后重新点击绑定"
+                return
+            elif status == "scaned_but_redirect" and st.get("redirect_host"):
+                poll_base = f"https://{st['redirect_host']}"
+            elif status == "expired":
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "expired"
+                        self._sessions[bind_id]["message"] = "二维码已过期，请点击重新生成"
+                return
+            elif status == "binded_redirect":
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "error"
+                        self._sessions[bind_id]["message"] = "该微信已绑定其他机器人，请先在微信“我→设置→插件→微信 ClawBot”解除旧绑定后重试"
+                return
+            elif status == "confirmed":
+                if not st.get("bot_token") or not st.get("ilink_bot_id"):
+                    with self._lock:
+                        if bind_id in self._sessions:
+                            self._sessions[bind_id]["status"] = "error"
+                            self._sessions[bind_id]["message"] = "微信已确认但未返回有效凭证，请重试"
+                    return
+                save_token(token_file, st, poll_base)
+                uid = str(st.get("ilink_user_id") or "")
+                inst = str(st.get("ilink_bot_id") or "")
+                member_id = ""
+                with self._lock:
+                    if bind_id in self._sessions:
+                        member_id = self._sessions[bind_id]["member_id"]
+                if self.on_bound_callback and member_id:
+                    try:
+                        self.on_bound_callback(member_id, uid, inst)
+                    except Exception as exc:
+                        log.warning("同步成员 %s 微信绑定记录失败：%s", member_id, exc)
+                with self._lock:
+                    if bind_id in self._sessions:
+                        self._sessions[bind_id]["status"] = "confirmed"
+                        self._sessions[bind_id]["message"] = "✅ 微信绑定成功！机器人已自动热接入，无需重启服务，对方现在就可以直接给微信 ClawBot 发消息或发 /打开app。"
+                return
+            time.sleep(1)
+
+        with self._lock:
+            if bind_id in self._sessions and self._sessions[bind_id]["status"] not in ("confirmed", "error"):
+                self._sessions[bind_id]["status"] = "expired"
+                self._sessions[bind_id]["message"] = "等待扫码超时，请重新点击绑定"
+
+
+def login_member(cfg, member_id: str) -> int:
+    """终端里交互式为指定家庭成员扫码绑定独立微信机器人凭证（bot.py --login-member <member_id>）。"""
+    mid = (member_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", mid):
+        print(f"❌ 非法成员 ID：{member_id!r}")
+        return 1
+    core.USE_SYSTEM_PROXY = cfg.use_system_proxy
+    base = cfg.weixin_api_base or DEFAULT_API_BASE
+    acc_dir = member_weixin_dir(cfg.data_dir, mid)
+    token_file = acc_dir / "token.json"
+    old_tokens = _old_tokens(token_file)
+
+    def new_qr():
+        r = request_qr(base, old_tokens)
+        _show_qr(r["qrcode_img_content"])
+        return r["qrcode"]
+
+    try:
+        qrcode_key = new_qr()
+    except Exception as e:
+        print(f"❌ 连接微信服务器失败：{e}")
+        return 1
+
+    poll_base, verify, refresh, scanned = base, None, 1, False
+    deadline = time.time() + 480
+    while time.time() < deadline:
+        st = poll_qr(poll_base, qrcode_key, verify)
+        status = st.get("status")
+        if status == "scaned":
+            verify = None
+            if not scanned:
+                print(f"成员 {mid} 已扫码，请在手机上确认…")
+                scanned = True
+        elif status == "need_verifycode":
+            verify = input("请输入手机微信上显示的数字，然后回车：").strip()
+            continue
+        elif status == "verify_code_blocked":
+            print("⛔ 数字输错次数太多，请稍后重试")
+            return 1
+        elif status == "scaned_but_redirect" and st.get("redirect_host"):
+            poll_base = f"https://{st['redirect_host']}"
+        elif status == "expired":
+            refresh += 1
+            if refresh > 3:
+                print("二维码多次过期，请重新运行")
+                return 1
+            qrcode_key, scanned = new_qr(), False
+        elif status == "confirmed":
+            if not st.get("bot_token") or not st.get("ilink_bot_id"):
+                print(f"❌ 登录确认了，但服务器没有返回凭证：{st}")
+                return 1
+            save_token(token_file, st, poll_base)
+            # 同步写入数据库成员 weixin_uid 与 family_accounts 动态绑定表
+            try:
+                from domains.family_identity import FamilyIdentity
+                from domains.identity import IdentityService
+                from storage.db import Database
+                db = Database(cfg.data_dir, vault_dir=cfg.vault)
+                ident = IdentityService(db, cfg.household, cfg.members)
+                fid = FamilyIdentity(db, ident.household_id, cfg.channel, cfg.family_assistant)
+                uid = str(st.get("ilink_user_id") or "")
+                inst = str(st.get("ilink_bot_id") or "")
+                ident.set_member_weixin_uid(mid, uid)
+                fid.bind_member_account(mid, uid, inst)
+            except Exception as exc:
+                print(f"⚠️ 凭证已保存，但同步数据库成员绑定提示：{exc}")
+            print(f"\n✅ 已为成员 {mid} 绑定独立微信。凭证保存在 {token_file}（请勿外传）")
+            print("后台运行中的机器人将在 3 秒内自动热接入该成员账号，无需重启。")
+            return 0
+        time.sleep(1)
+
+    print("等待扫码超时，请重新运行")
+    return 1
 
 
 def _old_tokens(token_file: Path):
@@ -381,6 +738,241 @@ class WeixinBot(core.Bot):
         self.notifier = Notifier(cfg.alert, core.SSL_CTX)
         self._token_mtime = None
         self._load_token()
+        self._member_tasks: dict = {}
+        self.qr_bind_manager = WeixinQRBindManager(
+            cfg.data_dir,
+            api_base=self.base,
+            on_bound_callback=self._on_member_weixin_bound,
+            use_system_proxy=cfg.use_system_proxy,
+        )
+        if self.kitchen_hub and hasattr(self.kitchen_hub, "web_server"):
+            self.kitchen_hub.web_server.weixin_bind_manager = self.qr_bind_manager
+            self.kitchen_hub.web_server.weixin_data_dir = cfg.data_dir
+
+    def _on_member_weixin_bound(self, member_id: str, uid: str, instance: str) -> None:
+        """PWA 网页扫码绑定成员微信成功后，自动同步数据库成员 weixin_uid 与 family_accounts 动态绑定。"""
+        if self.kitchen_hub and hasattr(self.kitchen_hub, "identity"):
+            self.kitchen_hub.identity.set_member_weixin_uid(member_id, uid)
+        if self.family and hasattr(self.family, "identity"):
+            self.family.identity.bind_member_account(member_id, uid, instance)
+
+    async def _supervise_member_accounts(self) -> None:
+        """每 3 秒热扫描 data_dir/weixin_accounts/*/token.json：新绑定成员自动启动并行轮询，解绑自动停用。"""
+        root = Path(self.cfg.data_dir).expanduser() / "weixin_accounts"
+        while True:
+            try:
+                active_ids = set()
+                if root.is_dir():
+                    for sub in sorted(root.iterdir()):
+                        if sub.is_dir() and (sub / "token.json").is_file() and re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", sub.name):
+                            active_ids.add(sub.name)
+                # 停止已解绑成员的协程
+                for mid in list(self._member_tasks.keys()):
+                    task = self._member_tasks[mid]
+                    if mid not in active_ids or task.done():
+                        if not task.done():
+                            task.cancel()
+                        self._member_tasks.pop(mid, None)
+                # 启动新绑定成员的独立并行轮询协程
+                for mid in sorted(active_ids):
+                    if mid not in self._member_tasks:
+                        acc_dir = root / mid
+                        self._member_tasks[mid] = asyncio.create_task(
+                            self._run_member_account_loop(mid, acc_dir),
+                            name=f"weixin-member-{mid}",
+                        )
+                        log.info("✅ 已热接入成员 %s 的独立微信机器人轮询通道", mid)
+            except Exception as exc:
+                log.debug("扫描多成员微信账号池异常：%s", exc)
+            await asyncio.sleep(3)
+
+    async def _run_member_account_loop(self, member_id: str, acc_dir: Path) -> None:
+        """单个家庭成员独立微信账号的长轮询消费协程（凭证、游标、心跳完全隔离）。"""
+        token_file = acc_dir / "token.json"
+        cursor_file = acc_dir / "cursor.txt"
+        status_file = acc_dir / "status.json"
+        cursor = cursor_file.read_text("utf-8").strip() if cursor_file.exists() else ""
+        poll_timeout = 35.0
+        failures = 0
+
+        def _write_st(state: str, detail: str = "", ok: bool = False):
+            st = {"member_id": member_id, "state": state, "detail": detail[:240], "updated": time.time()}
+            if ok:
+                st["last_ok"] = time.time()
+            try:
+                tmp = status_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(st, ensure_ascii=False), "utf-8")
+                tmp.replace(status_file)
+            except OSError:
+                pass
+
+        async def _call_member(base_url: str, token_val: str, endpoint: str, body: dict, timeout: float = 15):
+            return await asyncio.to_thread(api, "POST", base_url, endpoint, body, token_val, timeout)
+
+        while True:
+            if not token_file.is_file():
+                _write_st("unbound", "凭证已移除")
+                return
+            try:
+                tok = json.loads(token_file.read_text("utf-8"))
+                m_token = tok["bot_token"]
+                m_base = self.cfg.weixin_api_base or tok.get("baseurl") or DEFAULT_API_BASE
+                m_uid = tok.get("ilink_user_id", "")
+                m_inst = tok.get("ilink_bot_id", "")
+            except Exception as exc:
+                _write_st("error", f"读取凭证失败：{type(exc).__name__}")
+                await asyncio.sleep(10)
+                continue
+
+            try:
+                resp = await _call_member(m_base, m_token, "ilink/bot/getupdates", {"get_updates_buf": cursor},
+                                          timeout=poll_timeout + 5)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                if _is_timeout(exc):
+                    _write_st("ok", ok=True)
+                    continue
+                failures += 1
+                _write_st("error", f"拉取异常：{type(exc).__name__}")
+                await asyncio.sleep(min(2 ** failures, 60))
+                continue
+
+            code = resp.get("errcode") or resp.get("ret") or 0
+            if code == STALE_TOKEN_ERRCODE:
+                _write_st("relogin", "成员微信会话失效，请在管理端重新扫码绑定")
+                await asyncio.sleep(60)
+                continue
+            if code != 0:
+                failures += 1
+                _write_st("error", f"拉取错误码 {code}")
+                await asyncio.sleep(min(2 ** failures, 60))
+                continue
+
+            failures = 0
+            _write_st("ok", ok=True)
+            if resp.get("longpolling_timeout_ms"):
+                poll_timeout = max(5.0, resp["longpolling_timeout_ms"] / 1000)
+
+            for m in resp.get("msgs") or []:
+                if m.get("message_type") != MSG_FROM_USER or m.get("group_id"):
+                    continue
+                mid_str = str(m.get("message_id") or m.get("client_id") or "")
+                from_uid = m.get("from_user_id", "")
+                if not self.family or (m_uid and from_uid != m_uid):
+                    continue
+                await self._dispatch_member_message(member_id, m, mid_str, m_uid, m_inst, m_base, m_token)
+
+            new_cursor = resp.get("get_updates_buf")
+            if new_cursor is not None and new_cursor != cursor:
+                try:
+                    tmp = cursor_file.with_suffix(".tmp")
+                    tmp.write_text(new_cursor, "utf-8")
+                    tmp.replace(cursor_file)
+                    cursor = new_cursor
+                except OSError:
+                    pass
+
+    async def _dispatch_member_message(self, member_id: str, m: dict, mid: str, owner_uid: str, instance: str, base_url: str, bot_token: str) -> None:
+        """将扩展成员独立微信账号收到的消息路由进同一 FamilyAssistant（严格绑定该 member_id 与私账隔离）。"""
+        from domains.family_assistant import Incoming
+        from domains.local_media import LocalMedia
+
+        user = m.get("from_user_id", "")
+        now = datetime.now()
+        items = m.get("item_list") or []
+        types = {i.get("type") for i in items}
+        modality = next((name for t, name in [(VIDEO, "video"), (IMAGE, "image"), (VOICE, "voice"),
+                                             (FILE, "file"), (TEXT, "text")] if t in types), "other")
+
+        async def load(work):
+            msg = Incoming()
+            if FILE in types or not types or types - {IMAGE, VIDEO, VOICE, TEXT}:
+                msg.legacy = True
+                return msg
+            media = LocalMedia(self.cfg.family_assistant, work)
+            texts = []
+            if len(items) > 8:
+                raise ValueError("单条消息最多处理八份材料")
+            for index, it in enumerate(items):
+                t = it.get("type")
+                if t == TEXT:
+                    texts.append((it.get("text_item") or {}).get("text") or "")
+                elif t == VOICE:
+                    voice = it.get("voice_item") or {}
+                    transcript = (voice.get("text") or "").strip()
+                    is_bad_asr = (
+                        not re.search(r"[一-鿿A-Za-z0-9]", transcript)
+                        or "\ufffd" in transcript
+                        or bool(re.fullmatch(r"(?:\[?(?:语音|噪音|听不清|无法识别|未能识别)\]?[。！!？?]*)", transcript))
+                    )
+                    if not is_bad_asr:
+                        texts.append(transcript)
+                        msg.origin = msg.origin or "weixin"
+                        continue
+                    msg.uncertain = bool(transcript)
+                    data = b""
+                    try:
+                        data = await asyncio.to_thread(download_media, VOICE, voice, self.cdn)
+                        local = await media.transcribe(data)
+                    except Exception:
+                        local = ""
+                    if not local:
+                        if data:
+                            path = work / f"{index}.silk"
+                            path.write_bytes(data)
+                            msg.files.append(path)
+                        msg.origin = "failed"
+                        return msg
+                    texts.append(local)
+                    msg.uncertain = False
+                    msg.origin = "local"
+                elif t == IMAGE:
+                    data = await asyncio.to_thread(download_media, t, it.get("image_item") or {}, self.cdn)
+                    path = work / (str(index) + core.guess_ext(data))
+                    path.write_bytes(data)
+                    msg.files.append(path)
+                elif t == VIDEO:
+                    video = it.get("video_item") or {}
+                    path = work / f"{index}.mp4"
+                    limit = 64 << 20
+                    if _size_hint(VIDEO, video) > limit:
+                        raise ValueError("视频超出处理上限")
+                    await asyncio.to_thread(download_media_to_file, t, video, self.cdn, path,
+                                            _size_hint(t, video), max_bytes=limit)
+                    msg.files.append(path)
+            msg.text = "\n".join(texts).strip()
+            msg.legacy = self.family_legacy_input(user, msg.text)
+            if msg.files:
+                msg.media = True
+                msg.ocr, msg.frames = await media.extract(msg.files, work)
+                if self.kitchen_hub and self.kitchen_hub.has_pending(user):
+                    pending_state = self.kitchen_hub.claim_pending(user) or {}
+                    if pending_state.get("mode") == "ingest_inv":
+                        msg.pending_intent = "pantry_snapshot" if pending_state.get("replace") else "pantry"
+            return msg
+
+        async def original(msg, command):
+            return "该账号为家庭协作成员，仅支持家庭协作（记账/厨房/学习/打开App），不写入主人个人收件箱。"
+
+        async def answer(text):
+            if not m.get("context_token"):
+                return False
+            resp = await asyncio.to_thread(api, "POST", base_url, "ilink/bot/sendmessage", {"msg": {
+                "from_user_id": "",
+                "to_user_id": user,
+                "client_id": f"kb-{uuid.uuid4().hex}",
+                "message_type": MSG_FROM_BOT,
+                "message_state": STATE_FINISH,
+                "context_token": m["context_token"],
+                "item_list": [{"type": TEXT, "text_item": {"text": _plain(text)[:4000]}}],
+            }}, bot_token, 15)
+            return bool(isinstance(resp, dict) and not (resp.get("ret") or resp.get("errcode")))
+
+        await self.family.dispatch(
+            user, owner_uid, instance, mid, modality, now, load, original, answer,
+            bound_member_id=member_id,
+        )
 
     # ---------- 凭证与状态 ----------
     def _load_token(self):
@@ -433,6 +1025,8 @@ class WeixinBot(core.Bot):
     async def run_forever(self):
         if self.kitchen_hub:
             self.kitchen_hub.start_background_services()
+        # 启动多成员微信账号热监控监督协程（任意新扫码绑定的成员 3 秒内自动上线）
+        asyncio.create_task(self._supervise_member_accounts(), name="weixin-member-supervisor")
         log.info("正在连接微信（ClawBot）%s", self.base)
         try:
             await self.call("ilink/bot/msg/notifystart", {}, timeout=10)
@@ -683,7 +1277,9 @@ class WeixinBot(core.Bot):
                 msg.media = True
                 msg.ocr, msg.frames = await media.extract(msg.files, work)
                 if self.kitchen_hub and self.kitchen_hub.has_pending(user):
-                    self.kitchen_hub.claim_pending(user)
+                    pending_state = self.kitchen_hub.claim_pending(user) or {}
+                    if pending_state.get("mode") == "ingest_inv":
+                        msg.pending_intent = "pantry_snapshot" if pending_state.get("replace") else "pantry"
             return msg
 
         async def original(msg, command):

@@ -300,7 +300,9 @@ def _parse_single_segment(seg: str) -> Optional[Dict[str, Any]]:
             if res:
                 return res
 
-    # 5. 纯短食材名（严格不含任何数词或量词字）
+    # 5. 纯短食材名：已知标准食材（如 五花肉/三文鱼/四季豆/千张）直接放行，避免被自带数词误杀
+    if is_known_food(s):
+        return _build(s, 1.0, "份")
     if (
         re.fullmatch(r"[\u4e00-\u9fa5]{2,5}", s)
         and not re.search(r"[半一二两三四五六七八九十百千万斤克两升把盒块条袋包瓶罐颗枚只个根]", s)
@@ -342,6 +344,26 @@ def parse_inventory_items(text: str) -> Optional[List[Dict[str, Any]]]:
     raw_parts = [p.strip() for p in re.split(r"[,，、;；\n]+", split_conj) if p.strip()]
     if not raw_parts:
         return None
+
+    # 跨标点合并“食材名 + 标点 + 纯量词数量”（如语音断句 “五花肉，一斤” -> “五花肉一斤”）
+    num_only = rf"(?:\d+(?:\.\d+)?|[零〇一二两俩三四五六七八九十百千万半点]+)"
+    pure_qty_re = re.compile(rf"^{num_only}\s*(?:斤\s*{num_only}\s*两|{_UNIT_PAT}半|{_UNIT_PAT}儿?)$", re.I)
+    merged_parts: List[str] = []
+    idx = 0
+    while idx < len(raw_parts):
+        cur = raw_parts[idx]
+        if (
+            idx + 1 < len(raw_parts)
+            and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z]{2,8}", cur)
+            and not pure_qty_re.fullmatch(cur)
+            and pure_qty_re.fullmatch(raw_parts[idx + 1])
+        ):
+            merged_parts.append(cur + raw_parts[idx + 1])
+            idx += 2
+            continue
+        merged_parts.append(cur)
+        idx += 1
+    raw_parts = merged_parts
 
     parsed: List[Dict[str, Any]] = []
     for seg in raw_parts:

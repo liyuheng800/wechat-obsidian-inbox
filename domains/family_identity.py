@@ -53,11 +53,18 @@ class FamilyIdentity:
             conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_family_primary
                 ON family_accounts(household_id,channel) WHERE owner=1""")
 
-    def resolve(self, uid: str, owner_uid: str, instance: str) -> Optional[Actor]:
-        if not uid or not owner_uid or not instance:
+    def resolve(self, uid: str, owner_uid: str, instance: str, *, bound_member_id: str = "") -> Optional[Actor]:
+        if not uid or not instance:
             return None
-        owner = uid == owner_uid
-        member = self.owner_id if owner else self.bindings.get(uid)
+        explicit_member = (bound_member_id or "").strip()
+        if explicit_member and explicit_member != self.owner_id:
+            owner = False
+            member = explicit_member
+        else:
+            if not owner_uid:
+                return None
+            owner = uid == owner_uid
+            member = self.owner_id if owner else self.bindings.get(uid)
         if not member:
             return None
         with self.db.tx() as conn:
@@ -80,6 +87,47 @@ class FamilyIdentity:
                 (self.hid, member, actor.channel, actor.account, int(owner), self.db.now_iso()),
             )
             return actor if self.valid(conn, actor) else None
+
+    def bind_member_account(self, member_id: str, uid: str, instance: str) -> Actor:
+        """动态绑定非主管理员成员的独立微信/渠道账号（用于 PWA 网页扫码或 --login-member 热生效）。"""
+        mid = (member_id or "").strip()
+        u = (uid or "").strip()
+        inst = (instance or "").strip()
+        if not mid or not u or not inst:
+            raise ValueError("绑定成员账号需要非空的 member_id、uid 和 instance")
+        if mid == self.owner_id:
+            return self.rebind_owner(u, inst)
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT role, age_group FROM members WHERE household_id=? AND id=?",
+                (self.hid, mid),
+            ).fetchone()
+            if not row or row["age_group"] == "child" or row["role"] not in ("co_admin", "member", "admin"):
+                raise ValueError(f"成员 {mid} 不存在或角色不支持绑定微信机器人（需设为 co_admin 或 member 且非儿童）")
+            actor = Actor(self.hid, mid, self.channel, digest(inst, u), False, role=row["role"])
+            conn.execute(
+                "DELETE FROM family_accounts WHERE household_id=? AND channel=? AND member_id=? AND owner=0",
+                (self.hid, self.channel, mid),
+            )
+            conn.execute(
+                """INSERT INTO family_accounts(household_id,member_id,channel,account,owner,bound_at)
+                   VALUES (?,?,?,?,0,?)""",
+                (self.hid, mid, self.channel, actor.account, self.db.now_iso()),
+            )
+            return actor
+
+    def unbind_member_account(self, member_id: str) -> bool:
+        """解除非主管理员成员的动态渠道账号绑定。"""
+        mid = (member_id or "").strip()
+        if not mid or mid == self.owner_id:
+            return False
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM family_accounts WHERE household_id=? AND channel=? AND member_id=? AND owner=0",
+                (self.hid, self.channel, mid),
+            )
+            return cur.rowcount > 0
 
     def _profile_allowed(self, conn, actor: Actor) -> bool:
         row = conn.execute(

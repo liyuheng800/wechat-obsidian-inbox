@@ -13,6 +13,7 @@ from ai_gateway.router import AdaptiveAIRouter
 from ai_gateway.usage import current_request
 from core.identity import SessionManager
 from core.jobs import JobRunner
+from core.observability import emit_obs_event, init_obs_logger
 from domains.identity import WEEKDAYS, IdentityService
 from domains.kitchen import KitchenService
 from domains.ledger import LedgerService
@@ -100,6 +101,7 @@ class KitchenHubController:
     ):
         self.vault_root = Path(vault_root).expanduser()
         self.db = Database(data_dir, vault_dir=self.vault_root)
+        self.obs_logger = init_obs_logger(self.db.data_dir / "logs")
         self.identity = IdentityService(self.db, household_cfg, members_cfg)
         self.ai = AdaptiveAIRouter(
             self.db,
@@ -270,10 +272,18 @@ class KitchenHubController:
                 self.web_server.start()
             except Exception as e:
                 log.warning("适老化菜单 Web 服务启动失败（端口可能被占用）：%s", e)
+                emit_obs_event("web.start_failed", level="ERROR", error=type(e).__name__)
+        emit_obs_event(
+            "hub.started",
+            web_enabled=self.web_enabled,
+            async_publish=self.async_publish,
+            household=self.identity.household_id,
+        )
 
     def stop_background_services(self) -> None:
         self.jobs.stop()
         self.web_server.stop()
+        emit_obs_event("hub.stopped", household=self.identity.household_id)
 
     def elder_url(self) -> str:
         return self.web_server.elder_menu_url()
@@ -317,20 +327,39 @@ class KitchenHubController:
         """
         签发 60 秒一次性 PWA Magic Ticket 链接：
         - 成人私密角色（admin / co_admin）仅能为自己签发，严禁通过委托票据冒充其他成人的私密账号；
-        - 管理员可委托签发非私密角色（elder 老人 / helper 帮手）的一次性入口。
+        - 管理员可委托签发任意非私密角色（elder 老人 / helper 帮手）的一次性入口。
         """
+        members_list = self.identity.list_members()
+        members_by_id = {m.id: m for m in members_list}
         target_member = actor_member
         target_role = actor_role if actor_role in ("admin", "co_admin") else "elder"
         hint = (target_hint or "").strip()
         if actor_role == "admin" and hint:
-            if any(k in hint for k in ("奶奶", "爷爷", "老人", "elder")):
-                target_member, target_role = "grandma", "elder"
+            # 优先精确匹配家庭成员表中的真实成员（按 id 或显示名）
+            matched = next(
+                (m for m in members_list if m.id == hint or m.display_name == hint or (len(hint) >= 2 and hint in m.display_name)),
+                None,
+            )
+            if matched:
+                if matched.role in ("admin", "co_admin") and matched.id != actor_member:
+                    raise PermissionError("安全策略限制：不可代签其他成人的私密账号入口，请让对方使用本人微信发送 /打开app 获取专属入口。")
+                if matched.role == "helper":
+                    target_member, target_role = matched.id, "helper"
+                elif matched.role == "elder" or matched.age_group == "elder":
+                    target_member, target_role = matched.id, "elder"
+                else:
+                    target_member, target_role = matched.id, "helper"
+            elif any(k in hint for k in ("奶奶", "爷爷", "老人", "elder")):
+                elder_m = next((m for m in members_list if m.role == "elder" or m.age_group == "elder"), None)
+                target_member, target_role = (elder_m.id if elder_m else "grandma"), "elder"
             elif any(k in hint for k in ("帮手", "保姆", "阿姨", "helper")):
-                target_member, target_role = "helper", "helper"
+                helper_m = next((m for m in members_list if m.role == "helper"), None)
+                target_member, target_role = (helper_m.id if helper_m else "helper"), "helper"
             elif any(k in hint for k in ("老婆", "妻子", "wife")):
                 raise PermissionError("安全策略限制：不可代签其他成人的私密账号入口，请让对方使用本人微信发送 /打开app 获取专属入口。")
+        disp = members_by_id[target_member].display_name if target_member in members_by_id else target_member
         info = self.sessions.issue_magic_ticket(
-            target_member, target_role, device_label=f"{target_member} 的手机", ticket_ttl_seconds=60
+            target_member, target_role, device_label=disp, ticket_ttl_seconds=60
         )
         return self.web_server.build_ticket_url(info["ticket"])
 

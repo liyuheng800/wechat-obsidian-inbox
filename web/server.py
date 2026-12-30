@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html as html_lib
 import json
 import logging
 import mimetypes
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import parse_qs, unquote, urlparse
 
-from core.identity import SessionManager, SessionPrincipal
+from core.identity import SessionManager, SessionPrincipal, parse_device_ua
 from core.observability import GLOBAL_METRICS, build_healthz_payload, new_trace_id
 from domains.recipe_visuals import recipe_slug
 from elder_delivery.web_server import LOOPBACK_HOSTS, render_elder_menu_html
@@ -33,6 +34,77 @@ log = logging.getLogger("kb-bot")
 
 SESSION_COOKIE_NAME = "fhub_session"
 MAX_JSON_BODY_BYTES = 16 * 1024 * 1024  # 允许用户上传 12MB 实拍图（含 base64 开销）
+
+
+def _local_qr_data_url(content: str) -> str:
+    """使用纯 Python qrcode 库本机离线生成 PNG Data URL，零第三方网络依赖。"""
+    try:
+        import io
+        import qrcode
+        from qrcode.image.pure import PyPNGImage
+        buf = io.BytesIO()
+        qrcode.make(content, image_factory=PyPNGImage, box_size=7, border=3).save(buf)
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return ""
+
+
+def _render_ticket_confirm_html(
+    household_name: str,
+    member_name: str,
+    role: str,
+    device_hint: str,
+    remaining_seconds: int,
+    ticket: str,
+    *,
+    error_msg: str = "",
+) -> str:
+    """防微信复制/预抓取误烧的二步登录确认页：GET 绝不消费一次性票据，点击按钮发起 POST 才完成登录。"""
+    role_cn = {"admin": "家庭管理员", "co_admin": "共同管理", "elder": "长辈做饭端", "helper": "帮手端"}.get(role, role)
+    hh = html_lib.escape(household_name or "家庭管家")
+    mn = html_lib.escape(member_name or "")
+    dh = html_lib.escape(device_hint or "")
+    err = html_lib.escape(error_msg or "")
+    tk = html_lib.escape(ticket or "")
+    if err:
+        body_html = f"""
+        <div class="icon">⚠️</div>
+        <h1>登录链接已失效</h1>
+        <p class="desc">{err}</p>
+        <p class="hint">请让家庭管理员重新生成扫码入口，或自己在微信发送 <code>/打开app</code> 获取新链接。</p>
+        """
+    else:
+        body_html = f"""
+        <div class="icon">🏡</div>
+        <h1>{hh}</h1>
+        <p class="desc">即将以 <strong>{mn}（{html_lib.escape(role_cn)}）</strong> 身份登录此设备</p>
+        <div class="meta">当前识别设备：{dh}<br>此安全链接剩余有效时间：约 {max(1, int(remaining_seconds))} 秒</div>
+        <form method="POST" action="/auth/ticket/{tk}">
+          <button type="submit" class="btn">确认在此设备登录</button>
+        </form>
+        <p class="hint">若您只是复制链接转发给家人，请勿点击上方按钮，链接不会被消耗。</p>
+        """
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>{hh} · 设备安全登录</title>
+<style>
+  body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F4F6F5;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#1F2937;padding:20px;box-sizing:border-box}}
+  .card{{width:100%;max-width:400px;background:#fff;border-radius:20px;padding:28px 22px;box-shadow:0 10px 30px rgba(0,0,0,.08);text-align:center}}
+  .icon{{font-size:44px;margin-bottom:8px}}
+  h1{{margin:0 0 10px;font-size:22px;color:#176B45}}
+  .desc{{margin:0 0 14px;font-size:16px;line-height:1.5}}
+  .meta{{background:#ECFDF5;color:#065F46;border-radius:12px;padding:12px;font-size:13px;line-height:1.6;margin-bottom:20px}}
+  .btn{{width:100%;padding:14px 18px;border:none;border-radius:12px;background:#176B45;color:#fff;font-size:17px;font-weight:700;cursor:pointer}}
+  .btn:active{{opacity:.9}}
+  .hint{{margin:14px 0 0;font-size:12px;color:#6B7280;line-height:1.5}}
+  code{{background:#F3F4F6;padding:2px 6px;border-radius:6px}}
+</style>
+</head>
+<body><div class="card">{body_html}</div></body>
+</html>"""
 
 
 class FamilyPWAServer:
@@ -92,6 +164,8 @@ class FamilyPWAServer:
         self.study = study
         self.family_store = family_store
         self.draft_executor = draft_executor
+        self.weixin_bind_manager: Any = None
+        self.weixin_data_dir: Optional[Path] = (db.data_dir if db is not None and hasattr(db, "data_dir") else None)
         self.rate_limiter = RateLimiter(default_limit=rate_limit_per_min, window_seconds=60.0)
         self.auth_rate_limit = int(auth_rate_limit_per_min)
         self.max_workers = max(4, int(max_workers))
@@ -317,38 +391,32 @@ class FamilyPWAServer:
                     body = GLOBAL_METRICS.render_prometheus(db=outer.db).encode("utf-8")
                     return self._send_bytes(200, "text/plain; version=0.0.4; charset=utf-8", body)
 
-                # ── 1. 一次性 Magic Ticket 兑换 Cookie ──
+                # ── 1. 一次性 Magic Ticket 防误烧确认页（GET 绝不消费票据，彻底防微信复制/预抓取误烧） ──
                 m_ticket = re.fullmatch(r"/auth/ticket/([A-Za-z0-9_\-]+)", path)
                 if m_ticket:
                     if not self._check_rate_limit("auth_ticket", limit=outer.auth_rate_limit):
                         return
                     if not outer.sessions:
                         return self._send_json(503, {"error": "会话服务未启用"})
-                    principal = outer.sessions.redeem_magic_ticket(m_ticket.group(1))
-                    if not principal:
-                        return self._send_json(401, {"error": "一次性登录票据无效、已过期或已被使用"})
-                    outer.sessions.log_audit(
-                        principal.member_id, principal.role, "pwa", "ticket_redeem", 302,
-                        detail=f"签发设备会话 {principal.device_label}",
+                    raw_ticket = m_ticket.group(1)
+                    peek = outer.sessions.peek_magic_ticket(raw_ticket)
+                    ua_hint = parse_device_ua(self.headers.get("User-Agent") or "", is_internal=self._is_internal())
+                    hh_name = outer.household_name_getter()
+                    if not peek:
+                        html_err = _render_ticket_confirm_html(
+                            hh_name, "", "", ua_hint, 0, raw_ticket,
+                            error_msg="该一次性登录链接无效、已超过 60 秒有效期，或已在另一台设备完成登录。",
+                        )
+                        return self._send_bytes(401, "text/html; charset=utf-8", html_err.encode("utf-8"), cache_control="no-store")
+                    m_name = peek["member_id"]
+                    if outer.controller:
+                        m_obj = outer.controller.identity.members_map().get(peek["member_id"])
+                        if m_obj:
+                            m_name = m_obj.display_name
+                    html_ok = _render_ticket_confirm_html(
+                        hh_name, m_name, peek["role"], ua_hint, peek["remaining_seconds"], raw_ticket,
                     )
-                    max_age = 7 * 86400 if principal.role == "helper" else 30 * 86400
-                    cookie_parts = [
-                        f"{SESSION_COOKIE_NAME}={principal.session_id}",
-                        "Path=/",
-                        f"Max-Age={max_age}",
-                        "HttpOnly",
-                        "SameSite=Strict",
-                    ]
-                    if self._is_https_request():
-                        cookie_parts.append("Secure")
-                    self.send_response(302)
-                    self.send_header("Set-Cookie", "; ".join(cookie_parts))
-                    self.send_header("Location", "/app")
-                    self.send_header("Cache-Control", "no-store")
-                    self._send_sec_headers()
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
+                    return self._send_bytes(200, "text/html; charset=utf-8", html_ok.encode("utf-8"), cache_control="no-store")
 
                 # ── 2. PWA 前端静态壳 ──
                 if path in ("/", "/app", "/app/"):
@@ -388,6 +456,52 @@ class FamilyPWAServer:
                 parsed = urlparse(self.path)
                 path = unquote(parsed.path)
                 GLOBAL_METRICS.inc("http_requests_total", method="POST")
+
+                # ── 二步登录真正消费一次性 Magic Ticket（仅 POST 消费，自动识别设备 UA） ──
+                m_ticket = re.fullmatch(r"/auth/ticket/([A-Za-z0-9_\-]+)", path)
+                if m_ticket:
+                    if not self._check_rate_limit("auth_ticket", limit=outer.auth_rate_limit):
+                        return
+                    if not outer.sessions:
+                        return self._send_json(503, {"error": "会话服务未启用"})
+                    # 读取并消费可能存在的表单体（保持连接整洁）
+                    clen = int(self.headers.get("Content-Length") or 0)
+                    if 0 < clen <= 4096:
+                        try:
+                            self.rfile.read(clen)
+                        except Exception:
+                            pass
+                    ua_hint = parse_device_ua(self.headers.get("User-Agent") or "", is_internal=self._is_internal())
+                    principal = outer.sessions.redeem_magic_ticket(m_ticket.group(1), user_agent_hint=ua_hint)
+                    if not principal:
+                        return self._send_json(401, {"error": "一次性登录票据无效、已过期或已被使用"})
+                    outer.sessions.log_audit(
+                        principal.member_id, principal.role, "pwa", "ticket_redeem", 302,
+                        detail=f"签发设备会话 {principal.device_label}",
+                    )
+                    try:
+                        exp_dt = datetime.fromisoformat(principal.expires_at)
+                        max_age = max(3600, int((exp_dt - datetime.now()).total_seconds()))
+                    except Exception:
+                        max_age = 7 * 86400 if principal.role == "helper" else 30 * 86400
+                    cookie_parts = [
+                        f"{SESSION_COOKIE_NAME}={principal.session_id}",
+                        "Path=/",
+                        f"Max-Age={max_age}",
+                        "HttpOnly",
+                        "SameSite=Strict",
+                    ]
+                    if self._is_https_request():
+                        cookie_parts.append("Secure")
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", "; ".join(cookie_parts))
+                    self.send_header("Location", "/app")
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_sec_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
                 if not path.startswith("/api/"):
                     return self._send_json(404, {"error": "Not Found"})
                 if not self._check_rate_limit("api_write"):
@@ -421,6 +535,23 @@ class FamilyPWAServer:
                             log.warning("PWA 删除学习任务后投影 Obsidian 失败")
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "delete_study", 200 if deleted_day else 404)
                     return self._send_json(200 if deleted_day else 404, {"ok": bool(deleted_day)})
+                m_mem = re.fullmatch(r"/api/admin/members/([A-Za-z0-9_\-]+)", path)
+                if m_mem:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_delete_member")
+                    if not p:
+                        return
+                    target_id = m_mem.group(1)
+                    ok, msg = outer.controller.identity.remove_member(target_id)
+                    if ok:
+                        outer.sessions.revoke_member_sessions(target_id)
+                        if outer.weixin_data_dir:
+                            try:
+                                from weixin_channel import unbind_member_weixin
+                                unbind_member_weixin(outer.weixin_data_dir, target_id)
+                            except Exception:
+                                pass
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_delete_member", 200 if ok else 400, detail=target_id)
+                    return self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
                 return self._send_json(404, {"error": "Not Found"})
 
             # ────────────────── REST API GET 分发 ──────────────────
@@ -443,6 +574,7 @@ class FamilyPWAServer:
                         "household_id": p.household_id,
                         "household_name": outer.household_name_getter(),
                         "device_label": p.device_label,
+                        "device_id": p.device_id,
                         "is_internal": self._is_internal(),
                     })
 
@@ -609,9 +741,19 @@ class FamilyPWAServer:
                     p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_list_members")
                     if not p:
                         return
+                    wx_map: Dict[str, Dict[str, Any]] = {}
+                    if outer.weixin_data_dir:
+                        try:
+                            from weixin_channel import list_member_weixin_accounts
+                            owner_id = getattr(outer.controller, "owner_member_id", "me") if outer.controller else "me"
+                            for a in list_member_weixin_accounts(outer.weixin_data_dir, outer.status_file, owner_member_id=owner_id):
+                                wx_map[a["member_id"]] = a
+                        except Exception:
+                            pass
                     members = []
                     if outer.controller:
                         for m in outer.controller.identity.list_members():
+                            wx_info = wx_map.get(m.id) or {}
                             members.append({
                                 "id": m.id,
                                 "display_name": m.display_name,
@@ -621,8 +763,40 @@ class FamilyPWAServer:
                                 "dietary_notes": m.dietary_notes,
                                 "allergies": list(m.allergies),
                                 "avoid_spicy": m.avoid_spicy,
+                                "weixin_bound": bool(wx_info.get("bound") or m.weixin_uid),
+                                "weixin_state": str(wx_info.get("state") or ("bound" if m.weixin_uid else "unbound")),
+                                "weixin_is_primary": bool(wx_info.get("is_primary", False)),
                             })
-                    return self._send_json(200, {"members": members})
+                    return self._send_json(200, {
+                        "members": members,
+                        "weixin_qr_supported": outer.weixin_bind_manager is not None,
+                    })
+
+                if path == "/api/admin/weixin/accounts":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_weixin_accounts")
+                    if not p:
+                        return
+                    accounts = []
+                    if outer.weixin_data_dir:
+                        try:
+                            from weixin_channel import list_member_weixin_accounts
+                            owner_id = getattr(outer.controller, "owner_member_id", "me") if outer.controller else "me"
+                            accounts = list_member_weixin_accounts(outer.weixin_data_dir, outer.status_file, owner_member_id=owner_id)
+                        except Exception:
+                            pass
+                    return self._send_json(200, {"accounts": accounts, "qr_supported": outer.weixin_bind_manager is not None})
+
+                m_wxb = re.fullmatch(r"/api/admin/weixin/bind/([A-Za-z0-9_\-]+)", path)
+                if m_wxb:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_weixin_bind_status")
+                    if not p:
+                        return
+                    if not outer.weixin_bind_manager:
+                        return self._send_json(503, {"error": "当前通道未启用微信网页扫码绑定"})
+                    st = outer.weixin_bind_manager.get_status(m_wxb.group(1))
+                    if not st:
+                        return self._send_json(404, {"error": "绑定会话不存在或已超时"})
+                    return self._send_json(200, st)
 
                 if path == "/api/admin/schedule":
                     p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_get_schedule")
@@ -635,8 +809,15 @@ class FamilyPWAServer:
                     p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_list_devices")
                     if not p:
                         return
+                    mem_names = {}
+                    if outer.controller:
+                        mem_names = {m.id: m.display_name for m in outer.controller.identity.list_members()}
+                    sessions_list = outer.sessions.list_sessions(current_device_id=p.device_id)
+                    for s in sessions_list:
+                        s["member_name"] = mem_names.get(s["member_id"], s["member_id"])
                     return self._send_json(200, {
-                        "sessions": outer.sessions.list_sessions(),
+                        "current_device_id": p.device_id,
+                        "sessions": sessions_list,
                         "helper_scopes": outer.sessions.get_helper_scopes(),
                     })
 
@@ -649,15 +830,28 @@ class FamilyPWAServer:
                     recent_jobs = outer.controller.jobs.list_jobs(limit=20) if outer.controller and hasattr(outer.controller, "jobs") else []
                     usd_spend = 0.0
                     usd_budget = 90.0
+                    ai_runtime = {}
                     if outer.controller and hasattr(outer.controller, "ai"):
                         usd_spend = outer.controller.ai.usage.monthly_spend(currency="USD")
                         usd_budget = float(outer.controller.ai.policy.get("monthly_budget_usd", 90.0) or 90.0)
+                        if hasattr(outer.controller.ai, "runtime_mode_summary"):
+                            ai_runtime = outer.controller.ai.runtime_mode_summary()
+                    wx_accounts = []
+                    if outer.weixin_data_dir:
+                        try:
+                            from weixin_channel import list_member_weixin_accounts
+                            owner_id = getattr(outer.controller, "owner_member_id", "me") if outer.controller else "me"
+                            wx_accounts = list_member_weixin_accounts(outer.weixin_data_dir, outer.status_file, owner_member_id=owner_id)
+                        except Exception:
+                            pass
                     return self._send_json(200, {
                         "health": health,
                         "jobs": jobs_stats,
                         "recent_jobs": recent_jobs,
                         "usd_spend": round(usd_spend, 6),
                         "usd_budget": usd_budget,
+                        "ai_runtime": ai_runtime,
+                        "weixin_accounts": wx_accounts,
                     })
 
                 if path == "/api/ops/traces":
@@ -703,6 +897,19 @@ class FamilyPWAServer:
                     else:
                         outer.family_store.cancel_pending_for_pwa(draft_id, p.member_id, p.role, datetime.now())
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "draft_approve", 200, detail=draft_id)
+                    return self._send_json(200, {"ok": True, "message": msg})
+
+                if path == "/api/kitchen/generate":
+                    p = self._require_auth(roles={"admin", "co_admin"}, action_name="kitchen_generate")
+                    if not p:
+                        return
+                    week_hint = str(body.get("week_hint") or "").strip()
+                    extra_note = str(body.get("extra_note") or "").strip()
+                    note_arg = " ".join(x for x in (week_hint, extra_note) if x).strip()
+                    msg = outer._run_coro(
+                        outer.controller.kitchen.generate_weekly_menu(extra_note=note_arg)
+                    )
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "kitchen_generate", 200, detail=week_hint or "current")
                     return self._send_json(200, {"ok": True, "message": msg})
 
                 if path == "/api/kitchen/swap":
@@ -940,6 +1147,18 @@ class FamilyPWAServer:
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_revoke_device", 200 if ok else 404, detail=m_rev.group(1)[:8])
                     return self._send_json(200 if ok else 404, {"ok": ok})
 
+                m_ren = re.fullmatch(r"/api/admin/devices/([A-Za-z0-9_\-]+)/rename", path)
+                if m_ren:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_rename_device")
+                    if not p:
+                        return
+                    new_label = str(body.get("device_label") or "").strip()
+                    if not new_label:
+                        return self._send_json(400, {"error": "设备名称不能为空"})
+                    ok = outer.sessions.rename_session(m_ren.group(1), new_label)
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_rename_device", 200 if ok else 404, detail=new_label[:32])
+                    return self._send_json(200 if ok else 404, {"ok": ok, "device_label": new_label[:64]})
+
                 if path == "/api/admin/helper/scopes":
                     p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_helper_scopes")
                     if not p:
@@ -954,24 +1173,111 @@ class FamilyPWAServer:
                         return
                     member_id = str(body.get("member_id") or "helper").strip()
                     role = str(body.get("role") or "helper").strip()
-                    # 安全边界：委托票据仅允许签发非私密角色 (elder/helper)，禁止代签其他成人私密账号
-                    if role not in ("elder", "helper"):
+                    # 安全边界：
+                    # 1. elder / helper 非私密角色可直接由管理员在本机内网签发；
+                    # 2. co_admin 仅当该成员尚无私密账目且未绑微信（全新首次面对面纯 PWA 激活）时允许本机签发一次；
+                    #    已有私账或已绑微信的 co_admin 严禁管理员代签，必须由本人微信发 /打开app 登录；
+                    # 3. 永远禁止代签 admin。
+                    if role == "co_admin":
+                        has_private = False
+                        has_wx = False
+                        if outer.controller:
+                            m_obj = outer.controller.identity.members_map().get(member_id)
+                            if not m_obj or m_obj.role != "co_admin":
+                                return self._send_json(400, {"error": "目标成员不存在或未设为共同管理员(co_admin)"})
+                            has_wx = bool(m_obj.weixin_uid)
+                        if outer.db:
+                            with outer.db.read() as conn:
+                                r_priv = conn.execute(
+                                    "SELECT 1 FROM ledger_records_v3 WHERE household_id=? AND member_id=? AND shared=0 AND active=1 LIMIT 1",
+                                    (p.household_id, member_id),
+                                ).fetchone()
+                                has_private = bool(r_priv)
+                        if has_private or has_wx:
+                            outer.sessions.log_audit(
+                                p.member_id, p.role, "pwa", "admin_issue_ticket_denied", 403,
+                                detail=f"禁止代签已激活成人私密账号 {member_id}:{role}",
+                            )
+                            return self._send_json(403, {
+                                "error": "安全保护：该共同管理员已绑定微信或已有个人私账，请由对方本人在微信发送 /打开app 登录，管理员不可代签。"
+                            })
+                    elif role not in ("elder", "helper"):
                         outer.sessions.log_audit(
                             p.member_id, p.role, "pwa", "admin_issue_ticket_denied", 403,
-                            detail=f"禁止代签成人私密账号 {member_id}:{role}",
+                            detail=f"禁止代签角色 {member_id}:{role}",
                         )
-                        return self._send_json(403, {"error": "安全限制：委托票据仅支持签发 elder/helper 角色，成人请通过本人微信 /打开app 登录"})
-                    label = str(body.get("device_label") or f"{member_id} 手机").strip()
+                        return self._send_json(403, {"error": "安全限制：仅支持为老人(elder)、帮手(helper)或未激活的共同管理员(co_admin)签发首次扫码入口"})
+                    m_display = member_id
+                    if outer.controller:
+                        m_obj = outer.controller.identity.members_map().get(member_id)
+                        if m_obj:
+                            m_display = m_obj.display_name
+                    label = str(body.get("device_label") or m_display).strip()
                     ttl = int(body.get("ttl_seconds") or 60)
-                    info = outer.sessions.issue_magic_ticket(member_id, role, device_label=label, ticket_ttl_seconds=ttl)
+                    sess_days = int(body.get("session_ttl_days") or 0)
+                    info = outer.sessions.issue_magic_ticket(
+                        member_id, role, device_label=label, ticket_ttl_seconds=ttl, session_ttl_days=sess_days,
+                    )
+                    full_url = outer.build_ticket_url(info["ticket"])
                     outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_issue_ticket", 200, detail=f"{member_id}:{role}")
                     return self._send_json(200, {
                         "ok": True,
                         "ticket": info["ticket"],
+                        "member_id": member_id,
+                        "member_name": m_display,
+                        "role": role,
                         "path": f"/auth/ticket/{info['ticket']}",
-                        "url": outer.build_ticket_url(info["ticket"]),
+                        "url": full_url,
+                        "qr_data_url": _local_qr_data_url(full_url),
                         "expires_at": info["expires_at"],
                     })
+
+                if path == "/api/admin/weixin/bind/start":
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_weixin_bind_start")
+                    if not p:
+                        return
+                    if not outer.weixin_bind_manager:
+                        return self._send_json(503, {"error": "当前未运行普通微信通道，不支持网页扫码绑定"})
+                    member_id = str(body.get("member_id") or "").strip()
+                    if not member_id:
+                        return self._send_json(400, {"error": "缺少 member_id"})
+                    m_obj = outer.controller.identity.members_map().get(member_id) if outer.controller else None
+                    if not m_obj or m_obj.age_group == "child" or m_obj.role not in ("co_admin", "member", "admin"):
+                        return self._send_json(400, {"error": "仅支持为成年共同管理员(co_admin)或成年成员绑定独立微信机器人"})
+                    try:
+                        res = outer.weixin_bind_manager.start_bind(member_id, m_obj.display_name)
+                    except Exception as exc:
+                        return self._send_json(502, {"error": f"获取微信绑定二维码失败：{exc}"})
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_weixin_bind_start", 200, detail=member_id)
+                    return self._send_json(200, res)
+
+                m_wxv = re.fullmatch(r"/api/admin/weixin/bind/([A-Za-z0-9_\-]+)/verify", path)
+                if m_wxv:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_weixin_bind_verify")
+                    if not p:
+                        return
+                    if not outer.weixin_bind_manager:
+                        return self._send_json(503, {"error": "微信绑定服务未启用"})
+                    ok = outer.weixin_bind_manager.submit_verify_code(m_wxv.group(1), str(body.get("code") or ""))
+                    return self._send_json(200 if ok else 400, {"ok": ok, "message": "验证码已提交" if ok else "当前无需验证码或会话已失效"})
+
+                m_wxu = re.fullmatch(r"/api/admin/weixin/([A-Za-z0-9_\-]+)/unbind", path)
+                if m_wxu:
+                    p = self._require_auth(roles={"admin"}, internal_only=True, action_name="admin_weixin_unbind")
+                    if not p:
+                        return
+                    target_id = m_wxu.group(1)
+                    owner_id = getattr(outer.controller, "owner_member_id", "me") if outer.controller else "me"
+                    if target_id == owner_id:
+                        return self._send_json(400, {"error": "主管理员微信不可在此解绑，如需换绑请使用 --login 或 --rebind-owner"})
+                    ok = False
+                    if outer.weixin_data_dir:
+                        from weixin_channel import unbind_member_weixin
+                        ok = unbind_member_weixin(outer.weixin_data_dir, target_id)
+                    if outer.controller:
+                        outer.controller.identity.set_member_weixin_uid(target_id, "")
+                    outer.sessions.log_audit(p.member_id, p.role, "pwa", "admin_weixin_unbind", 200, detail=target_id)
+                    return self._send_json(200, {"ok": True, "removed_file": ok})
 
                 m_retry = re.fullmatch(r"/api/ops/jobs/(\d+)/retry", path)
                 if m_retry:

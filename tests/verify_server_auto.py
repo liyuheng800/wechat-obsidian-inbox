@@ -169,14 +169,18 @@ def check_local_models(cfg_path: Path) -> List[Tuple[str, bool, str]]:
         results.append(_fail("Ollama 服务探活", f"无法连接 {base}/api/tags：{exc}"))
         return results
 
-    # 2. 发起一次真实本地结构化文本推理（确认零报错且响应可控）
+    # Ollama 将思考和 JSON 正文一起计入 num_predict；默认关闭 think 并将上限设为 1024，与生产保持完全一致。
+    probe_options = {"temperature": 0.0, "num_predict": 1024}
+
+    # 2. 发起一次真实本地结构化文本推理（与生产一致关闭 think，校验耗时可控）
     try:
         t0 = time.perf_counter()
         payload = {
             "model": model,
             "stream": False,
+            "think": False,
             "format": "json",
-            "options": {"temperature": 0.0, "num_predict": 64},
+            "options": probe_options,
             "messages": [
                 {"role": "system", "content": "只输出JSON：{\"ok\": true, \"item\": \"西红柿\"}"},
                 {"role": "user", "content": "西红柿2个"},
@@ -188,17 +192,68 @@ def check_local_models(cfg_path: Path) -> List[Tuple[str, bool, str]]:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(req, timeout=60) as resp:
+        with opener.open(req, timeout=30) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         content = ((body.get("message") or {}).get("content") or "").strip()
         parsed = json.loads(content)
         if isinstance(parsed, dict):
-            results.append(_ok("Ollama 真实文本 JSON 推理", f"{model} 返回合法 JSON，耗时 {elapsed_ms:.0f}ms"))
+            results.append(_ok("Ollama 真实文本 JSON 推理(think=false)", f"{model} 返回合法 JSON，耗时 {elapsed_ms:.0f}ms"))
         else:
-            results.append(_fail("Ollama 真实文本 JSON 推理", f"返回非 JSON 对象：{content[:120]}"))
+            results.append(_fail("Ollama 真实文本 JSON 推理(think=false)", f"返回非 JSON 对象：{content[:120]}"))
     except Exception as exc:
-        results.append(_fail("Ollama 真实文本 JSON 推理", f"推理失败：{exc}"))
+        results.append(_fail("Ollama 真实文本 JSON 推理(think=false)", f"推理失败：{exc}"))
+
+    # 2.5 模拟真实生产业务 Schema（食材/学习结构化提取）确保生产超时内稳定返回
+    try:
+        t0 = time.perf_counter()
+        biz_schema = {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string"},
+                "inventory_items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "quantity": {"type": "number"},
+                            "unit": {"type": "string"},
+                        },
+                        "required": ["name", "quantity", "unit"],
+                    },
+                },
+                "confidence": {"type": "number"},
+            },
+            "required": ["domain", "inventory_items", "confidence"],
+        }
+        biz_payload = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "format": biz_schema,
+            "options": probe_options,
+            "messages": [
+                {"role": "system", "content": "提取用户补充或购买的食材列表，严格按 JSON Schema 输出。"},
+                {"role": "user", "content": "补充两瓶酸奶，一块猪肉冻，一包杂粮饭团儿"},
+            ],
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(biz_payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=30) as resp:
+            b_body = json.loads(resp.read().decode("utf-8"))
+        b_ms = (time.perf_counter() - t0) * 1000.0
+        b_parsed = json.loads(((b_body.get("message") or {}).get("content") or "").strip())
+        if isinstance(b_parsed, dict) and isinstance(b_parsed.get("inventory_items"), list) and b_parsed["inventory_items"]:
+            results.append(_ok("Ollama 生产业务 Schema 推理", f"成功提取 {len(b_parsed['inventory_items'])} 项食材，耗时 {b_ms:.0f}ms"))
+        else:
+            results.append(_warn("Ollama 生产业务 Schema 推理", f"返回结构可解析但列表为空({b_ms:.0f}ms)：{str(b_parsed)[:120]}"))
+    except Exception as exc:
+        results.append(_fail("Ollama 生产业务 Schema 推理", f"推理失败：{exc}"))
 
     # 3. 发起一次真实本地多模态 Vision 推理（用 PIL 生成测试图）
     try:
@@ -215,8 +270,9 @@ def check_local_models(cfg_path: Path) -> List[Tuple[str, bool, str]]:
         v_payload = {
             "model": model,
             "stream": False,
+            "think": False,
             "format": "json",
-            "options": {"temperature": 0.0, "num_predict": 64},
+            "options": probe_options,
             "messages": [
                 {"role": "system", "content": "识别图片文字并输出 JSON: {\"text\": \"...\"}"},
                 {"role": "user", "content": "请读出图片文字", "images": [b64_img]},
@@ -228,16 +284,16 @@ def check_local_models(cfg_path: Path) -> List[Tuple[str, bool, str]]:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(req, timeout=90) as resp:
+        with opener.open(req, timeout=60) as resp:
             v_body = json.loads(resp.read().decode("utf-8"))
         v_ms = (time.perf_counter() - t0) * 1000.0
         v_txt = ((v_body.get("message") or {}).get("content") or "").strip()
         if "tomato" in v_txt.lower() or "2" in v_txt:
-            results.append(_ok("Ollama 真实 Vision 多模态推理", f"{model} 成功识别图片文本，耗时 {v_ms:.0f}ms"))
+            results.append(_ok("Ollama 真实 Vision 多模态推理(think=false)", f"{model} 成功识别图片文本，耗时 {v_ms:.0f}ms"))
         else:
-            results.append(_warn("Ollama 真实 Vision 多模态推理", f"接口已返回({v_ms:.0f}ms)但内容需人工核对：{v_txt[:100]}"))
+            results.append(_warn("Ollama 真实 Vision 多模态推理(think=false)", f"接口已返回({v_ms:.0f}ms)但内容需人工核对：{v_txt[:100]}"))
     except Exception as exc:
-        results.append(_fail("Ollama 真实 Vision 多模态推理", f"视觉推理失败：{exc}"))
+        results.append(_fail("Ollama 真实 Vision 多模态推理(think=false)", f"视觉推理失败：{exc}"))
 
     # 4. 检查本地 Whisper 模型配置
     fa = cfg.get("family_assistant") or {}
@@ -322,11 +378,12 @@ def check_live_web(cfg_path: Path, port_override: int = 0) -> List[Tuple[str, bo
         else:
             results.append(_fail("GET /api/me 未登录拦截", f"期望 401，实际 {e.code}"))
 
-    # 4. 校验公网 Funnel URL（如已配置）拒绝访问 /metrics
+    # 4. 用与机器人一致的受信根证书校验 Funnel 的 HTTPS 健康接口。
     pub_url = str(mp.get("public_base_url") or "").strip().rstrip("/")
     if pub_url.startswith("https://") and "填" not in pub_url:
         try:
-            with urllib.request.urlopen(f"{pub_url}/healthz", timeout=10) as resp:
+            from bot import SSL_CTX
+            with urllib.request.urlopen(f"{pub_url}/healthz", timeout=10, context=SSL_CTX) as resp:
                 if resp.status == 200:
                     results.append(_ok("公网 Funnel /healthz", f"{pub_url}/healthz 可达 (200)"))
         except Exception as exc:

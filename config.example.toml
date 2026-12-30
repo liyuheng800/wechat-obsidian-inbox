@@ -203,6 +203,9 @@ price_version = "2026-v31"
 enabled = true
 endpoint = "http://127.0.0.1:11434/api/chat"
 model = "qwen3-vl:4b"
+think = false       # 关闭 Qwen3/Qwen3-VL 长思维链，将本地结构化 JSON 响应从 25s+ 降至数秒
+num_predict = 1024  # 结构化输出 token 上限
+timeout_seconds = 60
 keep_alive = "5m"   # 空闲 5 分钟自动释放 Mac mini 统一内存
 
 [ai.gemini_cli]

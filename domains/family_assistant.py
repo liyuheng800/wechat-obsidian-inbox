@@ -63,6 +63,7 @@ class Incoming:
     media: bool = False
     legacy: bool = False
     uncertain: bool = False
+    pending_intent: str = ""
 
 
 class FamilyAssistant:
@@ -135,8 +136,8 @@ class FamilyAssistant:
         self.store.receive(actor, pwa_source, "pwa", now)
         return self._commit(actor, pwa_source, actions, now, draft=draft)
 
-    async def dispatch(self, uid, owner, instance, mid, modality, now, load, legacy, reply):
-        actor = self.identity.resolve(uid, owner, instance)
+    async def dispatch(self, uid, owner, instance, mid, modality, now, load, legacy, reply, *, bound_member_id: str = ""):
+        actor = self.identity.resolve(uid, owner, instance, bound_member_id=bound_member_id)
         if not actor or not mid:
             self.store.audit("unbound" if not actor else "missing_id")
             if actor:
@@ -153,7 +154,9 @@ class FamilyAssistant:
                     msg = await load(Path(tmp))
                     if msg.origin:
                         self.store.update_voice(source, msg.origin)
-                    result = await self._route(actor, source, row["request_id"], received, now, msg, legacy)
+                    result = await self._route(
+                        actor, source, row["request_id"], received, now, msg, legacy, progress_reply=reply
+                    )
                 except PermissionError:
                     self.store.audit("denied", row["request_id"])
                     with self.db.tx() as conn:
@@ -182,7 +185,18 @@ class FamilyAssistant:
                 path.chmod(0o600)
                 path.replace(dest)
 
-    async def _route(self, actor: Actor, source: str, trace: str, received: datetime, now: datetime, msg: Incoming, legacy):
+    async def _route(
+        self,
+        actor: Actor,
+        source: str,
+        trace: str,
+        received: datetime,
+        now: datetime,
+        msg: Incoming,
+        legacy,
+        *,
+        progress_reply=None,
+    ):
         text = msg.text.strip().replace("／", "/")
         simple = text.rstrip("。！？!? ").strip()
 
@@ -210,6 +224,14 @@ class FamilyAssistant:
             # 厨房命令直接透传经 family_assistant.bindings 验权后的 actor，避免再查 members.weixin_uid 失配
             if kitchen and self.hub:
                 effective_cmd = command or text
+                cmd_word = first[0].lower() if first else ""
+                # 生成菜单/换菜如走 AI（非秒出模板）先秒回进度提示，消除干等无反馈
+                template_only = bool((getattr(self.ai, "policy", {}) or {}).get("template_weekly_menu") is True)
+                if progress_reply and cmd_word in ("生成菜单", "排菜单", "排菜", "换菜", "替换菜") and not template_only:
+                    try:
+                        await progress_reply("⏳ 正在结合冰箱库存和排班生成菜单，请稍候…")
+                    except Exception:
+                        pass
                 result = await self.hub.handle_text_command(
                     actor.account,
                     effective_cmd,
@@ -352,7 +374,10 @@ class FamilyAssistant:
 
         # ── Layer 1 / Layer 2 意图解析 ──
         actions = await self.intent.parse(
-            actor, text, received, media=msg.media, ocr=msg.ocr, frames=msg.frames, uncertain=bool(msg.uncertain)
+            actor, text, received,
+            media=msg.media, ocr=msg.ocr, frames=msg.frames,
+            uncertain=bool(msg.uncertain),
+            pending_intent=msg.pending_intent,
         )
         if actions:
             self.store.features(

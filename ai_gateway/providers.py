@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import ssl
 import tempfile
 import time
@@ -341,7 +342,11 @@ class LocalOllamaProvider(BaseAIProvider):
         self.endpoint = str(cfg.get("endpoint", "http://127.0.0.1:11434/api/chat")).strip()
         self.model = str(cfg.get("model", "qwen3:4b")).strip()
         self.keep_alive = str(cfg.get("keep_alive", "5m")).strip()
-        self.timeout = float(cfg.get("timeout_seconds", 25))
+        # 默认 60s（覆盖冷启动加载与高分辨率视觉编码），避免 25s 硬掐断正在生成的推理任务
+        self.timeout = float(cfg.get("timeout_seconds", 60))
+        # Qwen3/Qwen3-VL 等思考模型默认关闭冗长思维链，将结构化 JSON 响应从 25s+ 降至数秒
+        self.think = bool(cfg.get("think", False))
+        self.num_predict = max(256, int(cfg.get("num_predict", 1024)))
         self.capabilities = set(type(self).capabilities)
         if cfg.get("vision", "vl" in self.model.lower()) is True:
             self.capabilities.add("vision")
@@ -352,7 +357,7 @@ class LocalOllamaProvider(BaseAIProvider):
                 and "cloud" not in self.model.lower())
 
     def config_fingerprint(self) -> str:
-        raw = f"ollama|{self.enabled}|{self.endpoint}|{self.model}"
+        raw = f"ollama|{self.enabled}|{self.endpoint}|{self.model}|{self.think}|{self.num_predict}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def capability_fit(self, modality: str, complexity: str) -> float:
@@ -367,21 +372,44 @@ class LocalOllamaProvider(BaseAIProvider):
         return 0.12
 
     def _sync_call(self, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.endpoint,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-        try:
+
+        def _post(body_obj: Dict[str, Any]) -> str:
+            data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                self.endpoint,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
+                return resp.read().decode("utf-8")
+
+        try:
+            raw = _post(payload)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
-            raise _classify_http_error(e.code, body)
+            # 兼容不支持顶层 think 参数的旧版 Ollama 或特定模型：自动剥除 think 重试一次
+            if e.code == 400 and "think" in payload and "think" in body.lower():
+                fallback_payload = {k: v for k, v in payload.items() if k != "think"}
+                try:
+                    raw = _post(fallback_payload)
+                except urllib.error.HTTPError as e2:
+                    body2 = e2.read().decode("utf-8", errors="replace") if e2.fp else str(e2)
+                    raise _classify_http_error(e2.code, body2)
+                except (TimeoutError, socket.timeout):
+                    raise asyncio.TimeoutError("本地 Ollama 推理超时")
+                except Exception as e2:
+                    if isinstance(getattr(e2, "reason", None), (TimeoutError, socket.timeout)) or "timed out" in str(e2).lower():
+                        raise asyncio.TimeoutError("本地 Ollama 推理超时")
+                    raise ProviderTemporaryError(f"连接本地 Ollama 失败：{e2}")
+            else:
+                raise _classify_http_error(e.code, body)
+        except (TimeoutError, socket.timeout):
+            raise asyncio.TimeoutError("本地 Ollama 推理超时")
         except Exception as e:
+            if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)) or "timed out" in str(e).lower():
+                raise asyncio.TimeoutError("本地 Ollama 推理超时")
             raise ProviderTemporaryError(f"连接本地 Ollama 失败：{e}")
 
         parsed = json.loads(raw)
@@ -406,16 +434,19 @@ class LocalOllamaProvider(BaseAIProvider):
         schema_hint = ""
         if schema:
             schema_hint = f"\n请严格按以下 JSON Schema 输出 JSON 对象，并附带 0~1 的 confidence 字段：\n{json.dumps(schema, ensure_ascii=False)}"
+        # 若是大菜单规划等复杂输出，适当放大 num_predict 上限，防止 JSON 截断
+        predict_cap = max(self.num_predict, 2048) if (schema and "meals" in (schema.get("properties") or {})) else self.num_predict
         payload: Dict[str, Any] = {
             "model": self.model,
             "stream": False,
+            "think": self.think,
             "keep_alive": self.keep_alive,
             "format": schema if schema else "json",
             "messages": [
                 {"role": "system", "content": system_prompt + schema_hint},
                 {"role": "user", "content": user_prompt},
             ],
-            "options": {"temperature": 0.2},
+            "options": {"temperature": 0.2, "num_predict": predict_cap},
         }
         if image_paths:
             if len(image_paths) > 12 or sum(p.stat().st_size for p in image_paths) > 32 * 1024 * 1024:

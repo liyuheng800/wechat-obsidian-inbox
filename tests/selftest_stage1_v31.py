@@ -366,6 +366,13 @@ def test_observability_and_monitor(tmp: Path, base_url: str):
 
     # 4. /healthz 与 Prometheus /metrics 内网访问控制
     db = Database(tmp / "obs_db")
+    assert build_healthz_payload()["db_ok"] is False
+    with patch.object(db, "read", side_effect=OSError("database unavailable")):
+        failed = build_healthz_payload(db=db)
+        assert failed["db_ok"] is False and failed["status"] == "degraded"
+    relogin = build_healthz_payload(db=db, status_file=tmp / "status.json")
+    assert relogin["db_ok"] is True and relogin["ok"] is False
+    assert relogin["channel"] == "relogin"
     hub = KitchenHubController(
         tmp / "obs_db", tmp / "obs_vault", {"id": "h"}, [], {},
         {"web_enabled": True, "web_port": 0},
@@ -377,6 +384,7 @@ def test_observability_and_monitor(tmp: Path, base_url: str):
         with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=3) as r:
             hz = json.loads(r.read().decode("utf-8"))
             assert hz["ok"] is True and hz["checks"]["sqlite"]["ok"] is True
+            assert hz["db_ok"] is True and hz["status"] == "ok"
         with opener.open(f"http://127.0.0.1:{port}/metrics", timeout=3) as r:
             mt = r.read().decode("utf-8")
             assert "family_hub_uptime_seconds" in mt and "family_hub_ai_monthly_usd" in mt

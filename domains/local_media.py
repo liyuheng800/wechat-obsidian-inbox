@@ -9,10 +9,13 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 
 from PIL import Image, ImageOps
+
+from core.observability import emit_obs_event, sanitize_text
 
 
 _MAX_FRAMES = 8
@@ -34,12 +37,12 @@ pilk.decode(sys.argv[1], sys.argv[2], pcm_rate=16000)
 
 
 def _jpeg(src: Path, dest: Path) -> bool:
-    """转正方向、限制解码尺寸、去掉定位等原始元数据。"""
+    """转正方向、限制解码尺寸、去掉定位等原始元数据（长边 ≤ 1280 兼顾手写清晰度与本地视觉编码速度）。"""
     try:
         with Image.open(src, formats=("JPEG", "PNG", "WEBP", "GIF", "BMP")) as im:
             if im.width * im.height > _MAX_PIXELS:
                 return False
-            im.thumbnail((1536, 1536))
+            im.thumbnail((1280, 1280))
             fixed = ImageOps.exif_transpose(im)
             clean = Image.new("RGB", fixed.size, "white")
             if "A" in fixed.getbands() or "transparency" in fixed.info:
@@ -47,7 +50,7 @@ def _jpeg(src: Path, dest: Path) -> bool:
                 clean.paste(fixed, mask=fixed.getchannel("A"))
             else:
                 clean.paste(fixed.convert("RGB"))
-            clean.save(dest, format="JPEG", quality=87, optimize=False)
+            clean.save(dest, format="JPEG", quality=85, optimize=False)
         return True
     except (ValueError, OSError, Image.DecompressionBombError, SyntaxError, RuntimeError):
         return False
@@ -73,22 +76,40 @@ def _binary(name: str) -> str:
     return str(Path(exe).absolute()) if exe else ""
 
 
-async def _run(args: list[str], work: Path, timeout: float) -> bool:
+async def _run(args: list[str], work: Path, timeout: float, *, tag: str = "") -> bool:
     if not args[0] or timeout <= 0:
         return False
-    # 不透传 API key 等应用环境变量，不将进程输出或家庭材料写入日志。
+    # 不透传 API key 等应用环境变量，仅保留极短脱敏 stderr 诊断信息，绝不输出家庭材料正文。
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
     env["TMPDIR"] = str(work)
+    cmd_name = tag or Path(args[0]).name
+    t0 = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=str(work), env=env, start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )
-    except OSError:
+    except OSError as exc:
+        emit_obs_event("local_media.spawn_error", level="WARNING", cmd=cmd_name, error=type(exc).__name__)
         return False
     try:
-        return await asyncio.wait_for(proc.wait(), timeout) == 0
+        _, err_bytes = await asyncio.wait_for(proc.communicate(), timeout)
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if proc.returncode != 0:
+            err_snip = sanitize_text((err_bytes or b"")[:240].decode("utf-8", errors="replace")).strip()
+            emit_obs_event(
+                "local_media.exit_error",
+                level="WARNING",
+                cmd=cmd_name,
+                returncode=proc.returncode,
+                latency_ms=ms,
+                stderr_hint=err_snip[:160],
+            )
+            return False
+        return True
     except asyncio.TimeoutError:
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        emit_obs_event("local_media.timeout", level="WARNING", cmd=cmd_name, latency_ms=ms, timeout_s=round(timeout, 1))
         return False
     finally:
         if proc.returncode is None:
@@ -96,7 +117,10 @@ async def _run(args: list[str], work: Path, timeout: float) -> bool:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            await proc.wait()
+            try:
+                await proc.wait()
+            except Exception:
+                pass
 
 
 class LocalMedia:
@@ -191,18 +215,33 @@ class LocalMedia:
             return []
         output = tmp / "vision.json"
         swift_script = Path(__file__).with_name("vision_ocr.swift").resolve()
-        ok = await _run([_binary("swift"), str(swift_script), str(output), *map(str, images)],
-                        tmp, deadline - asyncio.get_running_loop().time())
+        swift_bin = _binary("swift")
+        if not swift_bin:
+            emit_obs_event("local_media.ocr_skip", level="WARNING", reason="swift_missing", images=len(images))
+            return []
+        t0 = time.monotonic()
+        ok = await _run(
+            [swift_bin, str(swift_script), str(output), *map(str, images)],
+            tmp,
+            deadline - asyncio.get_running_loop().time(),
+            tag="vision_ocr",
+        )
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
         if not ok:
+            emit_obs_event("local_media.ocr_done", level="WARNING", ok=False, images=len(images), latency_ms=ms)
             return []
         try:
             lines = json.loads(_read_text(output, 256 * 1024))
         except ValueError:
+            emit_obs_event("local_media.ocr_done", level="WARNING", ok=False, reason="bad_json", images=len(images), latency_ms=ms)
             return []
         if not isinstance(lines, list) or len(lines) != len(images):
+            emit_obs_event("local_media.ocr_done", level="WARNING", ok=False, reason="count_mismatch", images=len(images), latency_ms=ms)
             return []
-        return [f"图{i}文字：{line.strip()}" for i, line in enumerate(lines, 1)
-                if isinstance(line, str) and line.strip()]
+        out = [f"图{i}文字：{line.strip()}" for i, line in enumerate(lines, 1)
+               if isinstance(line, str) and line.strip()]
+        emit_obs_event("local_media.ocr_done", ok=True, images=len(images), non_empty=len(out), latency_ms=ms)
+        return out
 
     async def extract(self, paths: list[Path], work: Path) -> tuple[str, list[Path]]:
         """work 应为当前消息的专用临时目录，由调用方在本地推理结束后连同规范化图片清理。"""

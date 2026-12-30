@@ -104,15 +104,24 @@ class Stage4PWATest(unittest.TestCase):
 
     def _login_as(self, member_id: str, role: str) -> str:
         info = self.hub.sessions.issue_magic_ticket(member_id, role, device_label=f"{member_id}_phone")
-        st, hdrs, _ = self._req("GET", f"/auth/ticket/{info['ticket']}")
+        # 1) GET 仅渲染防误烧确认页，绝不消费票据（连续两次 GET 均返回 200）
+        st_get1, _, raw1 = self._req("GET", f"/auth/ticket/{info['ticket']}")
+        st_get2, _, _ = self._req("GET", f"/auth/ticket/{info['ticket']}")
+        self.assertEqual(st_get1, 200)
+        self.assertEqual(st_get2, 200)
+        self.assertIn("确认在此设备登录", raw1.decode("utf-8"))
+        # 2) POST 才原子消费票据并签发 HttpOnly + SameSite=Strict 会话 Cookie
+        st, hdrs, _ = self._req("POST", f"/auth/ticket/{info['ticket']}")
         self.assertEqual(st, 302)
         set_cookie = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=Strict", set_cookie)
         cookie_val = set_cookie.split(";", 1)[0]
-        # 验证同一一次性票据二次重放必须被拒绝 (401)
-        st2, _, _ = self._req("GET", f"/auth/ticket/{info['ticket']}")
+        # 3) 验证同一一次性票据二次重放必须被拒绝 (401)
+        st2, _, _ = self._req("POST", f"/auth/ticket/{info['ticket']}")
         self.assertEqual(st2, 401, "Magic Ticket 必须一次性消费，重放应返回 401")
+        st3, _, _ = self._req("GET", f"/auth/ticket/{info['ticket']}")
+        self.assertEqual(st3, 401, "已消费票据再次 GET 应返回 401")
         return cookie_val
 
     def test_01_pwa_shell_security_headers_and_4_roles_rbac_matrix(self):

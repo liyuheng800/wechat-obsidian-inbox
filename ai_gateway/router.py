@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from core.observability import GLOBAL_METRICS
+from core.observability import GLOBAL_METRICS, emit_obs_event
 from storage.db import Database
 
 from .planning import proposal
@@ -374,6 +374,17 @@ class AdaptiveAIRouter:
         GLOBAL_METRICS.inc("family_hub_ai_calls_total", provider=provider.provider_id, status=status)
         if status == "ok":
             GLOBAL_METRICS.observe_latency(f"ai_{provider.provider_id}", latency)
+        emit_obs_event(
+            "ai.call",
+            level="INFO" if status == "ok" else "WARNING",
+            task=task.task_name,
+            modality=task.modality,
+            provider=provider.provider_id,
+            status=status,
+            code=code,
+            latency_ms=round(latency, 1),
+            escalated=",".join(escalated),
+        )
         with self.db.tx() as conn:
             self.usage.finish(conn, ref, status, latency, unbilled)
             conn.execute(
@@ -729,6 +740,93 @@ class AdaptiveAIRouter:
             elif st == "auth_error" and cd > now_ts:
                 notes.append(f"⚠️ AI 节点 {p.display_name} 登录态或密钥失效")
         return notes
+
+    def has_remote_provider(self, modality: str = "text") -> bool:
+        """判断当前是否存在已配置、已授权且处于可用状态的远程 AI 节点（非本地 Ollama）。"""
+        if self.policy.get("allow_api") is not True and self.policy.get("allow_cli") is not True:
+            return False
+        health_map = self._load_health_map()
+        now_ts = time.time()
+        probe = TaskProfile(task_name="probe", modality=modality, privacy="standard")
+        for p in self.providers:
+            if self._channel(p) == "local":
+                continue
+            if not p.is_configured():
+                continue
+            if not self._permitted(p, probe, planning=False, remote_direct=True):
+                continue
+            if p.capability_fit(modality, "medium") <= 0.0:
+                continue
+            h = health_map.get(p.provider_id) or {}
+            if self._is_node_usable_now(h, now_ts):
+                return True
+        return False
+
+    def runtime_mode_summary(self) -> Dict[str, Any]:
+        """返回供内网监控大盘与管理端直显的脱敏 AI 运行模式、开关状态与月度预算进度。"""
+        health_map = self._load_health_map()
+        now_ts = time.time()
+        remote_ready: List[str] = []
+        local_ready: List[str] = []
+        providers_view: List[Dict[str, Any]] = []
+        for p in self.providers:
+            ch = self._channel(p)
+            cfg_ok = p.is_configured()
+            h = health_map.get(p.provider_id) or {}
+            usable = cfg_ok and self._is_node_usable_now(h, now_ts)
+            if ch == "local" and usable:
+                local_ready.append(p.provider_id)
+            elif ch != "local" and usable and self.policy.get("allow_api" if ch == "api" else "allow_cli") is True:
+                remote_ready.append(p.provider_id)
+            providers_view.append({
+                "provider_id": p.provider_id,
+                "display_name": p.display_name,
+                "channel": ch,
+                "configured": cfg_ok,
+                "status": str(h.get("status") or "healthy"),
+                "cooldown_remaining_s": max(0, int(float(h.get("cooldown_until") or 0.0) - now_ts)),
+                "total_calls": int(h.get("total_calls") or 0),
+                "success_count": int(h.get("success_count") or 0),
+                "fail_count": int(h.get("fail_count") or 0),
+                "avg_latency_ms": round(float(h.get("avg_latency_ms") or 0.0), 1),
+                "last_error": str(h.get("last_error") or ""),
+            })
+        remote_intent = bool(self.policy.get("allow_remote_intent") is True)
+        remote_active = bool(remote_ready and remote_intent)
+        month_prefix = datetime.now().strftime("%Y-%m") + "%"
+        monthly_usd = 0.0
+        monthly_cny = 0.0
+        try:
+            with self.db.read() as conn:
+                for cur, attr in (("USD", "usd"), ("CNY", "cny")):
+                    v = conn.execute(
+                        """SELECT COALESCE(SUM(COALESCE(estimate_micro, reserved_micro)), 0)
+                           FROM ai_attempts WHERE usage_day LIKE ? AND currency = ?""",
+                        (month_prefix, cur),
+                    ).fetchone()[0]
+                    if attr == "usd":
+                        monthly_usd = round(float(v or 0) / 1_000_000.0, 4)
+                    else:
+                        monthly_cny = round(float(v or 0) / 1_000_000.0, 4)
+        except Exception:
+            pass
+        usd_limit = round(float(self.usage.monthly_limit_usd or 0) / 1_000_000.0, 2)
+        usd_warn = round(float(self.usage.warn_limit_usd or 0) / 1_000_000.0, 2)
+        return {
+            "mode": "cloud_enhanced" if remote_active else "local_only",
+            "mode_label": "云端增强（OpenAI 主力 + 本地兜底）" if remote_active else "纯本地离线（免费本地模型）",
+            "allow_api": bool(self.policy.get("allow_api") is True),
+            "allow_remote_intent": remote_intent,
+            "template_weekly_menu": bool(self.policy.get("template_weekly_menu") is True),
+            "remote_providers_ready": remote_ready,
+            "local_providers_ready": local_ready,
+            "monthly_usd": monthly_usd,
+            "monthly_cny": monthly_cny,
+            "monthly_budget_usd": usd_limit,
+            "warn_budget_usd": usd_warn,
+            "budget_warning": self.usage.budget_warning() or "",
+            "providers": providers_view,
+        }
 
     def format_status_report(self, since_date: Optional[str] = None) -> str:
         health_map = self._load_health_map()

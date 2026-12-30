@@ -8,7 +8,7 @@ let results = CommandLine.arguments.dropFirst(2).map { path -> String in
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = false
+        request.usesLanguageCorrection = true
         let handler = VNImageRequestHandler(url: URL(fileURLWithPath: path), options: [:])
         do {
             try handler.perform([request])

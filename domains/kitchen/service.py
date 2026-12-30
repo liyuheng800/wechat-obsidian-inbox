@@ -220,21 +220,28 @@ class KitchenService(InventoryMixin, ShoppingMixin, FormatterMixin):
             + (f"\n\n【用户本周特别嘱咐】\n{extra_note}" if extra_note.strip() else "")
         )
 
+        policy = getattr(self.ai, "policy", {}) or {}
+        has_remote_fn = getattr(self.ai, "has_remote_provider", None)
+        use_remote = bool(
+            callable(has_remote_fn)
+            and has_remote_fn("text")
+            and policy.get("allow_remote_intent") is True
+        )
         task = TaskProfile(
             task_name="weekly_menu_plan",
-            privacy="strict_local",
+            privacy="standard" if use_remote else "strict_local",
             modality="text",
             complexity="high",
             latency_sla="tolerant",
+            total_timeout_seconds=45.0,
             json_schema=MENU_PLAN_SCHEMA,
             domain_validator=self._build_menu_domain_validator(active_slots),
         )
-        policy = getattr(self.ai, "policy", {}) or {}
         template_only = policy.get("template_weekly_menu") is True
         ai_res = None
         if not template_only:
             try:
-                ai_res = await self.ai.execute(task, sys_prompt, user_prompt)
+                ai_res = await self.ai.execute(task, sys_prompt, user_prompt, allow_remote=use_remote)
             except RuntimeError:
                 pass
         if ai_res is None:
@@ -588,17 +595,25 @@ class KitchenService(InventoryMixin, ShoppingMixin, FormatterMixin):
             f"原定菜品：{old_dishes}\n"
             f"换菜要求：{requirement}"
         )
+        policy = getattr(self.ai, "policy", {}) or {}
+        has_remote_fn = getattr(self.ai, "has_remote_provider", None)
+        use_remote = bool(
+            callable(has_remote_fn)
+            and has_remote_fn("text")
+            and policy.get("allow_remote_intent") is True
+        )
         task = TaskProfile(
             task_name="swap_single_meal",
-            privacy="strict_local",
+            privacy="standard" if use_remote else "strict_local",
             modality="text",
             complexity="medium",
             latency_sla="interactive",
+            total_timeout_seconds=30.0,
             json_schema=SINGLE_MEAL_SWAP_SCHEMA,
             domain_validator=_single_validator,
         )
         try:
-            res = await self.ai.execute(task, sys_prompt, user_prompt)
+            res = await self.ai.execute(task, sys_prompt, user_prompt, allow_remote=use_remote)
         except RuntimeError:
             with self.db.read() as conn:
                 stock = self._available_before_week(conn, monday.isoformat())

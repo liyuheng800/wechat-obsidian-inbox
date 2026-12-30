@@ -1056,6 +1056,8 @@ def main():
     ap.add_argument("-c", "--config", default=str(BASE_DIR / "config.toml"))
     ap.add_argument("--check", action="store_true", help="只检查配置和知识库路径")
     ap.add_argument("--login", action="store_true", help="用微信扫码绑定（普通微信通道）")
+    ap.add_argument("--login-member", default="", metavar="MEMBER_ID",
+                    help="为指定家庭成员（如 co_admin）扫码绑定独立微信机器人凭证")
     ap.add_argument("--rebind-owner", nargs="?", const="", default=None, metavar="UID",
                     help="换绑家庭主人渠道账号（留空时自动读取当前微信扫码凭证或企微白名单首人）")
     ap.add_argument("--migrate-instance", action="store_true",
@@ -1083,6 +1085,9 @@ def main():
     if args.login:
         import weixin_channel
         sys.exit(weixin_channel.login(cfg))
+    if args.login_member:
+        import weixin_channel
+        sys.exit(weixin_channel.login_member(cfg, args.login_member))
     if args.rebind_owner is not None:
         sys.exit(cli_rebind_owner(cfg, new_owner_uid=args.rebind_owner, new_instance=args.instance_id))
     if args.migrate_instance:
