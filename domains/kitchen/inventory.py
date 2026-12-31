@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -17,6 +17,13 @@ from knowledge.ingredients import (
     normalize_ingredient_name,
     to_base_amount,
 )
+
+
+DEFAULT_MEAL_AUTO_DEDUCT_HOURS: Dict[str, int] = {
+    "breakfast": 10,
+    "lunch": 14,
+    "dinner": 21,
+}
 
 
 def _current_today() -> date:
@@ -471,6 +478,174 @@ class InventoryMixin:
         if future_skipped and deducted_meals:
             msg += f"（未到点暂不核销：{'、'.join(future_skipped)}）"
         return msg
+
+    def auto_deduct_past_meals(
+        self,
+        now: Optional[datetime] = None,
+        *,
+        lookback_days: int = 7,
+        meal_cutoff_hours: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, Any]:
+        """
+        每餐时间过后自动按已定稿菜谱幂等消减冰箱库存（默认：早 10:00 / 午 14:00 / 晚 21:00）：
+        - 扫描近 lookback_days 天（含今天）已定稿且尚未核销的餐次；
+        - 历史日期直接消减，今天仅消减已过对应餐后时间点的餐次；
+        - 只扣减冰箱内已有库存，最低归零不扣成负数，全量写入 kitchen_stock_events 与 inventory_deductions；
+        - 后续买菜入库或盘点冰箱时自动校准回实际库存。
+        """
+        cur_dt = now or datetime.now()
+        d_today = cur_dt.date()
+        cutoffs = dict(DEFAULT_MEAL_AUTO_DEDUCT_HOURS)
+        if meal_cutoff_hours:
+            for k, v in meal_cutoff_hours.items():
+                if k in cutoffs:
+                    try:
+                        cutoffs[k] = max(0, min(23, int(v)))
+                    except (TypeError, ValueError):
+                        pass
+
+        start_str = (d_today - timedelta(days=max(0, int(lookback_days)))).isoformat()
+        today_str = d_today.isoformat()
+        now_iso = self.db.now_iso()
+        deducted_meals: List[str] = []
+        deducted_items: List[str] = []
+
+        with self.db.tx() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT i.meal_date, i.meal_type, i.dishes_json, p.id AS plan_id, p.published_at
+                   FROM meal_plan_items i
+                   JOIN meal_plans p ON p.id = i.plan_id
+                   WHERE p.household_id = ? AND p.status = 'published'
+                     AND i.meal_date >= ? AND i.meal_date <= ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM inventory_deductions d
+                         WHERE d.household_id = p.household_id
+                           AND d.meal_date = i.meal_date
+                           AND d.meal_type = i.meal_type
+                     )
+                   ORDER BY i.meal_date ASC, CASE i.meal_type
+                       WHEN 'breakfast' THEN 1 WHEN 'lunch' THEN 2 ELSE 3 END ASC""",
+                (self.hid, start_str, today_str),
+            ).fetchall()
+            if not rows:
+                return {"deducted_count": 0, "meals": [], "deducted_items": []}
+
+            # 读取最近一次全库重置与各食材最近一次盘点校准时间，绝不对盘点/重置之前的漏扣餐次倒扣当前真实库存
+            last_global_reconcile: Optional[datetime] = None
+            g_row = conn.execute(
+                """SELECT MAX(recorded_at) AS ts FROM kitchen_stock_events
+                   WHERE household_id = ? AND action IN ('reset', 'clear_all')""",
+                (self.hid,),
+            ).fetchone()
+            if g_row and g_row["ts"]:
+                try:
+                    last_global_reconcile = datetime.fromisoformat(str(g_row["ts"]))
+                except ValueError:
+                    last_global_reconcile = None
+
+            item_reconcile_map: Dict[Tuple[str, str], datetime] = {}
+            for s_row in conn.execute(
+                """SELECT std_name, unit, MAX(recorded_at) AS ts FROM kitchen_stock_events
+                   WHERE household_id = ? AND action IN ('snapshot', 'reset', 'clear', 'clear_all')
+                   GROUP BY std_name, unit""",
+                (self.hid,),
+            ).fetchall():
+                if s_row["ts"]:
+                    try:
+                        item_reconcile_map[(str(s_row["std_name"]), str(s_row["unit"]))] = datetime.fromisoformat(str(s_row["ts"]))
+                    except ValueError:
+                        pass
+
+            import json as _json
+            overrides = self.get_unit_overrides(conn=conn)
+            for r in rows:
+                m_date = str(r["meal_date"])
+                mt = str(r["meal_type"])
+                cutoff_h = cutoffs.get(mt, 21)
+                try:
+                    m_day_obj = date.fromisoformat(m_date)
+                except ValueError:
+                    continue
+                meal_cutoff_dt = datetime(m_day_obj.year, m_day_obj.month, m_day_obj.day, cutoff_h, 0, 0)
+
+                # 1) 尚未到达本餐餐后消减时间点，暂不提前扣减
+                if cur_dt < meal_cutoff_dt:
+                    continue
+
+                # 2) 周中发布本周菜单时，发布时间晚于该餐消减时间点的历史虚餐绝不可倒扣当前库存
+                pub_raw = str(r["published_at"] or "").strip()
+                if pub_raw:
+                    try:
+                        pub_dt = datetime.fromisoformat(pub_raw)
+                        if pub_dt >= meal_cutoff_dt:
+                            continue
+                    except ValueError:
+                        pass
+
+                # 3) 若该餐次之后已经做过整库重置/清库，则仅标记已结算，不从新盘点库存里倒扣历史餐次
+                reconciled_globally = bool(last_global_reconcile is not None and last_global_reconcile >= meal_cutoff_dt)
+                try:
+                    dishes = _json.loads(r["dishes_json"] or "[]")
+                except Exception:
+                    dishes = []
+                if not reconciled_globally:
+                    for d in dishes:
+                        for ing in (d.get("ingredients") or []):
+                            std = normalize_ingredient_name(str(ing.get("name") or ""))
+                            if not std:
+                                continue
+                            sub_val, sub_unit = self.convert_amount(
+                                std, float(ing.get("quantity") or 0), str(ing.get("unit") or "克"), overrides=overrides
+                            )
+                            if sub_val <= 0:
+                                continue
+                            # 若该食材在此餐次之后做过局部盘点快照，则以盘点余额为准，不再倒扣
+                            item_rec_dt = item_reconcile_map.get((std, sub_unit))
+                            if item_rec_dt is not None and item_rec_dt >= meal_cutoff_dt:
+                                continue
+                            inv_row = conn.execute(
+                                """SELECT id, quantity FROM ingredients_inventory
+                                   WHERE household_id = ? AND std_name = ? AND unit = ? AND status = 'in_stock'""",
+                                (self.hid, std, sub_unit),
+                            ).fetchone()
+                            if inv_row:
+                                prev_qty = float(inv_row["quantity"])
+                                rem = round(prev_qty - sub_val, 2)
+                                if rem <= 1e-6:
+                                    conn.execute("DELETE FROM ingredients_inventory WHERE id = ?", (inv_row["id"],))
+                                    actual_bal = 0.0
+                                else:
+                                    conn.execute(
+                                        "UPDATE ingredients_inventory SET quantity = ?, updated_at = ? WHERE id = ?",
+                                        (rem, now_iso, inv_row["id"]),
+                                    )
+                                    actual_bal = rem
+                                # 按真实扣减差额记入审计流水，保证库存台账严格对平
+                                actual_removed = round(prev_qty - actual_bal, 2)
+                                if actual_removed > 0:
+                                    conn.execute(
+                                        """INSERT INTO kitchen_stock_events
+                                           (household_id, std_name, unit, action, quantity, balance, recorded_at)
+                                           VALUES (?, ?, ?, 'auto_meal_deduct', ?, ?, ?)""",
+                                        (self.hid, std, sub_unit, -actual_removed, actual_bal, now_iso),
+                                    )
+                                    deducted_items.append(f"{std}-{round(actual_removed, 1):g}{sub_unit}")
+                conn.execute(
+                    """INSERT OR IGNORE INTO inventory_deductions(household_id, meal_date, meal_type, plan_id, deducted_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (self.hid, m_date, mt, str(r["plan_id"]), now_iso),
+                )
+                if not reconciled_globally:
+                    deducted_meals.append(f"{m_date} {mt}")
+            if deducted_meals:
+                self._bump_inventory_and_refresh_drafts(conn)
+
+        return {
+            "deducted_count": len(deducted_meals),
+            "meals": deducted_meals,
+            "deducted_items": deducted_items,
+        }
 
     def get_unrecorded_past_meals_warning(self, conn: Any = None, today: Optional[date] = None) -> str:
         """检查近 7 天内已过去但尚未核销库存的已发布餐次，防止长期不核销造成库存虚高。"""

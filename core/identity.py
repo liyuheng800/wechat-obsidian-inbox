@@ -20,11 +20,63 @@ ROLE_DEFAULT_SCOPES: Dict[str, List[str]] = {
         "home", "kitchen", "menu", "shopping", "inventory",
         "ledger_mine", "ledger_shared", "study", "elder",
     ],
+    "member": ["ledger_mine", "ledger_shared"],
     "elder": ["elder"],
     "helper": ["shopping", "menu", "study"],
 }
 
 ALLOWED_HELPER_SCOPES = ("shopping", "menu", "study")
+
+# 通用角色可配置模块定义（前端按此动态渲染，绝不写死具体人名）
+ROLE_EDITABLE_SCOPES: Dict[str, List[Dict[str, str]]] = {
+    "helper": [
+        {"key": "shopping", "label": "超市买菜打勾"},
+        {"key": "menu", "label": "今日菜单只读"},
+        {"key": "study", "label": "学习清单勾选"},
+    ],
+    "co_admin": [
+        {"key": "kitchen", "label": "菜与购（菜单/采购/库存）"},
+        {"key": "study", "label": "学习清单"},
+        {"key": "ledger_shared", "label": "家庭公共记录"},
+        {"key": "ledger_mine", "label": "个人私密记录"},
+    ],
+    "member": [
+        {"key": "ledger_mine", "label": "个人私密记录"},
+        {"key": "ledger_shared", "label": "家庭公共记录"},
+    ],
+}
+
+# 展开复合权限键（如 co_admin 的 kitchen 同步控制菜单/采购/库存）
+_COMPOSITE_SCOPE_EXPANSION: Dict[str, List[str]] = {
+    "kitchen": ["kitchen", "menu", "shopping", "inventory"],
+}
+
+
+def expand_role_scopes(role: str, requested: Sequence[str]) -> List[str]:
+    """根据角色白名单安全归一化与展开模块权限，严格防止越权赋权。"""
+    clean_role = str(role or "").strip()
+    if clean_role == "admin":
+        return list(ROLE_DEFAULT_SCOPES["admin"])
+    if clean_role == "elder":
+        return list(ROLE_DEFAULT_SCOPES["elder"])
+    editable = ROLE_EDITABLE_SCOPES.get(clean_role)
+    if not editable:
+        return []
+    allowed_keys = {item["key"] for item in editable}
+    allowed_full = set(ROLE_DEFAULT_SCOPES.get(clean_role, []))
+    out: List[str] = []
+    # co_admin 始终保留首页总览与老人做法查看基础能力
+    if clean_role == "co_admin":
+        out.extend(["home", "elder"])
+    for raw in requested:
+        key = str(raw or "").strip()
+        if key in allowed_keys:
+            for exp in _COMPOSITE_SCOPE_EXPANSION.get(key, [key]):
+                if exp in allowed_full or exp in allowed_keys:
+                    out.append(exp)
+        elif key in allowed_full:
+            out.append(key)
+    return list(dict.fromkeys(out))
 
 _IDENTITY_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS device_sessions (
@@ -72,6 +124,14 @@ CREATE TABLE IF NOT EXISTS household_helper_policy (
     household_id TEXT PRIMARY KEY,
     scopes_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS member_module_scopes (
+    household_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (household_id, member_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_dev_sess_hid ON device_sessions(household_id, revoked_at);
@@ -176,8 +236,96 @@ class SessionManager:
         except Exception:
             return list(ROLE_DEFAULT_SCOPES["helper"])
 
+    def get_member_scopes(
+        self,
+        member_id: str,
+        role: str,
+        *,
+        household_id: Optional[str] = None,
+    ) -> List[str]:
+        """获取指定成员当前生效的模块权限：优先读成员独立配置，helper 无独立配置时兼容回退全局帮手策略。"""
+        hid = household_id or self.household_id
+        mid = str(member_id or "").strip()
+        clean_role = str(role or "").strip()
+        if clean_role == "admin":
+            return list(ROLE_DEFAULT_SCOPES["admin"])
+        if clean_role == "elder":
+            return list(ROLE_DEFAULT_SCOPES["elder"])
+        if clean_role not in ROLE_EDITABLE_SCOPES:
+            return []
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT scopes_json FROM member_module_scopes WHERE household_id = ? AND member_id = ?",
+                (hid, mid),
+            ).fetchone()
+        if row:
+            try:
+                return expand_role_scopes(clean_role, json.loads(row["scopes_json"] or "[]"))
+            except Exception:
+                pass
+        if clean_role == "helper":
+            return self.get_helper_scopes(hid)
+        return list(ROLE_DEFAULT_SCOPES.get(clean_role, []))
+
+    def set_member_scopes(
+        self,
+        member_id: str,
+        role: str,
+        scopes: Sequence[str],
+        *,
+        household_id: Optional[str] = None,
+    ) -> List[str]:
+        """按成员粒度实时更新模块权限并立即同步到该成员名下全部活跃设备会话。"""
+        hid = household_id or self.household_id
+        mid = str(member_id or "").strip()
+        clean_role = str(role or "").strip()
+        if clean_role == "admin":
+            return list(ROLE_DEFAULT_SCOPES["admin"])
+        if clean_role not in ROLE_EDITABLE_SCOPES:
+            raise ValueError("当前成员角色不支持自定义模块权限")
+        final_scopes = expand_role_scopes(clean_role, scopes)
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        scopes_json = json.dumps(final_scopes, ensure_ascii=False)
+        with self.db.tx() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO member_module_scopes(household_id, member_id, scopes_json, updated_at)
+                   VALUES (?, ?, ?, ?)""",
+                (hid, mid, scopes_json, now_iso),
+            )
+            # 严格限定仅同步到 role 一致的活跃设备会话，严防角色变更后旧会话跨角色提权
+            conn.execute(
+                """UPDATE device_sessions SET scopes_json = ?
+                   WHERE household_id = ? AND member_id = ? AND role = ? AND revoked_at = ''""",
+                (scopes_json, hid, mid, clean_role),
+            )
+        return final_scopes
+
+    def revoke_mismatched_role_sessions(
+        self,
+        member_id: str,
+        current_role: str,
+        *,
+        household_id: Optional[str] = None,
+    ) -> int:
+        """成员角色发生变更时，秒级吊销该成员名下与新角色不匹配的旧会话并清理旧自定义权限，防止跨角色提权。"""
+        hid = household_id or self.household_id
+        mid = str(member_id or "").strip()
+        role_now = str(current_role or "").strip()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self.db.tx() as conn:
+            conn.execute(
+                "DELETE FROM member_module_scopes WHERE household_id = ? AND member_id = ?",
+                (hid, mid),
+            )
+            cur = conn.execute(
+                """UPDATE device_sessions SET revoked_at = ?
+                   WHERE household_id = ? AND member_id = ? AND role != ? AND revoked_at = ''""",
+                (now_iso, hid, mid, role_now),
+            )
+            return int(cur.rowcount or 0)
+
     def set_helper_scopes(self, scopes: Sequence[str], *, household_id: Optional[str] = None) -> List[str]:
-        """管理员动态调整帮手细粒度模块开关（shopping/menu/study），并实时同步到所有未吊销帮手会话。"""
+        """管理员动态调整帮手细粒度模块开关（shopping/menu/study），并实时同步到所有未吊销帮手会话（兼容旧接口）。"""
         hid = household_id or self.household_id
         clean = [s for s in dict.fromkeys(str(x).strip() for x in scopes) if s in ALLOWED_HELPER_SCOPES]
         now_iso = datetime.now().isoformat(timespec="seconds")
@@ -192,6 +340,14 @@ class SessionManager:
                 """UPDATE device_sessions SET scopes_json = ?
                    WHERE household_id = ? AND role = 'helper' AND revoked_at = ''""",
                 (scopes_json, hid),
+            )
+            # 同步更新已有 helper 成员的 member_module_scopes 记录，避免旧接口调用后被旧独立记录覆盖
+            conn.execute(
+                """UPDATE member_module_scopes SET scopes_json = ?, updated_at = ?
+                   WHERE household_id = ? AND member_id IN (
+                       SELECT id FROM members WHERE household_id = ? AND role = 'helper'
+                   )""",
+                (scopes_json, now_iso, hid, hid),
             )
         return clean
 
@@ -210,15 +366,9 @@ class SessionManager:
         hid = household_id or self.household_id
         clean_role = role if role in ROLE_DEFAULT_SCOPES else "elder"
         if scopes is not None:
-            if clean_role == "helper":
-                final_scopes = [s for s in scopes if s in ALLOWED_HELPER_SCOPES]
-            else:
-                allowed = set(ROLE_DEFAULT_SCOPES[clean_role])
-                final_scopes = [s for s in scopes if s in allowed]
-        elif clean_role == "helper":
-            final_scopes = self.get_helper_scopes(hid)
+            final_scopes = expand_role_scopes(clean_role, scopes)
         else:
-            final_scopes = list(ROLE_DEFAULT_SCOPES[clean_role])
+            final_scopes = self.get_member_scopes(str(member_id), clean_role, household_id=hid)
 
         raw_ticket = secrets.token_urlsafe(32)
         t_hash = _hash_secret(raw_ticket)
@@ -330,13 +480,20 @@ class SessionManager:
             else:
                 label = f"{row['member_id']} 的设备"[:64]
             scopes_list = json.loads(row["scopes_json"] or "[]")
-            if role == "helper":
-                pol = conn.execute(
-                    "SELECT scopes_json FROM household_helper_policy WHERE household_id = ?",
-                    (row["household_id"],),
+            if role in ROLE_EDITABLE_SCOPES:
+                m_pol = conn.execute(
+                    "SELECT scopes_json FROM member_module_scopes WHERE household_id = ? AND member_id = ?",
+                    (row["household_id"], row["member_id"]),
                 ).fetchone()
-                if pol:
-                    scopes_list = [s for s in json.loads(pol["scopes_json"]) if s in ALLOWED_HELPER_SCOPES]
+                if m_pol:
+                    scopes_list = expand_role_scopes(role, json.loads(m_pol["scopes_json"] or "[]"))
+                elif role == "helper":
+                    pol = conn.execute(
+                        "SELECT scopes_json FROM household_helper_policy WHERE household_id = ?",
+                        (row["household_id"],),
+                    ).fetchone()
+                    if pol:
+                        scopes_list = [s for s in json.loads(pol["scopes_json"]) if s in ALLOWED_HELPER_SCOPES]
 
             conn.execute(
                 """INSERT INTO device_sessions(
@@ -466,7 +623,10 @@ class SessionManager:
                           device_label, user_agent_hint, last_seen_at, expires_at, revoked_at, created_at
                    FROM device_sessions
                    WHERE household_id = ?
-                   ORDER BY created_at DESC LIMIT 50""",
+                   ORDER BY CASE WHEN revoked_at = '' THEN 0 ELSE 1 END ASC,
+                            COALESCE(NULLIF(last_seen_at, ''), created_at) DESC,
+                            created_at DESC
+                   LIMIT 200""",
                 (hid,),
             ).fetchall()
         out: List[Dict[str, Any]] = []

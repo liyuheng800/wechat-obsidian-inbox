@@ -445,6 +445,7 @@ class IdentityService:
         child_age_years: Optional[int] = None,
         role: Optional[str] = None,
         allergies: Optional[List[str]] = None,
+        join_default_schedule: Optional[bool] = None,
     ) -> MemberProfile:
         """新增或修改家庭成员，支持通用 4 角色分配（admin/co_admin/elder/helper/member/profile_only），保留未覆盖字段。"""
         age_map = {
@@ -551,7 +552,62 @@ class IdentityService:
                 ),
             )
             self._bump_schedule_version(conn)
+        if join_default_schedule is not None:
+            self.set_member_in_default_schedule(prof.id, bool(join_default_schedule))
         return prof
+
+    def is_member_in_default_schedule(self, member_id: str) -> bool:
+        """判断指定成员是否已出现在三餐默认排班模板的任意餐次中。"""
+        mid = str(member_id or "").strip()
+        if not mid:
+            return False
+        tpl = self.get_default_schedule()
+        for wk in WEEKDAYS:
+            for mt in MEAL_TYPES:
+                slot = tpl.get(wk, {}).get(mt) or {}
+                if slot.get("enabled") and mid in (slot.get("diners") or []):
+                    return True
+        return False
+
+    def set_member_in_default_schedule(self, member_id: str, include: bool) -> bool:
+        """将成员一键加入或移出三餐默认排班模板（老人/儿童默认含全周三餐；成人默认含工作日早晚+周末三餐）。"""
+        mid = str(member_id or "").strip()
+        m_map = self.members_map()
+        prof = m_map.get(mid)
+        if not prof:
+            return False
+        tpl = self.get_default_schedule()
+        changed = False
+        if include:
+            if self.is_member_in_default_schedule(mid):
+                return False
+            for wk in WEEKDAYS:
+                is_weekend = wk in ("sat", "sun")
+                for mt in MEAL_TYPES:
+                    if not is_weekend and mt == "lunch" and prof.age_group == "adult":
+                        continue
+                    slot = tpl[wk][mt]
+                    diners = list(slot.get("diners") or [])
+                    if mid not in diners:
+                        diners.append(mid)
+                        slot["diners"] = diners
+                        slot["enabled"] = True
+                        slot["spec"] = infer_meal_spec(mt, [m_map[x] for x in diners if x in m_map])
+                        changed = True
+        else:
+            for wk in WEEKDAYS:
+                for mt in MEAL_TYPES:
+                    slot = tpl[wk][mt]
+                    diners = [x for x in (slot.get("diners") or []) if x != mid and x in m_map]
+                    if len(diners) != len(slot.get("diners") or []):
+                        slot["diners"] = diners
+                        # 保留原本已关闭餐次的 disabled 状态，严禁移人时把已禁用餐次意外重新打开
+                        slot["enabled"] = bool(slot.get("enabled")) and (len(diners) > 0)
+                        slot["spec"] = infer_meal_spec(mt, [m_map[x] for x in diners if x in m_map])
+                        changed = True
+        if changed:
+            self._save_default_schedule(tpl)
+        return changed
 
     def set_member_weixin_uid(self, member_id: str, weixin_uid: str) -> bool:
         """更新成员绑定的微信 UID（多账号扫码绑定或解绑时同步写回）。"""
@@ -564,14 +620,33 @@ class IdentityService:
             )
             return cur.rowcount > 0
 
-    def remove_member(self, identifier: str) -> Tuple[bool, str]:
+    def remove_member(self, identifier: str, *, unbind_accounts: bool = False) -> Tuple[bool, str]:
         target = self._resolve_single_member(identifier)
         if not target:
             return False, f"未找到成员：{identifier}"
         if target.role == "admin":
             return False, "不能移除管理员成员。"
         try:
+            # 仅在显式允许解绑（如管理端二次确认移除）时于同一原子事务内清理渠道绑定与自定义权限；
+            # 若存在 shopping_receipts 等外键约束阻止删除，整笔事务自动回滚，绝不残留半删除状态！
             with self.db.tx() as conn:
+                if unbind_accounts:
+                    has_fa = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='family_accounts'"
+                    ).fetchone()
+                    if has_fa:
+                        conn.execute(
+                            "DELETE FROM family_accounts WHERE household_id = ? AND member_id = ? AND owner = 0",
+                            (self.household_id, target.id),
+                        )
+                has_ms = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_module_scopes'"
+                ).fetchone()
+                if has_ms:
+                    conn.execute(
+                        "DELETE FROM member_module_scopes WHERE household_id = ? AND member_id = ?",
+                        (self.household_id, target.id),
+                    )
                 conn.execute("DELETE FROM members WHERE household_id = ? AND id = ?",
                              (self.household_id, target.id))
         except sqlite3.IntegrityError:
@@ -583,7 +658,7 @@ class IdentityService:
                 slot = tpl[wk][mt]
                 if target.id in slot["diners"]:
                     slot["diners"] = [x for x in slot["diners"] if x in m_map]
-                    slot["enabled"] = len(slot["diners"]) > 0
+                    slot["enabled"] = bool(slot.get("enabled")) and (len(slot["diners"]) > 0)
         self._save_default_schedule(tpl)
         return True, f"已移除家庭成员：{target.display_name}（{target.id}）"
 

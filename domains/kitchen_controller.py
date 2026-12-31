@@ -4,8 +4,9 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -120,6 +121,10 @@ class KitchenHubController:
         self.menu_push_cfg = menu_push_cfg or {}
         self.owner_member_id = owner_member_id
         self.async_publish = bool(self.menu_push_cfg.get("async_publish", False))
+        self.auto_deduct_inventory = bool(self.menu_push_cfg.get("auto_deduct_inventory", True))
+        self.auto_deduct_hours = self.menu_push_cfg.get("auto_deduct_hours") if isinstance(self.menu_push_cfg.get("auto_deduct_hours"), dict) else None
+        self._auto_deduct_stop = threading.Event()
+        self._auto_deduct_thread: Optional[threading.Thread] = None
         self.shopping = ShoppingService(self.kitchen, self.deliveries, self.menu_push_cfg)
         self.recipe_visuals = RecipeVisualLibrary(self.db, ai_router=self.ai)
         self.sessions = SessionManager(self.db, household_id=self.identity.household_id)
@@ -262,6 +267,33 @@ class KitchenHubController:
         self.jobs.register("recipe_step_image", _handle_recipe_step_image)
         self.jobs.register("ledger_project", _handle_ledger_project)
 
+    def run_auto_deduct_once(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """执行一次餐后自动消减库存，并在发生实际消减时同步刷新 Obsidian 库存快照。"""
+        res = self.kitchen.auto_deduct_past_meals(now=now, meal_cutoff_hours=self.auto_deduct_hours)
+        if res.get("deducted_count", 0) > 0:
+            try:
+                self.projector.project_inventory_snapshot(self.kitchen)
+            except Exception as exc:
+                log.debug("餐后自动扣库存后刷新 Obsidian 跳过：%s", type(exc).__name__)
+            emit_obs_event(
+                "kitchen.auto_deduct",
+                deducted_count=res["deducted_count"],
+                meals=",".join(res.get("meals", []))[:200],
+            )
+        return res
+
+    def _auto_deduct_loop(self) -> None:
+        # 稍微让出启动主路径，避免短生命周期测试刚起就退出时争抢锁
+        if self._auto_deduct_stop.wait(2.0):
+            return
+        while not self._auto_deduct_stop.is_set():
+            try:
+                self.run_auto_deduct_once()
+            except Exception as exc:
+                log.debug("餐后自动扣库存周期巡检异常：%s", type(exc).__name__)
+            if self._auto_deduct_stop.wait(600.0):
+                break
+
     def start_background_services(self) -> None:
         # 只要开启 Web(PWA定稿强制异步)或 async_publish，即启动后台任务消费循环并恢复意外中断任务
         if self.async_publish or self.web_enabled:
@@ -273,14 +305,27 @@ class KitchenHubController:
             except Exception as e:
                 log.warning("适老化菜单 Web 服务启动失败（端口可能被占用）：%s", e)
                 emit_obs_event("web.start_failed", level="ERROR", error=type(e).__name__)
+        if self.auto_deduct_inventory and (self._auto_deduct_thread is None or not self._auto_deduct_thread.is_alive()):
+            self._auto_deduct_stop.clear()
+            self._auto_deduct_thread = threading.Thread(
+                target=self._auto_deduct_loop,
+                name="kitchen-auto-deduct",
+                daemon=True,
+            )
+            self._auto_deduct_thread.start()
         emit_obs_event(
             "hub.started",
             web_enabled=self.web_enabled,
             async_publish=self.async_publish,
+            auto_deduct_inventory=self.auto_deduct_inventory,
             household=self.identity.household_id,
         )
 
     def stop_background_services(self) -> None:
+        self._auto_deduct_stop.set()
+        if self._auto_deduct_thread and self._auto_deduct_thread.is_alive():
+            self._auto_deduct_thread.join(timeout=1.0)
+        self._auto_deduct_thread = None
         self.jobs.stop()
         self.web_server.stop()
         emit_obs_event("hub.stopped", household=self.identity.household_id)
@@ -332,7 +377,7 @@ class KitchenHubController:
         members_list = self.identity.list_members()
         members_by_id = {m.id: m for m in members_list}
         target_member = actor_member
-        target_role = actor_role if actor_role in ("admin", "co_admin") else "elder"
+        target_role = actor_role if actor_role in ("admin", "co_admin", "member") else "elder"
         hint = (target_hint or "").strip()
         if actor_role == "admin" and hint:
             # 优先精确匹配家庭成员表中的真实成员（按 id 或显示名）

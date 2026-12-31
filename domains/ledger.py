@@ -274,8 +274,12 @@ class LedgerService:
         if not isinstance(evidence, str) or not 0 < len(evidence.strip()) <= 4096:
             raise ValueError("缺少可核对的流水原文。")
         # 编号只在自己的记录里递增，不向成员暴露全家的流水数量。
-        vis = "shared" if (a.get("visibility") == "shared" and kind == "expense") else "private"
-        shared_flag = 1 if vis == "shared" else 0
+        # 公共支出同时置 shared=1 与 visibility='shared'；
+        # 公共事情记录（kind='event' 且非 pending_amount）仅置 visibility='shared'（保持 shared=0 兼容存量 SQLite CHECK 约束）。
+        is_shared_expense = (a.get("visibility") == "shared" and kind == "expense")
+        is_shared_event = (a.get("visibility") == "shared" and kind == "event" and not pending)
+        vis = "shared" if (is_shared_expense or is_shared_event) else "private"
+        shared_flag = 1 if is_shared_expense else 0
         conn.execute(
             """INSERT INTO ledger_records_v3(household_id,member_id,id,day,kind,category,amount_cents,
                evidence,original_id,created_at,pending_amount,shared,visibility)
@@ -377,7 +381,11 @@ class LedgerService:
             content = action["text"] if current is None else f"{MONEY_TYPES[kind]} {money(current)} 元"
             if kind == "expense_pending":
                 content += f"（金额待补，未计消费，可说“{action['category']}补记”加金额或用 /改账 {rid} 金额）"
-            vis_note = "，家庭公共可见" if action.get("visibility") == "shared" and kind == "expense" else "，仅自己可见"
+            is_pub_visible = (
+                action.get("visibility") == "shared"
+                and (kind == "expense" or (kind == "event" and action["kind"] != "expense_pending"))
+            )
+            vis_note = "，家庭公共可见" if is_pub_visible else "，仅自己可见"
             receipt = f"已记 #{rid} {day} {action['category']} · {content}{vis_note}"
             self._mark_dirty(conn, scope, day)
         conn.execute(
@@ -451,49 +459,94 @@ class LedgerService:
         *,
         view: str = "mine",
         owner_filter: Optional[str] = None,
+        record_type: str = "all",
+        keyword: str = "",
         limit: int = 100,
     ) -> list[dict]:
         """
-        服务端强约束行级账本查询（供 PWA 与内部 API 调用）：
-        - 若请求查看他人私账（owner_filter != member_id 且 view == 'private'），直接抛出 PermissionError (403)；
-        - view='shared' 仅返回 visibility='shared' 的家庭公共账；
-        - view='mine' 返回本人全部有效账目（私密 + 本人公共账），绝不返回配偶私账。
+        服务端强约束行级记录查询（供 PWA「记录」与内部 API 调用）：
+        - 若请求查看他人私密记录（owner_filter != member_id 且 view in ('private','mine')），直接抛出 PermissionError (403)；
+        - view='shared' 仅返回 visibility='shared' 的家庭公共账目与家庭公共事情记录：
+          * 财务支出严禁暴露配偶消费原话（evidence 仍脱敏为 category）；
+          * 显式公开的事情记录（kind='event' 且非待补金额）展示完整事件描述供全家追溯；
+        - view='mine' 返回本人全部有效记录（私密 + 本人公共），绝不返回配偶私密记录；
+        - record_type 支持 'all' | 'finance'（账本记录）| 'event'（事情记录）；
+        - keyword 支持按日期/分类/可见内容关键词检索追溯。
         """
         if owner_filter and owner_filter != member_id and view in ("private", "mine"):
             raise PermissionError("禁止访问家庭其他成员的私人账本。")
+        clean_type = str(record_type or "all").strip().lower()
+        if clean_type not in ("all", "finance", "event"):
+            clean_type = "all"
+        type_clause = ""
+        if clean_type == "finance":
+            type_clause = " AND r.kind != 'event'"
+        elif clean_type == "event":
+            type_clause = " AND r.kind = 'event'"
+
+        kw = str(keyword or "").strip()
+        kw_like = f"%{kw}%" if kw else ""
+
         with self.db.read() as conn:
             scope = self._scope(conn, member_id)
             if view == "shared":
-                # 共享视图严格仅返回获准汇总字段，绝不把原始私密原话 r.evidence 暴露给其他家庭成员
-                rows = conn.execute(
+                # 共享视图：财务类严格只返回分类摘要不暴露原话；显式共享的事情记录展示事件原文供全家追溯
+                sql = (
                     """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
-                              r.amount_cents, r.category AS evidence, 'shared' AS visibility, r.created_at
+                              r.amount_cents,
+                              CASE WHEN r.kind='event' AND r.pending_amount=0 THEN r.evidence ELSE r.category END AS evidence,
+                              'shared' AS visibility, r.created_at,
+                              CASE WHEN r.kind='event' THEN 'event' ELSE 'finance' END AS record_type
                        FROM ledger_records_v3 r
                        LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
                        WHERE r.household_id=? AND (r.visibility='shared' OR r.shared=1) AND r.active=1
-                       ORDER BY r.day DESC, r.id DESC LIMIT ?""",
-                    (scope[0], int(limit)),
-                ).fetchall()
+                         AND NOT (r.kind='event' AND r.pending_amount=1)"""
+                    + type_clause
+                )
+                params: list = [scope[0]]
+                if kw:
+                    sql += (
+                        " AND (r.category LIKE ? OR r.day LIKE ?"
+                        " OR (r.kind='event' AND r.pending_amount=0 AND r.evidence LIKE ?))"
+                    )
+                    params.extend([kw_like, kw_like, kw_like])
+                sql += " ORDER BY r.day DESC, r.id DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
             elif view == "private":
-                rows = conn.execute(
+                sql = (
                     """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
-                              r.amount_cents, r.evidence, r.visibility, r.created_at
+                              r.amount_cents, r.evidence, r.visibility, r.created_at,
+                              CASE WHEN r.kind='event' THEN 'event' ELSE 'finance' END AS record_type
                        FROM ledger_records_v3 r
                        LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
-                       WHERE r.household_id=? AND r.member_id=? AND r.visibility='private' AND r.active=1
-                       ORDER BY r.day DESC, r.id DESC LIMIT ?""",
-                    (*scope, int(limit)),
-                ).fetchall()
+                       WHERE r.household_id=? AND r.member_id=? AND r.visibility='private' AND r.active=1"""
+                    + type_clause
+                )
+                params = [*scope]
+                if kw:
+                    sql += " AND (r.category LIKE ? OR r.day LIKE ? OR r.evidence LIKE ?)"
+                    params.extend([kw_like, kw_like, kw_like])
+                sql += " ORDER BY r.day DESC, r.id DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
             else:
-                rows = conn.execute(
+                sql = (
                     """SELECT r.id, r.member_id, m.display_name AS actor_name, r.day, r.kind, r.category,
-                              r.amount_cents, r.evidence, r.visibility, r.created_at
+                              r.amount_cents, r.evidence, r.visibility, r.created_at,
+                              CASE WHEN r.kind='event' THEN 'event' ELSE 'finance' END AS record_type
                        FROM ledger_records_v3 r
                        LEFT JOIN members m ON m.household_id=r.household_id AND m.id=r.member_id
-                       WHERE r.household_id=? AND r.member_id=? AND r.active=1
-                       ORDER BY r.day DESC, r.id DESC LIMIT ?""",
-                    (*scope, int(limit)),
-                ).fetchall()
+                       WHERE r.household_id=? AND r.member_id=? AND r.active=1"""
+                    + type_clause
+                )
+                params = [*scope]
+                if kw:
+                    sql += " AND (r.category LIKE ? OR r.day LIKE ? OR r.evidence LIKE ?)"
+                    params.extend([kw_like, kw_like, kw_like])
+                sql += " ORDER BY r.day DESC, r.id DESC LIMIT ?"
+                params.append(int(limit))
+                rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def project_pending(

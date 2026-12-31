@@ -1,8 +1,8 @@
 """V3.1 纯离线自包含 4 角色家庭 PWA 前端资产（零外部 CDN 依赖）。
 
 完整对齐 V3.1 架构与真人实测优化体验：
-- admin：总览(含微信草稿协同)/菜与购(超市左侧居中 CSS 复选框+按天分组周菜单+一键生成+换菜+定稿+库存)/账本/学习/家庭监控(通用成员增删+双端离线二维码扫码入驻+微信网页扫码绑定+设备机型识别/当前设备保护/改名/一键吊销+AI双轨与预算监控大盘)
-- co_admin：总览/菜与购/我的账本/学习（无管理监控，账本行级隔离）
+- admin：总览(含微信草稿协同)/菜与购(超市左侧居中 CSS 复选框+按天分组周菜单+一键生成+换菜+定稿+库存)/记录(账本记录+事情记录双轨·私密与公共·检索追溯)/学习/设置(成员与开通管理合并设备凭证与逐成员实时权限开关+内网监控大盘)
+- co_admin：总览/菜与购/记录/学习（按实时权限动态裁剪，无管理监控，私密记录行级隔离）
 - elder：做法步骤图片轮播优先 C 位（分菜切换 + 手动翻步 + 自动轮播 + 图文声同步播报 + 备料与食安分盛贴士）
 - helper：严格隔离的限时受限视图（纯买菜打勾页 / 今日菜单只读 / 学习清单勾选，绝不暴露无权子 Tab）
 """
@@ -21,14 +21,17 @@ def build_pwa_manifest(household_name: str = "幸福小家") -> str:
             "display": "standalone",
             "background_color": "#FAF8F5",
             "theme_color": "#176B45",
-            "icons": [],
+            "icons": [
+                {"src": "/app/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                {"src": "/app/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+            ],
         },
         ensure_ascii=False,
     )
 
 
-PWA_SW_JS = """const CACHE_NAME = 'fhub-pwa-v31-r2';
-const SHELL_URLS = ['/app', '/app/manifest.json'];
+PWA_SW_JS = """const CACHE_NAME = 'fhub-pwa-v31-r3';
+const SHELL_URLS = ['/app', '/app/manifest.json', '/app/icon-192.png'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(SHELL_URLS)).catch(() => {}));
   self.skipWaiting();
@@ -66,6 +69,8 @@ PWA_APP_HTML = """<!DOCTYPE html>
 <meta name="apple-mobile-web-app-title" content="幸福小家" />
 <meta name="theme-color" content="#176B45" />
 <link rel="manifest" href="/app/manifest.json" />
+<link rel="icon" type="image/png" href="/app/icon-192.png" />
+<link rel="apple-touch-icon" href="/app/icon-192.png" />
 <title>幸福小家 · 家庭数字生活管家</title>
 <style>
   :root {
@@ -240,6 +245,21 @@ PWA_APP_HTML = """<!DOCTYPE html>
   }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .member-card {
+    border: 1px solid var(--border); border-radius: 14px; padding: 12px;
+    display: flex; flex-direction: column; gap: 10px; background: #FCFCFA;
+  }
+  .sub-panel {
+    background: #F4F7F5; border: 1px solid #E1E8E4; border-radius: 10px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .dev-mini {
+    background: #FFFFFF; border: 1px solid #E5ECE8; border-radius: 9px;
+    padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .scope-checks { display: flex; flex-wrap: wrap; gap: 10px 14px; font-size: 13px; }
+  .scope-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  details.revoked-fold summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
 </style>
 </head>
 <body>
@@ -257,7 +277,10 @@ PWA_APP_HTML = """<!DOCTYPE html>
         <div class="sub" id="topSub">正在验证设备会话…</div>
       </div>
     </div>
-    <span class="badge" id="roleBadge">加载中</span>
+    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+      <button id="pwaGuideBtn" class="btn sm" style="display:none;" onclick="openPwaInstallGuide()">📲 桌面App</button>
+      <span class="badge" id="roleBadge">加载中</span>
+    </div>
   </header>
   <main class="main" id="mainView">
     <div class="card">正在加载您的家庭数据…</div>
@@ -275,6 +298,9 @@ const APP = {
   tab: 'home',
   kitchenSub: 'shopping',
   ledgerSub: 'mine',
+  ledgerType: 'all',
+  ledgerFormMode: 'expense',
+  ledgerQuery: '',
   adminSub: 'family',
   elderMealIdx: 0,
   elderDishIdx: 0,
@@ -282,7 +308,8 @@ const APP = {
   elderAutoTimer: null,
   elderMeals: [],
   modalTimers: [],
-  cache: {}
+  scopeSyncState: {},
+  cache: { members: [], sessionsById: {}, scheduleTemplate: {} }
 };
 
 const ROLE_LABELS = {
@@ -369,14 +396,54 @@ function renderRevoked(msg) {
   stopElderAuto();
   closeModal();
   document.getElementById('bottomNav').style.display = 'none';
-  document.getElementById('roleBadge').textContent = '已失效 401';
+  const gBtn = document.getElementById('pwaGuideBtn');
+  if (gBtn) gBtn.style.display = 'none';
+  document.getElementById('roleBadge').textContent = '未登录 401';
   document.getElementById('mainView').innerHTML = `
     <div class="revoked-box">
       <div style="font-size:44px;margin-bottom:10px;">🔒</div>
-      <h2 style="margin:0 0 8px;">会话已失效或被管理员吊销</h2>
+      <h2 style="margin:0 0 8px;">当前浏览器未登录或会话已失效</h2>
       <p style="margin:0;font-size:14px;line-height:1.6;">${esc(msg)}</p>
-      <p style="margin:12px 0 0;font-size:13px;color:#555;">请让家庭管理员重新生成扫码入口，或自己在微信发送 <code>/打开app</code> 获取新链接。</p>
+      <div style="margin:14px 0 0;padding:12px;border-radius:12px;background:#FFFFFF;color:#374151;font-size:13px;line-height:1.65;text-align:left;">
+        <b>常见原因与恢复方法：</b><br>
+        1. 若您刚在微信里点过「确认登录」，又点「在浏览器打开」：登录状态留在了微信内，当前浏览器尚未登录。请重新获取链接，<b>先在微信右上角选择「在默认浏览器打开」</b>，再到浏览器里点登录；<br>
+        2. 成人成员可直接在自己微信给机器人发 <code>/打开app</code> 获取新链接；<br>
+        3. 老人/帮手或设备被吊销时，请让管理员在 Mac mini「设置 → 成员与开通管理」重新扫码开通。
+      </div>
     </div>`;
+}
+
+function isStandaloneMode() {
+  return Boolean(
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || window.navigator.standalone
+  );
+}
+
+function openPwaInstallGuide() {
+  const appUrl = (APP.me && APP.me.public_app_url) ? APP.me.public_app_url : (location.origin + '/app');
+  openModal(`
+    <h3 class="card-title">📲 添加到手机桌面（做成独立 App）</h3>
+    <div class="info-box">
+      添加到桌面后，直接点手机桌面图标即可全屏秒开（30 天免重登），关掉微信也不会找不到页面！
+    </div>
+    <div style="font-size:13px;line-height:1.65;">
+      <b>🍎 iPhone（必须用自带 Safari）：</b><br>
+      1. 在 Safari 打开本页面（不要在微信内）；<br>
+      2. 点击底部中间 <b>分享按钮（方框向上箭头）</b> → 选择 <b>「添加到主屏幕」</b> → 点右上角「添加」。<br><br>
+      <b>🤖 安卓手机（推荐 Chrome / 系统浏览器）：</b><br>
+      1. 在 Chrome 打开本页面 → 点击右上角 <b>「⋮」</b> 菜单；<br>
+      2. 点击 <b>「安装应用」</b> 或 <b>「添加到主屏幕」</b> → 确认添加。<br>
+      <span class="sub">（若桌面未出现图标，请在系统设置中给浏览器开启「桌面快捷方式」权限）</span>
+    </div>
+    <div>
+      <label class="field-label">永久首页地址（已登录浏览器直接打开即可，无需重扫）</label>
+      <input class="input mono" readonly value="${esc(appUrl)}" onclick="this.select()" />
+    </div>
+    <div class="row">
+      <button class="btn primary" style="flex:1;" onclick="copyText('${esc(appUrl)}','已复制永久首页地址')">📋 复制永久首页地址</button>
+      <button class="btn" onclick="closeModal()">知道了</button>
+    </div>`);
 }
 
 function setupNav() {
@@ -386,24 +453,25 @@ function setupNav() {
     nav.style.display = 'none';
     return;
   }
+  const sc = new Set(me.scopes || []);
   let tabs = [];
   if (me.role === 'admin') {
     tabs = [
       ['home', '🏠', '总览'],
       ['kitchen', '🛒', '菜与购'],
-      ['ledger', '💰', '账本'],
+      ['ledger', '📝', '记录'],
       ['study', '📚', '学习'],
-      ['admin', '⚙️', '家庭监控']
+      ['admin', '⚙️', '设置']
     ];
   } else if (me.role === 'co_admin') {
-    tabs = [
-      ['home', '🏠', '总览'],
-      ['kitchen', '🛒', '菜与购'],
-      ['ledger', '💰', '我的账本'],
-      ['study', '📚', '学习']
-    ];
+    tabs.push(['home', '🏠', '总览']);
+    if (sc.has('kitchen') || sc.has('shopping') || sc.has('inventory')) tabs.push(['kitchen', '🛒', '菜与购']);
+    if (sc.has('ledger_mine') || sc.has('ledger_shared')) tabs.push(['ledger', '📝', '记录']);
+    if (sc.has('study')) tabs.push(['study', '📚', '学习']);
+  } else if (me.role === 'member') {
+    if (sc.has('ledger_mine') || sc.has('ledger_shared')) tabs.push(['ledger', '📝', '记录']);
+    if (!tabs.length) tabs.push(['helper_empty', 'ℹ️', '权限说明']);
   } else {
-    const sc = new Set(me.scopes || []);
     if (sc.has('shopping')) tabs.push(['helper_shopping', '🛒', '买菜打勾']);
     if (sc.has('menu')) tabs.push(['helper_menu', '🍲', '今日菜单']);
     if (sc.has('study')) tabs.push(['study', '📚', '学习清单']);
@@ -451,10 +519,14 @@ async function renderView() {
 
 /* ==================== 总览 ==================== */
 async function renderHome() {
+  const sc = new Set((APP.me && APP.me.scopes) || []);
+  const isAdmin = APP.me && APP.me.role === 'admin';
+  const canShop = isAdmin || sc.has('shopping');
+  const canStudy = isAdmin || sc.has('study');
   const [draftsData, shopData, studyData] = await Promise.all([
     api('/api/drafts'),
-    api('/api/kitchen/shopping'),
-    api('/api/study')
+    canShop ? api('/api/kitchen/shopping').catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+    canStudy ? api('/api/study').catch(() => ({ tasks: [] })) : Promise.resolve({ tasks: [] })
   ]);
   const drafts = draftsData.drafts || [];
   const pendingBuy = (shopData.items || []).filter(i => !i.is_staple_check && !i.is_bought).length;
@@ -730,40 +802,111 @@ async function delInv(stdName) {
   } catch (e) { toast(e.message); }
 }
 
-/* ==================== 账本 ==================== */
+/* ==================== 记录（区分账本记录与事情记录，均支持私密与公共追溯） ==================== */
 async function renderLedger() {
-  const data = await api('/api/ledger?view=' + encodeURIComponent(APP.ledgerSub));
+  const sc = new Set((APP.me && APP.me.scopes) || []);
+  const isAdmin = APP.me && APP.me.role === 'admin';
+  const canMine = isAdmin || sc.has('ledger_mine');
+  const canShared = isAdmin || sc.has('ledger_shared');
+  if (APP.ledgerSub === 'mine' && !canMine && canShared) APP.ledgerSub = 'shared';
+  if (APP.ledgerSub === 'shared' && !canShared && canMine) APP.ledgerSub = 'mine';
+
+  const qs = `view=${encodeURIComponent(APP.ledgerSub)}&type=${encodeURIComponent(APP.ledgerType)}&q=${encodeURIComponent(APP.ledgerQuery || '')}`;
+  const data = await api('/api/ledger?' + qs);
+  const isEventMode = APP.ledgerFormMode === 'event';
+  const todayStr = todayISO();
+  const visOptions = [];
+  if (canMine) visOptions.push(`<option value="private">🔒 仅自己可见（私密）</option>`);
+  if (canShared) visOptions.push(`<option value="shared">🏠 家庭公共可见</option>`);
+
   let html = `
     <div class="pill-bar">
-      <button class="pill ${APP.ledgerSub === 'mine' ? 'active' : ''}" onclick="APP.ledgerSub='mine';renderLedger()">🔒 我的账本（含私账）</button>
-      <button class="pill ${APP.ledgerSub === 'shared' ? 'active' : ''}" onclick="APP.ledgerSub='shared';renderLedger()">🏠 家庭公共账</button>
+      ${canMine ? `<button class="pill ${APP.ledgerSub === 'mine' ? 'active' : ''}" onclick="APP.ledgerSub='mine';renderLedger()">🔒 我的记录（含私密）</button>` : ''}
+      ${canShared ? `<button class="pill ${APP.ledgerSub === 'shared' ? 'active' : ''}" onclick="APP.ledgerSub='shared';renderLedger()">🏠 家庭公共记录</button>` : ''}
     </div>
     <div class="card">
-      <div class="card-head"><h3 class="card-title">➕ 快速记一笔</h3></div>
+      <div class="card-head">
+        <h3 class="card-title">➕ 快速新增记录</h3>
+        <div class="pill-bar" style="padding:0;">
+          <button class="pill ${!isEventMode ? 'active' : ''}" onclick="APP.ledgerFormMode='expense';renderLedger()">💰 账本记录</button>
+          <button class="pill ${isEventMode ? 'active' : ''}" onclick="APP.ledgerFormMode='event';renderLedger()">📝 事情记录</button>
+        </div>
+      </div>
+      ${!isEventMode ? `
       <div class="grid2">
-        <input id="lAmt" class="input" type="number" step="0.01" placeholder="金额(元)" />
+        <input id="lAmt" class="input" type="number" step="0.01" placeholder="金额（元）" />
         <select id="lCat">
           <option value="买菜">买菜</option><option value="外食">外食</option>
           <option value="交通">交通</option><option value="购物">购物</option>
-          <option value="教育">教育</option><option value="居家">居家</option><option value="医疗">医疗</option>
+          <option value="教育">教育</option><option value="居家">居家</option>
+          <option value="医疗">医疗</option><option value="娱乐">娱乐</option><option value="其他">其他</option>
         </select>
       </div>
       <div class="grid2">
-        <input id="lNote" class="input" placeholder="备注说明" />
-        <select id="lVis"><option value="private">🔒 仅自己可见(私账)</option><option value="shared">🏠 家庭公共可见</option></select>
+        <input id="lNote" class="input" placeholder="消费备注说明" />
+        <select id="lVis">${visOptions.join('')}</select>
       </div>
-      <button class="btn primary" onclick="addLedger()">记账</button>
+      <button class="btn primary" onclick="addLedger()">💰 保存账本记录</button>
+      ` : `
+      <textarea id="lEventText" class="input" rows="2" placeholder="记录今天做了什么、重要事件或节点，便于日后追溯（如：宝宝独立骑完一圈 / 物业通知周六停水）"></textarea>
+      <div class="grid2">
+        <select id="lEventCat">
+          <option value="亲子">亲子</option><option value="家务">家务</option>
+          <option value="出行">出行</option><option value="工作">工作</option>
+          <option value="学习">学习</option><option value="运动">运动</option>
+          <option value="休闲">休闲</option><option value="社交">社交</option>
+          <option value="心情">心情</option><option value="其他">其他</option>
+        </select>
+        <input id="lDate" class="input" type="date" value="${esc(todayStr)}" max="${esc(todayStr)}" />
+      </div>
+      <div class="grid2">
+        <select id="lVis">${visOptions.join('')}</select>
+        <button class="btn primary" onclick="addEventRecord()">📝 保存事情记录</button>
+      </div>
+      `}
     </div>
-    <div class="card"><div class="card-head"><h3 class="card-title">${APP.ledgerSub === 'shared' ? '🏠 家庭公共流水' : '🔒 我的流水明细'}</h3><span class="badge">${(data.entries || []).length} 笔</span></div>`;
-  (data.entries || []).forEach(e => {
-    const yuan = e.amount_cents != null ? (e.amount_cents / 100).toFixed(2) + ' 元' : '日记';
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">${APP.ledgerSub === 'shared' ? '🏠 家庭公共记录' : '🔒 我的记录明细'}</h3>
+        <span class="badge">${(data.entries || []).length} 条</span>
+      </div>
+      <div class="pill-bar">
+        <button class="pill ${APP.ledgerType === 'all' ? 'active' : ''}" onclick="APP.ledgerType='all';renderLedger()">全部</button>
+        <button class="pill ${APP.ledgerType === 'finance' ? 'active' : ''}" onclick="APP.ledgerType='finance';renderLedger()">💰 账本记录</button>
+        <button class="pill ${APP.ledgerType === 'event' ? 'active' : ''}" onclick="APP.ledgerType='event';renderLedger()">📝 事情记录</button>
+      </div>
+      <div class="row">
+        <input id="lSearch" class="input" style="flex:1;" value="${esc(APP.ledgerQuery || '')}" placeholder="按关键词/分类/日期检索追溯…" onkeydown="if(event.key==='Enter')searchLedger()" />
+        <button class="btn sm primary" onclick="searchLedger()">检索</button>
+        ${APP.ledgerQuery ? `<button class="btn sm" onclick="APP.ledgerQuery='';renderLedger()">清除</button>` : ''}
+      </div>`;
+  const entries = data.entries || [];
+  if (!entries.length) {
+    html += `<div class="sub">暂无符合条件的记录，可在上方新增账本或事情记录。</div>`;
+  }
+  entries.forEach(e => {
+    const isEv = e.kind === 'event' || e.record_type === 'event';
+    const rightTxt = isEv ? '📝 事情' : ((e.amount_cents != null ? (e.amount_cents / 100).toFixed(2) + ' 元' : '—'));
     html += `<div class="list-item">
-      <div><b>${esc(e.category)}</b> · ${esc(e.evidence || '')}<div class="sub">${esc(e.day)} · ${esc(e.actor_name || e.member_id)} · ${e.visibility === 'shared' ? '🏠 公共' : '🔒 私密'}</div></div>
-      <div style="font-weight:800;color:var(--primary);">${esc(yuan)}</div>
+      <div style="min-width:0;flex:1;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="badge">${isEv ? '📝 事情' : '💰 账本'}</span>
+          <b>${esc(e.category)}</b>
+          <span>${esc(e.evidence || '')}</span>
+        </div>
+        <div class="sub" style="margin-top:3px;">${esc(e.day)} · ${esc(e.actor_name || e.member_id)} · ${e.visibility === 'shared' ? '🏠 公共' : '🔒 私密'}</div>
+      </div>
+      <div style="font-weight:800;color:var(--primary);white-space:nowrap;">${esc(rightTxt)}</div>
     </div>`;
   });
   html += `</div>`;
   document.getElementById('mainView').innerHTML = html;
+}
+
+function searchLedger() {
+  const el = document.getElementById('lSearch');
+  APP.ledgerQuery = el ? el.value.trim() : '';
+  renderLedger();
 }
 
 async function addLedger() {
@@ -773,8 +916,21 @@ async function addLedger() {
   const visibility = document.getElementById('lVis').value;
   if (!amount || amount <= 0) return toast('请输入有效金额');
   try {
-    await api('/api/ledger', { method: 'POST', body: JSON.stringify({ amount, category, text, visibility }) });
-    toast('已记账');
+    await api('/api/ledger', { method: 'POST', body: JSON.stringify({ kind: 'expense', amount, category, text, visibility }) });
+    toast('已保存账本记录');
+    await renderLedger();
+  } catch (e) { toast(e.message); }
+}
+
+async function addEventRecord() {
+  const text = (document.getElementById('lEventText')?.value || '').trim();
+  const category = document.getElementById('lEventCat')?.value || '其他';
+  const day = document.getElementById('lDate')?.value || todayISO();
+  const visibility = document.getElementById('lVis')?.value || 'private';
+  if (!text) return toast('请输入要记录的事情内容');
+  try {
+    await api('/api/ledger', { method: 'POST', body: JSON.stringify({ kind: 'event', category, text, date: day, visibility }) });
+    toast('已保存事情记录');
     await renderLedger();
   } catch (e) { toast(e.message); }
 }
@@ -833,110 +989,162 @@ async function delStudy(id) {
   } catch (e) { toast(e.message); }
 }
 
-/* ==================== 管理员端：通用多角色成员 + 双端扫码入驻 + 设备管理 + 监控大盘 ==================== */
+/* ==================== 设置端：成员与开通管理（合并设备凭证与权限） + 内网监控大盘 ==================== */
+function renderDeviceMiniHtml(s) {
+  const loginTime = (s.created_at || '').replace('T', ' ').slice(5, 16);
+  const isCur = Boolean(s.is_current);
+  const active = Boolean(s.active);
+  return `
+    <div class="dev-mini">
+      <div style="min-width:0;flex:1;">
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:13px;">
+          <b>${esc(s.device_label || s.member_name || s.member_id)}</b>
+          ${isCur ? '<span class="badge solid">🟢 当前设备</span>' : ''}
+        </div>
+        <div class="sub" style="font-size:11px;margin-top:2px;">
+          登录于 ${esc(loginTime)} · ${active ? '✅ 有效至 ' + esc((s.expires_at || '').slice(0, 10)) : '🚫 已吊销'}
+        </div>
+      </div>
+      <div class="row" style="flex-shrink:0;gap:5px;">
+        ${active ? `<button class="btn sm" onclick="openRenameModalById('${esc(s.device_id)}')">改名</button>` : ''}
+        ${active && !isCur ? `<button class="btn danger sm" onclick="revokeDev('${esc(s.device_id)}')">吊销</button>` : ''}
+        ${active && isCur ? `<span class="sub" style="font-size:11px;">本机保护中</span>` : ''}
+      </div>
+    </div>`;
+}
+
 async function renderAdmin() {
+  if (APP.adminSub !== 'ops') APP.adminSub = 'family';
   let html = `
     <div class="pill-bar">
-      <button class="pill ${APP.adminSub === 'family' ? 'active' : ''}" onclick="APP.adminSub='family';renderAdmin()">👨‍👩‍👧‍👦 成员与开通入口</button>
-      <button class="pill ${APP.adminSub === 'security' ? 'active' : ''}" onclick="APP.adminSub='security';renderAdmin()">🛡️ 设备管理与帮手权限</button>
+      <button class="pill ${APP.adminSub === 'family' ? 'active' : ''}" onclick="APP.adminSub='family';renderAdmin()">👨‍👩‍👧‍👦 成员与开通管理</button>
       <button class="pill ${APP.adminSub === 'ops' ? 'active' : ''}" onclick="APP.adminSub='ops';renderAdmin()">📊 内网监控大盘</button>
     </div>`;
 
   if (APP.adminSub === 'family') {
     const [mData, sData] = await Promise.all([api('/api/admin/members'), api('/api/admin/schedule')]);
     const members = mData.members || [];
+    const orphanSessions = mData.orphan_sessions || [];
     const wxSupported = Boolean(mData.weixin_qr_supported);
     APP.cache.members = members;
+    APP.cache.scheduleTemplate = sData.template || {};
+    APP.cache.helperScopes = mData.helper_scopes || [];
+    APP.cache.publicAppUrl = mData.public_app_url || (location.origin + '/app');
+    APP.cache.sessionsById = {};
+    members.forEach(m => {
+      (m.active_sessions || []).concat(m.revoked_sessions || []).forEach(s => { APP.cache.sessionsById[s.device_id] = s; });
+    });
+    orphanSessions.forEach(s => { APP.cache.sessionsById[s.device_id] = s; });
 
     html += `
       <div class="card">
         <div class="card-head">
           <div>
-            <h3 class="card-title">👨‍👩‍👧‍👦 家庭成员与双端扫码开通</h3>
-            <div class="sub">添加任意角色成员后，直接点对应按钮扫码即可开通手机端或微信机器人，无需翻手册。</div>
+            <h3 class="card-title">👨‍👩‍👧‍👦 成员与开通管理</h3>
+            <div class="sub">每个成员卡片集成扫码开通、微信绑定、实时权限开关与最近在用设备凭证。主管理员登录自己手机无需新建成员。</div>
           </div>
           <button class="btn primary sm" onclick="openMemberForm()">➕ 添加成员</button>
         </div>`;
 
     members.forEach(m => {
       const roleTag = ROLE_LABELS[m.role] || m.role;
+      const isAdmin = m.role === 'admin';
       const canInvitePWA = (m.role === 'elder' || m.role === 'helper' || (m.role === 'co_admin' && !m.weixin_bound));
       const canBindWX = (m.role === 'co_admin' || m.role === 'member') && m.age_group !== 'child';
       const wxBadge = m.weixin_bound
         ? `<span class="badge">${m.weixin_state === 'ok' ? '💬 微信在线' : '💬 已绑微信'}</span>`
         : (canBindWX ? `<span class="badge warn">💬 未绑微信</span>` : '');
+      const schedBadge = m.in_default_schedule
+        ? `<span class="badge">🍽️ 已入排班</span>`
+        : `<span class="sub" style="font-size:11px;">未入默认排班</span>`;
+      const activeSess = m.active_sessions || [];
+      const revokedSess = m.revoked_sessions || [];
+      const editableScopes = m.editable_scopes || [];
+      const curScopeSet = new Set(m.scopes || []);
+
       html += `
-        <div class="list-item" style="flex-direction:column;align-items:stretch;gap:8px;">
+        <div class="member-card">
           <div class="row">
-            <div>
-              <b>${esc(m.display_name)}</b>
-              <span class="badge" style="margin-left:4px;">${esc(roleTag)}</span>
-              ${wxBadge}
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                <b>${esc(m.display_name)}</b>
+                <span class="badge">${esc(roleTag)}</span>
+                ${wxBadge}
+                ${schedBadge}
+              </div>
               <div class="sub" style="margin-top:3px;">ID: ${esc(m.id)} · 忌口：${esc(m.dietary_notes || '无')} ｜ 过敏：${esc((m.allergies || []).join('、') || '无')}</div>
             </div>
-            <div class="row">
+            <div class="row" style="flex-shrink:0;">
               <button class="btn sm" onclick="openMemberForm('${esc(m.id)}')">✏️ 编辑</button>
-              ${m.role !== 'admin' ? `<button class="btn danger sm" onclick="deleteMember('${esc(m.id)}','${esc(m.display_name)}')">移除</button>` : ''}
+              ${!isAdmin ? `<button class="btn danger sm" onclick="deleteMemberById('${esc(m.id)}')">移除</button>` : ''}
             </div>
           </div>
+
           <div class="row" style="justify-content:flex-start;">
-            ${canInvitePWA ? `<button class="btn primary sm" onclick="openInviteModal('${esc(m.id)}','${esc(m.display_name)}','${esc(m.role)}')">📱 邀请上手机(扫码/链接)</button>` : ''}
-            ${m.role === 'co_admin' && m.weixin_bound ? `<span class="sub">✅ 已绑定独立微信：对方直接在微信发 <code>/打开app</code> 即可登录私密手机端</span>` : ''}
-            ${canBindWX && wxSupported && !m.weixin_bound ? `<button class="btn sm" onclick="startWeixinBind('${esc(m.id)}','${esc(m.display_name)}')">💬 扫码绑定微信</button>` : ''}
-            ${canBindWX && m.weixin_bound && !m.weixin_is_primary ? `<button class="btn sm danger" onclick="unbindWeixin('${esc(m.id)}','${esc(m.display_name)}')">解绑微信</button>` : ''}
+            ${isAdmin ? `<button class="btn primary sm" onclick="openInviteModalById('${esc(m.id)}')">📱 扫码登录我的手机</button><span class="sub">或直接用主微信发 <code>/打开app</code>（无需新建成员）</span>` : ''}
+            ${canInvitePWA ? `<button class="btn primary sm" onclick="openInviteModalById('${esc(m.id)}')">📱 邀请上手机(扫码/链接)</button>` : ''}
+            ${m.role === 'co_admin' && m.weixin_bound ? `<button class="btn sm" onclick="openCoAdminLoginGuide('${esc(m.id)}')">📋 复制手机登录指引</button>` : ''}
+            ${canBindWX && wxSupported && !m.weixin_bound ? `<button class="btn sm" onclick="startWeixinBindById('${esc(m.id)}')">💬 扫码绑定微信</button>` : ''}
+            ${canBindWX && m.weixin_bound && !m.weixin_is_primary ? `<button class="btn sm danger" onclick="unbindWeixinById('${esc(m.id)}')">解绑微信</button>` : ''}
           </div>
+
+          ${editableScopes.length ? `
+          <div class="sub-panel">
+            <div style="font-size:12px;font-weight:700;color:var(--fg);">🔑 权限管理（勾选后立即生效）</div>
+            <div class="scope-checks" id="mscopes_${esc(m.id)}">
+              ${editableScopes.map(sc => `
+                <label>
+                  <input type="checkbox" value="${esc(sc.key)}" ${curScopeSet.has(sc.key) ? 'checked' : ''} onchange="saveMemberScopes('${esc(m.id)}')" />
+                  ${esc(sc.label)}
+                </label>`).join('')}
+            </div>
+          </div>` : ''}
+
+          ${(m.role !== 'profile_only' || activeSess.length > 0 || revokedSess.length > 0) ? `
+          <div class="sub-panel">
+            <div class="row">
+              <span style="font-size:12px;font-weight:700;color:var(--fg);">📱 在用设备凭证（${activeSess.length} 台）</span>
+              ${activeSess.length === 0 ? `<span class="sub" style="font-size:11px;">暂无活跃设备</span>` : ''}
+            </div>
+            ${activeSess.map(renderDeviceMiniHtml).join('')}
+            ${revokedSess.length ? `
+              <details class="revoked-fold">
+                <summary>查看最近 ${revokedSess.length} 条已吊销历史凭证</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                  ${revokedSess.map(renderDeviceMiniHtml).join('')}
+                </div>
+              </details>` : ''}
+          </div>` : ''}
         </div>`;
     });
+
+    if (orphanSessions.length) {
+      const hasOrphanHelper = orphanSessions.some(s => s.role === 'helper');
+      const hScopes = new Set(APP.cache.helperScopes || []);
+      html += `
+        <div class="sub-panel" style="margin-top:6px;">
+          <div style="font-size:12px;font-weight:700;color:var(--warn-fg);">🧩 通用/历史在用凭证（如通过微信 /打开app 帮手 签发的临时会话）</div>
+          ${hasOrphanHelper ? `
+          <div style="margin:4px 0 6px;">
+            <div class="sub" style="margin-bottom:4px;">🔑 临时帮手实时模块权限（勾选立即生效）：</div>
+            <div class="scope-checks" id="legacyHelperScopes">
+              <label><input type="checkbox" value="shopping" ${hScopes.has('shopping') ? 'checked' : ''} onchange="saveLegacyHelperScopes()" /> 超市买菜打勾</label>
+              <label><input type="checkbox" value="menu" ${hScopes.has('menu') ? 'checked' : ''} onchange="saveLegacyHelperScopes()" /> 今日菜单只读</label>
+              <label><input type="checkbox" value="study" ${hScopes.has('study') ? 'checked' : ''} onchange="saveLegacyHelperScopes()" /> 学习清单勾选</label>
+            </div>
+          </div>` : ''}
+          ${orphanSessions.map(renderDeviceMiniHtml).join('')}
+        </div>`;
+    }
+
     html += `</div>
       <div class="card">
-        <div class="card-head"><h3 class="card-title">📅 三餐排班默认模板</h3></div>
+        <div class="card-head">
+          <h3 class="card-title">📅 三餐排班默认模板</h3>
+          <button class="btn sm" onclick="openScheduleModal()">✏️ 调整排班</button>
+        </div>
         <pre class="mono" style="white-space:pre-wrap;margin:0;">${esc(sData.summary || '')}</pre>
       </div>`;
-  } else if (APP.adminSub === 'security') {
-    const dData = await api('/api/admin/devices');
-    const scopes = new Set(dData.helper_scopes || []);
-    const sessions = dData.sessions || [];
-    html += `
-      <div class="card">
-        <div class="card-head"><h3 class="card-title">🧑‍🍳 帮手细粒度模块开关（实时生效）</h3></div>
-        <div class="row" style="justify-content:flex-start;gap:16px;">
-          <label><input type="checkbox" id="hs_shopping" ${scopes.has('shopping') ? 'checked' : ''} onchange="saveHelperScopes()"> 超市买菜打勾</label>
-          <label><input type="checkbox" id="hs_menu" ${scopes.has('menu') ? 'checked' : ''} onchange="saveHelperScopes()"> 今日菜单只读</label>
-          <label><input type="checkbox" id="hs_study" ${scopes.has('study') ? 'checked' : ''} onchange="saveHelperScopes()"> 学习清单勾选</label>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h3 class="card-title">📱 已授权设备会话</h3>
-            <div class="sub">自动识别机型与浏览器，高亮“当前设备”防误踢；点击可自定义备注名称。</div>
-          </div>
-          <button class="btn primary sm" onclick="APP.adminSub='family';renderAdmin()">➕ 给家人开通入口</button>
-        </div>`;
-    if (!sessions.length) html += `<div class="sub">暂无已登录设备。</div>`;
-    sessions.forEach(s => {
-      const loginTime = (s.created_at || '').replace('T', ' ').slice(5, 16);
-      const roleTag = ROLE_LABELS[s.role] || s.role;
-      html += `
-        <div class="list-item">
-          <div style="min-width:0;flex:1;">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <b>${esc(s.device_label || s.member_name)}</b>
-              <span class="badge">${esc(roleTag)}</span>
-              ${s.is_current ? '<span class="badge solid">🟢 当前设备</span>' : ''}
-            </div>
-            <div class="sub" style="margin-top:3px;">
-              归属：${esc(s.member_name || s.member_id)} · 登录于 ${esc(loginTime)} · ${s.active ? '✅ 有效至 ' + esc((s.expires_at || '').slice(0, 10)) : '🚫 已吊销'}
-            </div>
-          </div>
-          <div class="row" style="flex-shrink:0;">
-            ${s.active ? `<button class="btn sm" onclick="openRenameModal('${esc(s.device_id)}','${esc(s.device_label || '')}')">改名</button>` : ''}
-            ${s.active && !s.is_current ? `<button class="btn danger sm" onclick="revokeDev('${esc(s.device_id)}')">吊销</button>` : ''}
-            ${s.active && s.is_current ? `<span class="sub" style="font-size:11px;">本机保护中</span>` : ''}
-          </div>
-        </div>`;
-    });
-    html += `</div>`;
   } else {
     const oData = await api('/api/ops/overview');
     const rt = oData.ai_runtime || {};
@@ -1017,11 +1225,195 @@ async function renderAdmin() {
   document.getElementById('mainView').innerHTML = html;
 }
 
+function findCachedMember(memberId) {
+  return (APP.cache.members || []).find(m => m.id === memberId) || null;
+}
+
+async function saveMemberScopes(memberId) {
+  const st = APP.scopeSyncState[memberId] || (APP.scopeSyncState[memberId] = { busy: false, dirty: false });
+  if (st.busy) {
+    st.dirty = true;
+    return;
+  }
+  st.busy = true;
+  try {
+    while (true) {
+      st.dirty = false;
+      const box = document.getElementById('mscopes_' + memberId);
+      if (!box) break;
+      const scopes = Array.from(box.querySelectorAll('input[type="checkbox"]:checked')).map(el => el.value);
+      const res = await api(`/api/admin/members/${encodeURIComponent(memberId)}/scopes`, {
+        method: 'POST',
+        body: JSON.stringify({ scopes })
+      });
+      if (!st.dirty) {
+        const confirmed = new Set(res.scopes || []);
+        const curBox = document.getElementById('mscopes_' + memberId);
+        if (curBox) {
+          curBox.querySelectorAll('input[type="checkbox"]').forEach(el => {
+            el.checked = confirmed.has(el.value);
+          });
+        }
+        toast('已实时生效该成员权限');
+        break;
+      }
+    }
+  } catch (e) {
+    toast(e.message);
+    await renderAdmin();
+  } finally {
+    st.busy = false;
+  }
+}
+
+async function saveLegacyHelperScopes() {
+  const key = '__legacy_helper__';
+  const st = APP.scopeSyncState[key] || (APP.scopeSyncState[key] = { busy: false, dirty: false });
+  if (st.busy) {
+    st.dirty = true;
+    return;
+  }
+  st.busy = true;
+  try {
+    while (true) {
+      st.dirty = false;
+      const box = document.getElementById('legacyHelperScopes');
+      if (!box) break;
+      const scopes = Array.from(box.querySelectorAll('input[type="checkbox"]:checked')).map(el => el.value);
+      const res = await api('/api/admin/helper/scopes', {
+        method: 'POST',
+        body: JSON.stringify({ scopes })
+      });
+      if (!st.dirty) {
+        APP.cache.helperScopes = res.scopes || [];
+        const confirmed = new Set(APP.cache.helperScopes);
+        const curBox = document.getElementById('legacyHelperScopes');
+        if (curBox) {
+          curBox.querySelectorAll('input[type="checkbox"]').forEach(el => {
+            el.checked = confirmed.has(el.value);
+          });
+        }
+        toast('已实时更新临时帮手权限');
+        break;
+      }
+    }
+  } catch (e) {
+    toast(e.message);
+    await renderAdmin();
+  } finally {
+    st.busy = false;
+  }
+}
+
+function openCoAdminLoginGuide(memberId) {
+  const m = findCachedMember(memberId);
+  const name = m ? m.display_name : memberId;
+  const appUrl = APP.cache.publicAppUrl || (location.origin + '/app');
+  const guideText = `【家庭助手手机端登录步骤】\n1. 用你自己绑定的微信给机器人发送：/打开app\n2. 复制收到的链接，粘贴到手机浏览器（苹果用 Safari / 安卓用 Chrome）打开，再点击「确认在此设备登录」（不要先在微信内点登录再跳转）\n3. 登录后点浏览器菜单「添加到主屏幕」，以后直接点桌面图标即可秒开（常驻首页：${appUrl}）。`;
+  openModal(`
+    <h3 class="card-title">📋 【${esc(name)}】手机端登录指引</h3>
+    <div class="info-box">
+      因该成员已绑定独立微信并拥有私密记录隔离保护，系统禁止管理员代签二维码，请由对方本人按以下 3 步登录：
+    </div>
+    <textarea class="input" rows="6" readonly onclick="this.select()">${esc(guideText)}</textarea>
+    <div class="row">
+      <button class="btn primary" style="flex:1;" onclick="copyText(document.querySelector('#modalCard textarea').value,'已复制指引话术，可发给家人')">📋 一键复制发给家人</button>
+      <button class="btn" onclick="closeModal()">关闭</button>
+    </div>`);
+}
+
+const SCHEDULE_SLOT_MAP = {
+  '工作日早餐': { days: ['mon', 'tue', 'wed', 'thu', 'fri'], meal: 'breakfast' },
+  '工作日午餐': { days: ['mon', 'tue', 'wed', 'thu', 'fri'], meal: 'lunch' },
+  '工作日晚餐': { days: ['mon', 'tue', 'wed', 'thu', 'fri'], meal: 'dinner' },
+  '周末早餐': { days: ['sat', 'sun'], meal: 'breakfast' },
+  '周末午餐': { days: ['sat', 'sun'], meal: 'lunch' },
+  '周末晚餐': { days: ['sat', 'sun'], meal: 'dinner' },
+  '每天晚餐': { days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], meal: 'dinner' }
+};
+
+function openScheduleModal() {
+  const members = APP.cache.members || [];
+  openModal(`
+    <h3 class="card-title">📅 快速调整默认排班</h3>
+    <div class="sub">选择餐次时段并勾选默认在家用餐的成员，保存后立即更新排班模板。</div>
+    <div>
+      <label class="field-label">调整时段</label>
+      <select id="scSlot" onchange="syncScheduleCheckboxes()">
+        <option value="工作日早餐">工作日早餐（周一至周五）</option>
+        <option value="工作日午餐">工作日午餐（周一至周五）</option>
+        <option value="工作日晚餐" selected>工作日晚餐（周一至周五）</option>
+        <option value="周末早餐">周末早餐（周六日）</option>
+        <option value="周末午餐">周末午餐（周六日）</option>
+        <option value="周末晚餐">周末晚餐（周六日）</option>
+        <option value="每天晚餐">每天晚餐（全周）</option>
+      </select>
+    </div>
+    <div id="scDiffWarn" class="warn-box" style="display:none;font-size:12px;"></div>
+    <div>
+      <label class="field-label">默认用餐成员（都不选表示该时段不做饭）</label>
+      <div class="scope-checks" id="scDiners">
+        ${members.map(m => `<label><input type="checkbox" value="${esc(m.id)}" /> ${esc(m.display_name)}</label>`).join('')}
+      </div>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="submitScheduleUpdate()">保存排班</button>
+    </div>`);
+  syncScheduleCheckboxes();
+}
+
+function syncScheduleCheckboxes() {
+  const slotKey = document.getElementById('scSlot')?.value || '工作日晚餐';
+  const spec = SCHEDULE_SLOT_MAP[slotKey];
+  const tpl = APP.cache.scheduleTemplate || {};
+  const warnEl = document.getElementById('scDiffWarn');
+  if (!spec) return;
+  const sets = spec.days.map(d => {
+    const s = (tpl[d] || {})[spec.meal] || {};
+    return s.enabled ? new Set(s.diners || []) : new Set();
+  });
+  const firstSig = sets.length ? Array.from(sets[0]).sort().join(',') : '';
+  const differs = sets.some(st => Array.from(st).sort().join(',') !== firstSig);
+  const selected = new Set();
+  if (sets.length) {
+    sets[0].forEach(id => {
+      if (sets.every(st => st.has(id))) selected.add(id);
+    });
+  }
+  document.querySelectorAll('#scDiners input[type="checkbox"]').forEach(el => {
+    el.checked = selected.has(el.value);
+  });
+  if (warnEl) {
+    if (differs) {
+      warnEl.style.display = 'block';
+      warnEl.textContent = '⚠️ 提示：该时段内不同日期的原有排班不完全一致，点击「保存排班」后将按本次勾选统一更新该时段所有日期。';
+    } else {
+      warnEl.style.display = 'none';
+      warnEl.textContent = '';
+    }
+  }
+}
+
+async function submitScheduleUpdate() {
+  const slot = document.getElementById('scSlot')?.value || '';
+  const checked = Array.from(document.querySelectorAll('#scDiners input[type="checkbox"]:checked')).map(el => el.value);
+  const diners = checked.length ? checked.join(',') : '不做';
+  try {
+    const r = await api('/api/admin/schedule', { method: 'POST', body: JSON.stringify({ selector: slot, diners }) });
+    closeModal();
+    toast(r.message ? String(r.message).split('\\n')[0].slice(0, 60) : '排班已更新');
+    await renderAdmin();
+  } catch (e) { toast(e.message); }
+}
+
 function openMemberForm(editId = '') {
-  const existing = (APP.cache.members || []).find(m => m.id === editId);
+  const existing = findCachedMember(editId);
   const isAdmin = existing && existing.role === 'admin';
+  const defaultJoinSched = existing ? Boolean(existing.in_default_schedule) : true;
   openModal(`
     <h3 class="card-title">${existing ? '✏️ 编辑成员：' + esc(existing.display_name) : '➕ 添加新家庭成员'}</h3>
+    ${!existing ? `<div class="info-box" style="font-size:12px;">💡 <b>防呆提示：</b>主管理员本人的手机<b>无需新建成员</b>，直接在「主管理员」卡片点「📱 扫码登录我的手机」或主微信发 <code>/打开app</code> 即可同步登录。</div>` : ''}
     <div>
       <label class="field-label">姓名 / 称呼（如：妻子、奶奶、张阿姨）</label>
       <input id="mfName" class="input" value="${esc(existing ? existing.display_name : '')}" placeholder="输入中文称呼" />
@@ -1029,8 +1421,8 @@ function openMemberForm(editId = '') {
     ${existing ? `<input type="hidden" id="mfId" value="${esc(existing.id)}" />` : `
     <div>
       <label class="field-label">系统角色（决定权限与手机界面）</label>
-      <select id="mfRole">
-        <option value="co_admin">共同管理 (co_admin · 共享厨房学习 + 个人私账隔离)</option>
+      <select id="mfRole" onchange="onNewRoleChange()">
+        <option value="co_admin">共同管理 (co_admin · 共享厨房学习 + 个人私密隔离)</option>
         <option value="elder">长辈做饭端 (elder · 大字步骤图轮播)</option>
         <option value="helper">帮手/保姆 (helper · 限时买菜打勾与受限权限)</option>
         <option value="profile_only">仅排班与忌口档案 (如小朋友)</option>
@@ -1069,10 +1461,22 @@ function openMemberForm(editId = '') {
       <label class="field-label">饮食忌口备注（如：不吃辣、少油软烂）</label>
       <input id="mfNotes" class="input" value="${esc(existing ? (existing.dietary_notes || '') : '')}" placeholder="没有可留空" />
     </div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+      <input type="checkbox" id="mfJoinSched" ${defaultJoinSched ? 'checked' : ''} />
+      <span>加入家庭三餐默认排班（勾选后支持微信语音说“明晚我不吃”请假）</span>
+    </label>
     <div class="row">
       <button class="btn" onclick="closeModal()">取消</button>
       <button class="btn primary" onclick="saveMemberForm()">保存成员</button>
     </div>`);
+}
+
+function onNewRoleChange() {
+  const role = document.getElementById('mfRole')?.value || '';
+  const chk = document.getElementById('mfJoinSched');
+  if (chk) chk.checked = (role !== 'helper');
+  const ageSel = document.getElementById('mfAge');
+  if (ageSel && role === 'elder') ageSel.value = 'elder';
 }
 
 async function saveMemberForm() {
@@ -1083,6 +1487,8 @@ async function saveMemberForm() {
   const algRaw = document.getElementById('mfAllergies').value.trim();
   const allergies = algRaw ? algRaw.split(/[,，、;；\\s]+/).map(x => x.trim()).filter(Boolean) : [];
   const cAgeRaw = document.getElementById('mfChildAge').value.trim();
+  const joinSched = Boolean(document.getElementById('mfJoinSched')?.checked);
+  const existing = idEl ? findCachedMember(idEl.value) : null;
   const payload = {
     id: idEl ? idEl.value : '',
     display_name: name,
@@ -1091,6 +1497,10 @@ async function saveMemberForm() {
     allergies,
     child_age_years: cAgeRaw ? Number(cAgeRaw) : null,
   };
+  // 编辑已有成员时，仅当排班勾选状态实际发生变化才提交 join_default_schedule，避免改名等普通编辑误触排班
+  if (!existing || joinSched !== Boolean(existing.in_default_schedule)) {
+    payload.join_default_schedule = joinSched;
+  }
   if (roleEl) payload.role = roleEl.value;
   try {
     await api('/api/admin/members', { method: 'POST', body: JSON.stringify(payload) });
@@ -1098,6 +1508,11 @@ async function saveMemberForm() {
     toast('成员档案已保存');
     await renderAdmin();
   } catch (e) { toast(e.message); }
+}
+
+function deleteMemberById(memberId) {
+  const m = findCachedMember(memberId);
+  deleteMember(memberId, m ? m.display_name : memberId);
 }
 
 async function deleteMember(memberId, name) {
@@ -1119,14 +1534,21 @@ async function confirmDeleteMember(memberId) {
   } catch (e) { toast(e.message); }
 }
 
+function openInviteModalById(memberId) {
+  const m = findCachedMember(memberId);
+  if (!m) return;
+  openInviteModal(m.id, m.display_name, m.role);
+}
+
 function openInviteModal(memberId, memberName, role) {
   const isHelper = role === 'helper';
+  const isAdmin = role === 'admin';
   openModal(`
-    <h3 class="card-title">📱 为【${esc(memberName)}】生成手机入口</h3>
-    <div class="sub">角色：<b>${esc(ROLE_LABELS[role] || role)}</b>。生成后让对方手机直接扫码，或复制链接发给对方。</div>
+    <h3 class="card-title">${isAdmin ? '📱 扫码登录我的手机（主管理员）' : '📱 为【' + esc(memberName) + '】生成手机入口'}</h3>
+    <div class="sub">角色：<b>${esc(ROLE_LABELS[role] || role)}</b>。生成后用手机浏览器扫码，或复制链接到 Safari/Chrome 打开登录。</div>
     <div>
       <label class="field-label">设备归属备注（登录时会自动叠加真实机型）</label>
-      <input id="invLabel" class="input" value="${esc(memberName)}" />
+      <input id="invLabel" class="input" value="${esc(isAdmin ? memberName + '的手机' : memberName)}" />
     </div>
     ${isHelper ? `
     <div>
@@ -1135,11 +1557,13 @@ function openInviteModal(memberId, memberName, role) {
     </div>` : ''}
     <div class="row">
       <button class="btn" onclick="closeModal()">取消</button>
-      <button class="btn primary" id="invGenBtn" onclick="doIssueInvite('${esc(memberId)}','${esc(memberName)}','${esc(role)}')">生成离线二维码与链接</button>
+      <button class="btn primary" id="invGenBtn" onclick="doIssueInvite('${esc(memberId)}','${esc(role)}')">生成离线二维码与链接</button>
     </div>`);
 }
 
-async function doIssueInvite(memberId, memberName, role) {
+async function doIssueInvite(memberId, role) {
+  const m = findCachedMember(memberId);
+  const memberName = m ? m.display_name : memberId;
   const label = (document.getElementById('invLabel')?.value || memberName).trim();
   const days = Number(document.getElementById('invDays')?.value || 0);
   const btn = document.getElementById('invGenBtn');
@@ -1153,10 +1577,11 @@ async function doIssueInvite(memberId, memberName, role) {
     let left = 60;
     openModal(`
       <h3 class="card-title">✅ 【${esc(memberName)}】一次性登录入口</h3>
-      <div class="info-box">
-        <b>怎么用（两步防误烧）：</b><br>
-        1. 面对面：让对方手机相机或微信扫下方二维码；<br>
-        2. 远程发微信：点下方「复制链接」转发，<b>复制不会烧掉链接</b>，对方打开后点“确认在此设备登录”即生效！
+      <div class="warn-box" style="font-size:12px;">
+        <b>📲 正确登录姿势（防误烧 & 方便加桌面 App）：</b><br>
+        1. 用微信扫下方二维码打开确认页后，<b>先不要点微信里的登录按钮</b>，直接点右上角 <code>···</code> → <b>「在默认浏览器打开」</b>（Safari / Chrome）再点确认登录！<br>
+        2. 也可点下方「复制链接」直接粘贴到手机浏览器打开；复制和跳转均<b>不会消耗</b>链接。<br>
+        3. 登录成功后点浏览器「添加到主屏幕」，以后直接点桌面图标秒开。
       </div>
       ${r.qr_data_url ? `<img class="qr-img" src="${r.qr_data_url}" alt="离线扫码登录二维码" />` : ''}
       <div style="text-align:center;font-weight:800;color:var(--primary);" id="qrCountdown">⏱ 剩余有效时间：60 秒</div>
@@ -1184,8 +1609,13 @@ async function doIssueInvite(memberId, memberName, role) {
   }
 }
 
+function startWeixinBindById(memberId) {
+  const m = findCachedMember(memberId);
+  startWeixinBind(memberId, m ? m.display_name : memberId);
+}
+
 async function startWeixinBind(memberId, memberName) {
-  openModal(`<h3 class="card-title">💬 正在获取【${esc(memberName)}】的微信绑定二维码…</h3><div class="sub">请稍候，正在连接微信服务器。</div>`);
+  openModal(`<h3 class="card-title">💬 正在获取【${esc(memberName)}】的微信绑定二维码…</h3><div class="sub">请稍候，正在连接微信服务器。注意：请使用【该成员本人】的微信号扫码，切勿拿主管理员微信号重复扫码。</div>`);
   try {
     const r = await api('/api/admin/weixin/bind/start', { method: 'POST', body: JSON.stringify({ member_id: memberId }) });
     renderWeixinBindModal(r);
@@ -1236,6 +1666,11 @@ async function submitWeixinVCode(bindId) {
   } catch (e) { toast(e.message); }
 }
 
+function unbindWeixinById(memberId) {
+  const m = findCachedMember(memberId);
+  unbindWeixin(memberId, m ? m.display_name : memberId);
+}
+
 async function unbindWeixin(memberId, name) {
   openModal(`
     <h3 class="card-title">解除【${esc(name)}】的微信绑定？</h3>
@@ -1253,6 +1688,11 @@ async function confirmUnbindWeixin(memberId) {
     toast('已解除该成员微信绑定');
     await renderAdmin();
   } catch (e) { toast(e.message); }
+}
+
+function openRenameModalById(deviceId) {
+  const s = (APP.cache.sessionsById || {})[deviceId];
+  openRenameModal(deviceId, s ? (s.device_label || '') : '');
 }
 
 function openRenameModal(deviceId, oldLabel) {
@@ -1273,17 +1713,6 @@ async function submitRenameDev(deviceId) {
     closeModal();
     toast('设备名称已更新');
     await renderAdmin();
-  } catch (e) { toast(e.message); }
-}
-
-async function saveHelperScopes() {
-  const scopes = [];
-  if (document.getElementById('hs_shopping').checked) scopes.push('shopping');
-  if (document.getElementById('hs_menu').checked) scopes.push('menu');
-  if (document.getElementById('hs_study').checked) scopes.push('study');
-  try {
-    await api('/api/admin/helper/scopes', { method: 'POST', body: JSON.stringify({ scopes }) });
-    toast('已实时更新帮手权限');
   } catch (e) { toast(e.message); }
 }
 
@@ -1420,11 +1849,13 @@ function toggleElderAuto() {
 async function boot() {
   try {
     APP.me = await api('/api/me');
-    const roleNames = { admin: '管理员', co_admin: '共同管理', elder: '极简大字做饭', helper: '帮手(限时)' };
+    const roleNames = { admin: '管理员', co_admin: '共同管理', member: '家庭成员', elder: '极简大字做饭', helper: '帮手(限时)' };
     document.getElementById('avatar').textContent = (APP.me.display_name || '家').slice(0, 1);
     document.getElementById('topTitle').textContent = `${APP.me.household_name || '幸福小家'} · ${APP.me.display_name || APP.me.member_id}`;
     document.getElementById('topSub').textContent = APP.me.is_internal ? '内网直连 · 会话已验证' : 'HTTPS 加密会话已验证';
     document.getElementById('roleBadge').textContent = roleNames[APP.me.role] || APP.me.role;
+    const gBtn = document.getElementById('pwaGuideBtn');
+    if (gBtn) gBtn.style.display = isStandaloneMode() ? 'none' : 'inline-block';
     setupNav();
     await renderView();
   } catch (e) {

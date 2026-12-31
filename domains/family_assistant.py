@@ -817,7 +817,10 @@ class FamilyAssistant:
                         stale_conflict = True
                         raise ValueError("排班已更新，请重新确认用餐人数。")
                 replies = [self._apply(conn, actor, a, f"{base}:{i}", now) for i, a in enumerate(actions)]
-                count = sum(not a["kind"].endswith("_query") and a["kind"] != "study_list" for a in actions)
+                count = sum(
+                    not a["kind"].endswith("_query") and a["kind"] not in ("study_list", "attendance_note")
+                    for a in actions
+                )
                 self.store.status(conn, base, "done" if actions else "cancelled", count)
         except ValueError as exc:
             # 僵尸单自动作废：遇乐观锁版本冲突时在独立事务中移除陈旧单并标 stale，不再残留卡死
@@ -860,17 +863,22 @@ class FamilyAssistant:
             return self.study.apply(conn, actor.member, action, source, now)
         if kind == "shopping":
             return self.hub.shopping.record(conn, actor.member, action, source)
+        if kind == "attendance_note":
+            return str(action.get("summary") or "")
         if kind == "inventory":
             if not self.hub.kitchen.upsert_inventory_items(action["items"], conn=conn, snapshot=action["snapshot"]):
                 raise ValueError("未找到有效食材。")
         elif kind == "attendance":
+            att_day = action.get("day") or action.get("date")
+            if not att_day:
+                raise ValueError("排班日期缺失。")
             conn.execute(
                 """INSERT OR REPLACE INTO meal_attendance_overrides
                    (household_id,meal_date,meal_type,diners_json,spec,enabled,note,updated_at)
                    VALUES (?,?,?,?,?,?,?,?)""",
                 (
                     actor.household,
-                    action["day"],
+                    att_day,
                     action["meal"],
                     json.dumps(action["diners"]),
                     action["spec"],

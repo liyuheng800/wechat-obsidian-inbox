@@ -18,7 +18,7 @@ from ai_gateway import TaskProfile, ToolCall
 from domains.family_identity import Actor, digest
 from domains.identity import infer_meal_spec
 from domains.ledger import LEDGER_KINDS, MONEY_TYPES
-from domains.ledger_parse import CATEGORIES, transaction_summary
+from domains.ledger_parse import CATEGORIES, EVENTS, transaction_summary
 from domains.study_tasks import StudyTasksService, extract_clean_homework_items, infer_subject
 from knowledge.cn_parser import parse_inventory_items, parse_money_cents
 from knowledge.ingredients import (
@@ -60,7 +60,13 @@ BASE_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "kind": {"type": "string", "enum": ["expense", "income", "transfer", "advance", "reimbursement", "event"]},
                 "amount": {"type": ["number", "null"], "description": "人民币金额（元），仅日记 event 可为 null"},
-                "category": {"type": "string", "enum": ["买菜", "交通", "外食", "教育", "医疗", "居家", "娱乐", "购物", "其他"]},
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "买菜", "交通", "外食", "教育", "医疗", "居家", "娱乐", "购物",
+                        "亲子", "学习", "运动", "家务", "工作", "出行", "休闲", "社交", "心情", "其他",
+                    ],
+                },
                 "desc": {"type": "string", "description": "简短事项描述"},
                 "date": {"type": "string", "description": "发生日期 YYYY-MM-DD"},
                 "visibility": {"type": "string", "enum": ["private", "shared"], "description": "默认 private；家庭买菜/公共开销可为 shared"},
@@ -468,7 +474,8 @@ class FamilyIntent:
         )
         if not slot:
             return None
-        diners = [m.id for m in slot.diners] if slot.enabled else []
+        orig_diners = [m.id for m in slot.diners] if slot.enabled else []
+        diners = list(orig_diners)
         members_map = self.hub.identity.members_map()
         for member_id, status in changes:
             if status == "present":
@@ -476,15 +483,30 @@ class FamilyIntent:
                     diners.append(member_id)
             else:
                 diners = [d for d in diners if d != member_id]
+        meal_cn = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}.get(meal, meal)
+        if diners == orig_diners:
+            who_names = "、".join(
+                members_map[m_id].display_name if m_id in members_map else m_id
+                for m_id, _ in changes
+            )
+            cur_names = "、".join(members_map[d].display_name for d in orig_diners if d in members_map) if orig_diners else "无人用餐"
+            return {
+                "kind": "attendance_note",
+                "day": day.isoformat(),
+                "date": day.isoformat(),
+                "meal": meal,
+                "needs_confirmation": False,
+                "summary": f"提示：{day} {meal_cn}排班中原本无需调整「{who_names}」（当前用餐：{cur_names}）；如平时在家吃请在「设置→成员与开通管理」中将其加入默认排班。",
+            }
         with self.hub.db.read() as conn:
             version = conn.execute(
                 "SELECT schedule_ver FROM households WHERE id=?", (self.hub.identity.household_id,)
             ).fetchone()["schedule_ver"]
         spec = infer_meal_spec(meal, [members_map[d] for d in diners if d in members_map]) if diners else ""
-        meal_cn = {"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}.get(meal, meal)
         names = "、".join(members_map[d].display_name for d in diners if d in members_map) if diners else "不做"
         return {
             "kind": "attendance",
+            "day": day.isoformat(),
             "date": day.isoformat(),
             "meal": meal,
             "diners": diners,
@@ -506,10 +528,19 @@ class FamilyIntent:
         )
         if slot is None:
             return None
+        m_map = identity.members_map()
+        member_disp = m_map[member_id].display_name if member_id in m_map else member_id
+        cur_names = "、".join(d.display_name for d in slot.diners) if (slot.enabled and slot.diners) else "无人用餐"
         if status == "absent":
             diners = [d for d in slot.diners if d.id != member_id]
             if len(diners) == len(slot.diners) or not slot.enabled:
-                return None
+                return dict(
+                    kind="attendance_note",
+                    day=slot.meal_date,
+                    meal=meal,
+                    needs_confirmation=False,
+                    summary=f"提示：{day} {slot.meal_cn}排班中原本未安排「{member_disp}」（当前用餐：{cur_names}），无需请假；如平时在家吃请在「设置→成员与开通管理」中将其加入默认排班。",
+                )
             return dict(
                 kind="attendance",
                 day=slot.meal_date,
@@ -521,9 +552,14 @@ class FamilyIntent:
                 summary=f"{day} {slot.meal_cn}不在家吃，剩 {len(diners)} 人",
             )
         # status == "present"
-        m_map = identity.members_map()
         if member_id not in m_map or any(d.id == member_id for d in slot.diners):
-            return None
+            return dict(
+                kind="attendance_note",
+                day=slot.meal_date,
+                meal=meal,
+                needs_confirmation=False,
+                summary=f"提示：「{member_disp}」已在 {day} {slot.meal_cn}排班中（当前用餐：{cur_names}），无需重复添加。",
+            )
         diners = list(slot.diners) + [m_map[member_id]]
         return dict(
             kind="attendance",
@@ -723,18 +759,25 @@ class FamilyIntent:
                     d_obj = now.date()
                 if d_obj > now.date():
                     continue
-                cat = str(args.get("category") or "其他").strip()
-                if cat not in CATEGORIES and cat != "其他":
-                    cat = "其他"
+                raw_cat = str(args.get("category") or "其他").strip()
                 vis = "shared" if str(args.get("visibility") or "private") == "shared" else "private"
                 desc = str(args.get("desc") or raw_span or text[:60]).strip()
                 if kind == "event":
+                    ev_cat = raw_cat if raw_cat in EVENTS else "其他"
+                    # 安全保护：公共事情会向全家展示完整内容，仅当用户原话明确表达公开/共享意图时才允许设为 shared，并在确认卡明示可见性
+                    explicit_share = bool(
+                        re.search(r"公共|公开|共享|分享|全家(?:可见|都能看|知道)?|家里(?:公共|大事)", text or "")
+                    )
+                    ev_vis = "shared" if (vis == "shared" and explicit_share) else "private"
+                    vis_tag = "家庭公共可见" if ev_vis == "shared" else "仅自己可见"
                     actions.append({
                         "kind": "event", "date": d_obj.isoformat(), "text": desc,
-                        "category": "其他", "summary": f"{d_obj.isoformat()} 日记 · {desc}",
+                        "category": ev_cat, "visibility": ev_vis,
+                        "summary": f"{d_obj.isoformat()} 事情（{ev_cat}·{vis_tag}） · {desc}",
                         "needs_confirmation": True,
                     })
                 else:
+                    cat = raw_cat if raw_cat in CATEGORIES else "其他"
                     amt = args.get("amount")
                     if amt is None or isinstance(amt, bool):
                         continue
@@ -899,7 +942,7 @@ class FamilyIntent:
 
         if uncertain or len(actions) > 1:
             for a in actions:
-                if not a["kind"].endswith("_query") and a["kind"] != "study_list":
+                if not a["kind"].endswith("_query") and a["kind"] not in ("study_list", "attendance_note"):
                     a["needs_confirmation"] = True
 
         prepared = [

@@ -377,6 +377,113 @@ def list_member_weixin_accounts(data_dir: Path, primary_status_file: Optional[Pa
     return accounts
 
 
+_WEIXIN_BIND_COMMIT_LOCK = threading.Lock()
+
+
+def _load_members_for_conflict(cfg) -> list:
+    """尽力从本地 SQLite 读取当前家庭成员列表（供 CLI/relogin 冲突防呆统一查重，失败时安全降级为空列表）。"""
+    data_dir = getattr(cfg, "data_dir", None)
+    if not data_dir:
+        return []
+    try:
+        from domains.identity import IdentityService
+        from storage.db import Database
+        db = Database(Path(data_dir), vault_dir=getattr(cfg, "vault", None))
+        ident = IdentityService(db, getattr(cfg, "household", None) or {}, getattr(cfg, "members", None) or [])
+        return ident.list_members()
+    except Exception:
+        return []
+
+
+def find_weixin_uid_conflict(
+    data_dir: Path,
+    target_member_id: str,
+    ilink_user_id: str,
+    *,
+    owner_member_id: str = "me",
+    primary_owner_uid: str = "",
+    primary_token_file: Optional[Path] = None,
+    members_list: Optional[list] = None,
+    bindings: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    同微信号重复绑定防呆检查：
+    统一检查主凭证、扩展成员凭证池、SQLite members.weixin_uid 以及配置项 family_assistant.bindings；
+    若扫码确认返回的 ilink_user_id 已归属主管理员或其他家庭成员，返回冲突成员信息，严禁覆盖绑定造成账号分裂。
+    """
+    uid = (ilink_user_id or "").strip()
+    target = (target_member_id or "").strip()
+    if not uid:
+        return None
+    name_map = {}
+    for m in (members_list or []):
+        mid_m = getattr(m, "id", None) or (m.get("id") if isinstance(m, dict) else "")
+        disp_m = getattr(m, "display_name", None) or (m.get("display_name") if isinstance(m, dict) else "")
+        if mid_m:
+            name_map[str(mid_m)] = str(disp_m or mid_m)
+
+    # 1. 检查主管理员微信 UID（运行态内存 + 主凭证文件）
+    if target != owner_member_id:
+        p_uid = (primary_owner_uid or "").strip()
+        if not p_uid:
+            ptf = primary_token_file or (core.BASE_DIR / "weixin_token.json")
+            if ptf.is_file():
+                try:
+                    p_uid = str(json.loads(ptf.read_text("utf-8")).get("ilink_user_id") or "").strip()
+                except Exception:
+                    p_uid = ""
+        if p_uid and p_uid == uid:
+            return {
+                "member_id": owner_member_id,
+                "display_name": name_map.get(owner_member_id, "主管理员"),
+                "is_primary": True,
+            }
+
+    # 2. 检查所有其他扩展成员独立凭证文件
+    root = Path(data_dir).expanduser() / "weixin_accounts"
+    if root.is_dir():
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir() or sub.name == target:
+                continue
+            tf = sub / "token.json"
+            if not tf.is_file():
+                continue
+            try:
+                other_uid = str(json.loads(tf.read_text("utf-8")).get("ilink_user_id") or "").strip()
+            except Exception:
+                continue
+            if other_uid and other_uid == uid:
+                return {
+                    "member_id": sub.name,
+                    "display_name": name_map.get(sub.name, sub.name),
+                    "is_primary": False,
+                }
+
+    # 3. 检查成员表中的 weixin_uid 绑定
+    for m in (members_list or []):
+        mid_m = str(getattr(m, "id", None) or (m.get("id") if isinstance(m, dict) else "")).strip()
+        wx_m = str(getattr(m, "weixin_uid", None) or (m.get("weixin_uid") if isinstance(m, dict) else "")).strip()
+        disp_m = str(getattr(m, "display_name", None) or (m.get("display_name") if isinstance(m, dict) else mid_m)).strip()
+        if mid_m and mid_m != target and wx_m and wx_m == uid:
+            return {
+                "member_id": mid_m,
+                "display_name": disp_m or mid_m,
+                "is_primary": mid_m == owner_member_id,
+            }
+
+    # 4. 检查 config.toml 中静态配置的 family_assistant.bindings（uid -> member_id）
+    for b_uid, b_mid in (bindings or {}).items():
+        bu = str(b_uid or "").strip()
+        bm = str(b_mid or "").strip()
+        if bu and bu == uid and bm and bm != target:
+            return {
+                "member_id": bm,
+                "display_name": name_map.get(bm, bm),
+                "is_primary": bm == owner_member_id,
+            }
+    return None
+
+
 def unbind_member_weixin(data_dir: Path, member_id: str) -> bool:
     """移除指定非主管理员成员的独立微信凭证、游标与心跳目录。"""
     mid = (member_id or "").strip()
@@ -399,11 +506,15 @@ class WeixinQRBindManager:
         *,
         on_bound_callback=None,
         use_system_proxy: bool = False,
+        owner_member_id: str = "me",
+        conflict_checker=None,
     ):
         self.data_dir = Path(data_dir).expanduser()
         self.api_base = (api_base or DEFAULT_API_BASE).strip()
         self.on_bound_callback = on_bound_callback
         self.use_system_proxy = bool(use_system_proxy)
+        self.owner_member_id = owner_member_id
+        self.conflict_checker = conflict_checker
         self._lock = threading.Lock()
         self._sessions: dict = {}
 
@@ -538,18 +649,43 @@ class WeixinQRBindManager:
                             self._sessions[bind_id]["status"] = "error"
                             self._sessions[bind_id]["message"] = "微信已确认但未返回有效凭证，请重试"
                     return
-                save_token(token_file, st, poll_base)
-                uid = str(st.get("ilink_user_id") or "")
-                inst = str(st.get("ilink_bot_id") or "")
+                uid = str(st.get("ilink_user_id") or "").strip()
+                inst = str(st.get("ilink_bot_id") or "").strip()
                 member_id = ""
                 with self._lock:
                     if bind_id in self._sessions:
                         member_id = self._sessions[bind_id]["member_id"]
-                if self.on_bound_callback and member_id:
-                    try:
-                        self.on_bound_callback(member_id, uid, inst)
-                    except Exception as exc:
-                        log.warning("同步成员 %s 微信绑定记录失败：%s", member_id, exc)
+                # 串行化冲突校验 + 落盘凭证 + 回调同步，彻底杜绝并发扫码 TOCTOU 竞态写入重复 UID
+                with _WEIXIN_BIND_COMMIT_LOCK:
+                    conflict = None
+                    if self.conflict_checker and member_id and uid:
+                        try:
+                            conflict = self.conflict_checker(member_id, uid)
+                        except Exception:
+                            conflict = None
+                    if conflict is None and member_id and uid:
+                        conflict = find_weixin_uid_conflict(
+                            self.data_dir, member_id, uid, owner_member_id=self.owner_member_id,
+                        )
+                    if conflict:
+                        c_name = conflict.get("display_name") or conflict.get("member_id")
+                        c_id = conflict.get("member_id")
+                        if not token_file.exists():
+                            shutil.rmtree(token_file.parent, ignore_errors=True)
+                        with self._lock:
+                            if bind_id in self._sessions:
+                                self._sessions[bind_id]["status"] = "error"
+                                self._sessions[bind_id]["message"] = (
+                                    f"⛔ 防呆拦截：该微信号已绑定给「{c_name}（{c_id}）」，同一微信号不可重复绑定到不同家庭成员！"
+                                    "如需登录您自己的手机端，请直接在该微信号发 /打开app，或在「主管理员」卡片扫码，无需新建成员。"
+                                )
+                        return
+                    save_token(token_file, st, poll_base)
+                    if self.on_bound_callback and member_id:
+                        try:
+                            self.on_bound_callback(member_id, uid, inst)
+                        except Exception as exc:
+                            log.warning("同步成员 %s 微信绑定记录失败：%s", member_id, exc)
                 with self._lock:
                     if bind_id in self._sessions:
                         self._sessions[bind_id]["status"] = "confirmed"
@@ -614,7 +750,24 @@ def login_member(cfg, member_id: str) -> int:
             if not st.get("bot_token") or not st.get("ilink_bot_id"):
                 print(f"❌ 登录确认了，但服务器没有返回凭证：{st}")
                 return 1
-            save_token(token_file, st, poll_base)
+            uid = str(st.get("ilink_user_id") or "").strip()
+            fa_cfg = getattr(cfg, "family_assistant", None) or {}
+            owner_id = str(fa_cfg.get("owner_member_id", "me")).strip() or "me"
+            with _WEIXIN_BIND_COMMIT_LOCK:
+                conflict = find_weixin_uid_conflict(
+                    cfg.data_dir, mid, uid,
+                    owner_member_id=owner_id,
+                    primary_token_file=cfg.weixin_token_file,
+                    members_list=_load_members_for_conflict(cfg),
+                    bindings=fa_cfg.get("bindings") or {},
+                )
+                if conflict:
+                    print(
+                        f"⛔ 防呆拦截：该微信号已绑定给「{conflict['display_name']}（{conflict['member_id']}）」，"
+                        "同一微信号不可重复绑定到不同家庭成员。"
+                    )
+                    return 1
+                save_token(token_file, st, poll_base)
             # 同步写入数据库成员 weixin_uid 与 family_accounts 动态绑定表
             try:
                 from domains.family_identity import FamilyIdentity
@@ -699,7 +852,26 @@ def login(cfg) -> int:
             if not st.get("bot_token") or not st.get("ilink_bot_id"):
                 print(f"❌ 登录确认了，但服务器没有返回凭证：{st}")
                 return 1
-            save_token(token_file, st, poll_base)
+            uid = str(st.get("ilink_user_id") or "").strip()
+            data_dir = getattr(cfg, "data_dir", None)
+            with _WEIXIN_BIND_COMMIT_LOCK:
+                if data_dir and uid:
+                    fa_cfg = getattr(cfg, "family_assistant", None) or {}
+                    owner_id = str(fa_cfg.get("owner_member_id", "me")).strip() or "me"
+                    conflict = find_weixin_uid_conflict(
+                        data_dir, owner_id, uid,
+                        owner_member_id=owner_id,
+                        primary_token_file=cfg.weixin_token_file,
+                        members_list=_load_members_for_conflict(cfg),
+                        bindings=fa_cfg.get("bindings") or {},
+                    )
+                    if conflict:
+                        print(
+                            f"⛔ 防呆拦截：该微信号已绑定给「{conflict['display_name']}（{conflict['member_id']}）」，"
+                            "同一微信号不可重复绑定到不同家庭成员。"
+                        )
+                        return 1
+                save_token(token_file, st, poll_base)
             print(f"\n✅ 已绑定微信。凭证保存在 {token_file}（请勿外传）")
             print("如果机器人正在后台运行，它会在半分钟内自动换用新凭证，不需要重启。")
             return 0
@@ -739,11 +911,31 @@ class WeixinBot(core.Bot):
         self._token_mtime = None
         self._load_token()
         self._member_tasks: dict = {}
+        owner_id = getattr(self.kitchen_hub, "owner_member_id", "me") if self.kitchen_hub else "me"
+
+        def _check_wx_conflict(target_mid: str, wx_uid: str):
+            members_l = self.kitchen_hub.identity.list_members() if self.kitchen_hub else []
+            fa_bindings = (getattr(cfg, "family_assistant", None) or {}).get("bindings") or {}
+            return find_weixin_uid_conflict(
+                cfg.data_dir,
+                target_mid,
+                wx_uid,
+                owner_member_id=owner_id,
+                primary_owner_uid=self.owner,
+                primary_token_file=cfg.weixin_token_file,
+                members_list=members_l,
+                bindings=fa_bindings,
+            )
+
+        self._check_wx_conflict = _check_wx_conflict
+
         self.qr_bind_manager = WeixinQRBindManager(
             cfg.data_dir,
             api_base=self.base,
             on_bound_callback=self._on_member_weixin_bound,
             use_system_proxy=cfg.use_system_proxy,
+            owner_member_id=owner_id,
+            conflict_checker=_check_wx_conflict,
         )
         if self.kitchen_hub and hasattr(self.kitchen_hub, "web_server"):
             self.kitchen_hub.web_server.weixin_bind_manager = self.qr_bind_manager
@@ -1163,8 +1355,20 @@ class WeixinBot(core.Bot):
                 st = await asyncio.to_thread(poll_qr, poll_base, qr["qrcode"])
                 status = st.get("status")
                 if status == "confirmed" and st.get("bot_token") and st.get("ilink_bot_id"):
-                    save_token(token_file, st, poll_base)
-                    self._load_token()
+                    uid = str(st.get("ilink_user_id") or "").strip()
+                    owner_id = getattr(self.kitchen_hub, "owner_member_id", "me") if self.kitchen_hub else "me"
+                    with _WEIXIN_BIND_COMMIT_LOCK:
+                        conflict = self._check_wx_conflict(owner_id, uid) if uid else None
+                        if conflict:
+                            c_name = conflict.get("display_name") or conflict.get("member_id")
+                            log.error("⛔ 邮件重登防呆拦截：扫码微信号已归属其他成员 %s，已拒绝覆盖主凭证", c_name)
+                            self.notifier.send(
+                                "⛔ 知识库：微信扫码账号冲突",
+                                f"刚才扫码的微信号已绑定给家庭成员「{c_name}」，请务必使用【主管理员本人微信】重新扫码。",
+                            )
+                            break
+                        save_token(token_file, st, poll_base)
+                        self._load_token()
                     log.info("✅ 已通过邮件二维码重新绑定微信")
                     self.notifier.send("✅ 知识库：微信已重新绑定", "扫码成功，机器人已恢复工作。")
                     self.set_status("ok", "已重新绑定", ok=True, force=True)
